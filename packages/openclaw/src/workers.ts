@@ -44,7 +44,7 @@ export interface NativeStageParams {
   toolsAllow: string[]; toolExecutionAllow: string[];
   toolBindings: Readonly<Record<string, unknown>>;
   disableTrajectory: true; retryConnectionErrors: false; retryTransientErrors: false;
-  terminalReplyExpectation: "result-required"; timeoutMs: number; lane: string; trigger: "manual";
+  terminalReplyExpectation: "optional"; timeoutMs: number; lane: string; trigger: "manual";
   thinkLevel?: "off"; reasoningLevel?: "off"; streamParams?: { maxTokens: number };
   onAssistantMessageStart: () => void;
   onAutoCompactionSucceeded: (count: number) => void;
@@ -386,7 +386,9 @@ export function createNativeStageWorkers(input: {
             disableMessageTool: true, codeModeOverride: false, toolsAllow: names, toolExecutionAllow: [...names],
             toolBindings: Object.freeze({ [PLUGIN_ID]: Object.freeze({ invocationId: id }) }),
             disableTrajectory: true, retryConnectionErrors: false, retryTransientErrors: false,
-            terminalReplyExpectation: "result-required", timeoutMs, lane: `om-worker:${id}`, trigger: "manual", abortSignal: controller.signal,
+            // The result is a validated recorder draft, not visible prose. Skip
+            // missing-answer finalization; clean terminal and input proof still apply.
+            terminalReplyExpectation: "optional", timeoutMs, lane: `om-worker:${id}`, trigger: "manual", abortSignal: controller.signal,
             onAssistantMessageStart() {
               if (!inv.admission || controller.signal.aborted) return;
               // A callback cap, not proof that no additional request has started.

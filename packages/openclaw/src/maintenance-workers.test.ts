@@ -34,6 +34,7 @@ for (const kind of ["observation","reflection"] as const) test(`actual scoped ${
     f.scenario(async c => {
       assert.equal(c.p.agentId,"om-worker");
       assert.equal(c.p.sessionPersistence,"detached");
+      assert.equal(c.p.terminalReplyExpectation,"optional");
       assert.equal(c.p.sessionId,c.p.runId);
       assert.equal(c.p.sessionKey,`agent:om-worker:om-worker:${c.p.runId}`);
       for (const field of ["sandboxAgentId","sandboxSessionKey","sessionTarget","sessionFile","sessionManager"]) assert.equal(field in c.p,false,field);
@@ -46,7 +47,7 @@ for (const kind of ["observation","reflection"] as const) test(`actual scoped ${
       assert.equal(source,true);
       assert.equal(await c.call(`record_${kind}_maintenance`,{ outcome: "complete",additions: [],changes: [],bad: true }),"invalid_tool_arguments");
       const recorded = await c.call(`record_${kind}_maintenance`,{ outcome: "complete",additions: [{ localKey: "new",text: "Combined unadmitted draft",importance: "high",proposedClassification: { state: "not_configured" },parentIds: ids }],changes: [] });
-      assert.equal(recorded.status,"complete"); c.turn([{ type: "text",text: "done" }]); return c.finish();
+      assert.equal(recorded.status,"complete"); c.turn([]); return c.finish();
     });
     const r = await f.run(); assert.equal(r.status,"finished",JSON.stringify(r)); if (r.status !== "finished") assert.fail();
     assert.equal(r.result.status,"draft"); if (r.result.status !== "draft") assert.fail();

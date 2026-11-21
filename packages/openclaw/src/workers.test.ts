@@ -47,7 +47,7 @@ function clean(p: NativeStageParams): any {
   // provider consumption. Synthetic callbacks use the actual addon recorders.
   const e = nativeInputs.get(p), provider = p.provider ?? "synthetic", model = p.model ?? "synthetic";
   const entries = e.tools.map((t: NativeStageTool) => ({ name: t.name, schemaHash: inputHash(JSON.stringify(t.parameters)), schemaChars: JSON.stringify(t.parameters).length }));
-  return { meta: { durationMs: 1, agentMeta: { sessionId: `effective-${p.runId}`,
+  return { payloads: [], meta: { durationMs: 1, agentMeta: { sessionId: `effective-${p.runId}`,
     terminalReceipt: { runId: p.runId, sessionId: `effective-${p.runId}`, turnId: `turn-${p.runId}`, requested: { provider, model }, effective: { provider, model }, rerouted: false },
     provider, model, agentHarnessId: "openclaw", contextTokens: 32768, compactionCount: 0, assistantTurns: 1,
     contextBudgetStatus: { schemaVersion: 1, source: "pre-prompt-estimate", updatedAt: 1795114875463, sessionId: p.sessionId, provider, model,
@@ -107,6 +107,7 @@ for (const stage of ["observer", "reflector"] as const) test(`actual-addon ${sta
   const f = fixture({ native: async (p, tools) => {
     const candidate = await binding.prepareStageCandidate(await request(stage)); assert.equal(candidate.status, "candidate"); if (candidate.status !== "candidate") assert.fail();
     assert.deepEqual(tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })), candidate.tools);
+    assert.equal(p.terminalReplyExpectation, "optional");
     assert.equal(p.prompt, candidate.body); assert.equal(p.extraSystemPrompt, candidate.systemPrompt);
     assert.equal(typeof tools[0].prepareArguments({ ids: ["evidence"] }).then, "undefined");
     assert.equal((await tools[0].execute("read", { ids: ["evidence"] })).content[0].text, '{"wireVersion":1,"status":"ok"}');
@@ -314,14 +315,14 @@ test("Rust remains authoritative for references; invalid submission replaces pri
   } });
   try { finished(await f.runner.runStage(await request(), f.policy)); } finally { await f.runner.dispose(); }
 });
-test("read-only malformed preflight does not invalidate a proposal; inability remains a fixed no-draft result", async () => {
-  for (const outcome of ["complete", "incomplete", "cannot_fit"] as const) {
+test("empty final stop returns only a complete recorded draft; missing submission and inability remain non-drafts", async () => {
+  for (const outcome of [undefined, "complete", "incomplete", "cannot_fit"] as const) {
     const f = fixture({ native: async (p, tools) => {
-      await tools[1].execute("record", outcome === "complete" ? proposal() : { outcome });
+      if (outcome !== undefined) await tools[1].execute("record", outcome === "complete" ? proposal() : { outcome });
       assert.throws(() => tools[0].prepareArguments({ ids: new Array(1) }), /^Error: invalid_tool_arguments$/);
       return clean(p);
     } });
-    try { const r = await f.runner.runStage(await request(), f.policy); if (outcome === "complete") finished(r); else { assert.equal(r.status, "finished"); if (r.status === "finished") assert.equal(r.result.status, outcome); } }
+    try { const r = await f.runner.runStage(await request(), f.policy); if (outcome === "complete") finished(r); else { assert.equal(r.status, "finished"); if (r.status === "finished") assert.equal(r.result.status, outcome ?? "no_submission"); } }
     finally { await f.runner.dispose(); }
   }
 });
