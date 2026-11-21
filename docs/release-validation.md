@@ -1,8 +1,16 @@
 # Alpha package validation
 
+## Alpha.2 cross-platform evidence
+
+The alpha.2 release targets macOS arm64, Linux x64 and Linux arm64 on Node.js 24.22.2, with glibc 2.35+ on Linux. The release pipeline must build all three targets, assemble one pair of archives, and test those exact archives on every target before publication. Results belong to the exact source revision and archive hashes in the matching `verified-alpha-packages` CI artifact. A workflow definition or passing single-platform build is not cross-platform acceptance.
+
+The alpha.1 record below remains unchanged historical evidence. It does not establish alpha.2 test results, successful npm publication, Linux host compatibility or real-model quality.
+
+## Alpha.1 recorded validation
+
 These results apply to the first two-package alpha on OpenClaw 2026.11.5, Node.js 24.22.2 and macOS arm64. The native journey used fresh sessions, small nonsensitive text and canned loopback model responses. It did not use a real model or an existing user profile.
 
-## Exact package artifacts
+### Exact package artifacts
 
 | Artifact | SHA-256 |
 | --- | --- |
@@ -12,7 +20,7 @@ These results apply to the first two-package alpha on OpenClaw 2026.11.5, Node.j
 
 Binding API 24, SQLite schema 12, runtime-store wire 2. These are internal protocol versions, not guarantees of a stable public API. CI builds may produce different native bytes; each build records and tests its own exact artifacts.
 
-## Local validation
+### Local validation
 
 - Release native build, TypeScript builds and typechecks passed.
 - The combined TypeScript suite ran 734 cases: 732 passed initially. A moved-module subprocess import and an outdated contention-test expectation were repaired. Both focused regressions passed, including a final strengthened refusal assertion. No test was skipped to make the split pass.
@@ -21,7 +29,7 @@ Binding API 24, SQLite schema 12, runtime-store wire 2. These are internal proto
 - The addon has a neutral Mach-O identity and an ad-hoc signature. Embedded-string checks found no targeted private build paths. The core has no OpenClaw dependency.
 - The Rust implementation is unchanged from the source baseline. Rust tests are included in GitHub CI; this local package-validation record does not claim a new Rust test run.
 
-## Fresh OpenClaw journey
+### Fresh OpenClaw journey
 
 The exact OpenClaw archive above passed all seven exercised steps:
 
@@ -39,11 +47,11 @@ Parent inspection matched all 87 recorded installed top-level production-file ha
 
 The compaction cost comparison fell from 5,202 to 2,610 encoded bytes, or 1,301 to 653 heuristic tokens. These are not measured provider token counts.
 
-## Review and publication status
+### Review and publication status
 
 Independent release review and finding-only validation are complete. The sole finding, missing full Cargo fetch on clean runners, was repaired in both workflows and the clean-build instructions. Validation found no unresolved material issues and accepted this restricted-alpha delivery subject to current-head GitHub CI and npm authority. No registry publication or GitHub CI success is implied by this document. The machine journey report deliberately retains `qualified:false` and `fullD1:false`; the results above establish only this finite restricted-alpha path.
 
-## Diagnostics and limits
+### Diagnostics and limits
 
 Diagnostics were retained rather than suppressed: OpenClaw could not establish official provenance for the local archive, deferred removal of a loaded-module capture, warned about a deprecated SDK read, and reported degraded canned fallback-summary quality. Disable validation also noted remaining configuration for a disabled plugin. Normal cleanup and the functional steps passed; these results do not establish general resource or warning-free behavior.
 

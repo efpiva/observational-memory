@@ -12,6 +12,6 @@ const result=await json(path.join(root,'artifacts/pack-result.json'));
 const npm=path.join(path.dirname(process.execPath),'npm');
 for(const p of result.packages) {
   console.log(`Publishing verified ${p.name}@${p.version}. A failure or uncertain result requires human reconciliation, not a retry.`);
-  execFileSync(npm,['publish',path.join(root,'artifacts',p.filename),'--access','public','--tag','alpha','--registry=https://registry.npmjs.org/','--provenance','--ignore-scripts'],{cwd:root,stdio:'inherit'});
+  execFileSync(npm,['publish',path.join(root,'artifacts',p.filename),'--access','public','--tag','alpha','--registry=https://registry.npmjs.org/','--provenance','--ignore-scripts','--fetch-retries=0'],{cwd:root,stdio:'inherit'});
   console.log(`npm reported success for ${p.name}@${p.version}; independent registry readback remains required.`);
 }

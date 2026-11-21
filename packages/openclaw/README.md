@@ -1,14 +1,17 @@
 # Restricted standalone observational-memory alpha
 
-Local candidate for **OpenClaw 2026.11.5**, **Node 24.22.2**, **macOS arm64**.
+The alpha.2 candidate targets **OpenClaw 2026.11.5**, **Node.js 24.22.2** and
+**macOS arm64, Linux x64 or Linux arm64**. Linux requires **glibc 2.35 or newer**;
+Intel Macs, Windows and musl Linux are not supported. Each target requires its own
+exact-archive acceptance evidence before publication.
 Use only fresh sessions, small text inputs and nonsensitive synthetic data.
 This is not broad production qualification or approval for live installation. Real-model
 quality and real-provider behavior are untested. The finite loopback fixture
 uses canned HTTP responses, not a production model evaluation.
 
 The package contains the production JavaScript entry, matching native
-API24/schema12/runtime-wire2 addon, plugin manifest and pinned bundled runtime
-dependencies. There is no runtime build/download, development-addon lookup or
+API24/schema12/runtime-wire2 addons for all three targets, plugin manifest and
+pinned bundled runtime dependencies. There is no runtime build/download, development-addon lookup or
 JavaScript storage fallback. Enablement defaults off.
 
 ## Existing behavior and limits
@@ -46,8 +49,8 @@ path. No private host APIs or cross-session memory authority are provided.
 
 Existing maintenance, search and telemetry code is retained, not newly qualified
 by this alpha. History backfill/fragments, complete pressure/search qualification,
-extra operator surfaces, provider/platform expansion and managed-host integration are
-outside acceptance. Explicit maintenance retry is not supported.
+extra operator surfaces, additional providers or platforms beyond the matrix above,
+and managed-host integration are outside acceptance. Explicit maintenance retry is not supported.
 Status/inspection remain admin-only: the pinned host requires a registered
 `operator.write` descriptor, while handlers require explicit admin client scopes
 plus native session-authority currentness at admission and throughout each read.
@@ -59,7 +62,7 @@ The intended npm package is `@efpiva/observational-memory-openclaw`. Once the
 alpha is published, its exact package can be downloaded with:
 
 ```sh
-npm install --ignore-scripts @efpiva/observational-memory-openclaw@0.1.0-alpha.1
+npm install --ignore-scripts @efpiva/observational-memory-openclaw@0.1.0-alpha.2
 ```
 
 This npm command does not register or enable the OpenClaw plugin, and publication
@@ -166,12 +169,14 @@ removing the plugin or resetting a processing window.
 
 ## Local artifact acceptance
 
-From the source checkout, use exact Node24.22.2:
+Release packaging requires same-source native builds for all three targets,
+including their build evidence. A local single-platform build is insufficient.
+With those artifacts available, use exact Node.js 24.22.2:
 
 ```sh
 node scripts/pack-alpha.mjs --output /ABSOLUTE/artifacts
 node scripts/qualify-alpha.mjs --host-root /ABSOLUTE/openclaw \
-  --tarball /ABSOLUTE/artifacts/efpiva-observational-memory-openclaw-0.1.0-alpha.1.tgz
+  --tarball /ABSOLUTE/artifacts/efpiva-observational-memory-openclaw-0.1.0-alpha.2.tgz
 ```
 
 A successful package build alone is not alpha acceptance. Read the criterion-level

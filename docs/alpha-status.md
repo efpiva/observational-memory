@@ -1,16 +1,19 @@
 # Alpha status and limits
 
-## Supported test target
+## Alpha.2 target matrix
 
-- OpenClaw **2026.11.5**.
-- Node.js **24.22.2**.
-- **macOS arm64** native addon.
+- OpenClaw **2026.11.5** and Node.js **24.22.2**.
+- **macOS arm64**, **Linux x64** and **Linux arm64**; Linux requires **glibc 2.35+**.
 - Fresh sessions, small supported text inputs and nonsensitive synthetic data.
 - Standalone classification mode **`not_configured`**.
 
+Both packages carry all three binaries. Runtime selection refuses unsupported targets, including Intel Macs, Windows and musl Linux. No install-time compiler or download is required.
+
+Each release requires exact-archive installation and canned-host results on all three targets. Consult the matching GitHub run's `verified-alpha-packages` artifact for source identity, package hashes and per-target results. The historical results below apply only to alpha.1 on macOS arm64; they are not Linux evidence or proof that alpha.2 has been published.
+
 Other Node versions, platforms, provider routes, sensitive-data policies and host versions are not qualified by this alpha.
 
-## Existing integration evidence
+## Historical alpha.1 integration evidence
 
 The original self-contained alpha passed a disposable canned-model journey covering:
 
@@ -22,7 +25,7 @@ The original self-contained alpha passed a disposable canned-model journey cover
 - Genuine native fallback when OM has no eligible range.
 - Disable/uninstall and normal shutdown.
 
-An independent review found no material blockers for that original restricted target. The new two-package distribution has now passed its own offline package checks and one fresh OpenClaw journey through the seven steps above. See [exact artifacts and validation](release-validation.md). Independent release review and finding-only validation accepted this restricted delivery with no unresolved material findings; these results do not establish broader qualification or successful npm publication.
+An independent review found no material blockers for that original restricted target. The alpha.1 two-package distribution also passed its own offline package checks and one fresh OpenClaw journey through the seven steps above. See [exact artifacts and validation](release-validation.md). Independent release review and finding-only validation accepted this restricted delivery with no unresolved material findings; these results do not establish broader qualification or successful npm publication.
 
 ## Important limits
 

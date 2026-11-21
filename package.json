@@ -9,7 +9,8 @@
   },
   "scripts": {
     "native:build": "node scripts/native-build.mjs",
-    "build": "pnpm native:build && pnpm --filter @efpiva/observational-memory build && pnpm --filter @efpiva/observational-memory-openclaw build",
+    "build": "pnpm native:build && pnpm build:js",
+    "build:js": "pnpm --filter @efpiva/observational-memory build && pnpm --filter @efpiva/observational-memory-openclaw build",
     "typecheck": "pnpm -r typecheck",
     "test": "node scripts/test.mjs",
     "pack:alpha": "node scripts/pack-alpha.mjs",

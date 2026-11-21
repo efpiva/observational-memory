@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { createProvider, marker, reflection, seedPrompt } from '../tests/host/alpha/provider.mjs';
 import { archive, provenance, retired, savedSelection, carrierFormatter, compactReduction, installedCore } from '../tests/host/alpha/readback.mjs';
 import { delivered, preserved, recalled, nativeFallback } from '../tests/host/alpha/oracles.mjs';
+import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
+const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const args = process.argv.slice(2);
 assert.ok([4,5,6].includes(args.length), 'Require --host-root ABS --tarball ABS [--prepare-only | --instance ABS]');
@@ -19,10 +21,10 @@ assert.equal(args[0], '--host-root'); assert.equal(args[2], '--tarball');
 assert.ok(path.isAbsolute(args[1]) && path.isAbsolute(args[3]));
 if (args.length === 5) assert.equal(args[4], '--prepare-only');
 if (args.length === 6) { assert.equal(args[4], '--instance'); assert.ok(path.isAbsolute(args[5])); }
-assert.equal(process.version, 'v24.22.2'); assert.equal(process.platform, 'darwin'); assert.equal(process.arch, 'arm64');
+assert.equal(process.version, 'v24.22.2');
 const hostRoot = await realpath(args[1]), tarball = await realpath(args[3]);
 // Expected identity comes from the supplied archive, never the installed file.
-const tarballNative = execFileSync('tar', ['-xOf', tarball, 'package/node_modules/@efpiva/observational-memory/native/om-node.node'], { maxBuffer: 64 * 1048576 });
+const tarballNative = execFileSync('tar', ['-xOf', tarball, `package/node_modules/@efpiva/observational-memory/native/${nativeTarget}/om-node.node`], { maxBuffer: 64 * 1048576 });
 const expectedNativeHash = sha(tarballNative);
 const host = JSON.parse(await readFile(path.join(hostRoot,'package.json'), 'utf8'));
 assert.equal(host.name, 'openclaw'); assert.equal(host.version, '2026.11.5');

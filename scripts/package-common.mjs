@@ -22,7 +22,7 @@ export function validateManifest(m, name, directory) {
   assert.equal(m.name, name); assert.match(m.version, /^0\.1\.0-alpha\.[1-9]\d*$/); assert.ok(!m.private);
   assert.equal(m.license, 'MIT'); assert.equal(m.repository.url, 'https://github.com/efpiva/observational-memory.git'); assert.equal(m.repository.directory, directory);
   assert.deepEqual(m.publishConfig, { registry: 'https://registry.npmjs.org/', access: 'public', tag: 'alpha' });
-  assert.equal(m.engines.node, '24.22.2'); assert.deepEqual(m.os, ['darwin']); assert.deepEqual(m.cpu, ['arm64']);
+  assert.equal(m.engines.node, '24.22.2'); assert.deepEqual(m.os, ['darwin','linux']); assert.deepEqual(m.cpu, ['arm64','x64']);
   assert.ok(!m.scripts, 'Shipped manifests must not have lifecycle scripts');
   if (name === coreName) {
     const validateTarget = target => {
@@ -72,4 +72,11 @@ export async function collectNativeLicenses(target) {
   await mkdir(path.join(target,'rust-1.95.0'),{recursive:true}); await writeFile(path.join(target,'rust-1.95.0/COPYRIGHT-library.html'),copyright);
   await writeFile(path.join(target,'cargo-inventory.json'),JSON.stringify(entries,null,2)+'\n');
   return entries;
+}
+
+export async function sourceIdentity() {
+const sourceFiles = [];
+for (const dir of ['crates','scripts','packages/core/src','packages/openclaw/src','tests','.github/workflows','docs']) for (const f of await inventory(path.join(root,dir))) sourceFiles.push({...f,path:`${dir}/${f.path}`});
+for(const f of ['Cargo.lock','Cargo.toml','rust-toolchain.toml','pnpm-lock.yaml','pnpm-workspace.yaml','package.json','.gitignore','README.md','LICENSE','THIRD_PARTY_NOTICES','packages/core/package.json','packages/core/README.md','packages/core/tsconfig.json','packages/core/tsconfig.build.json','packages/openclaw/package.json','packages/openclaw/README.md','packages/openclaw/openclaw.plugin.json','packages/openclaw/tsconfig.json','packages/openclaw/tsconfig.build.json'])sourceFiles.push({path:f,sha256:sha(await readFile(path.join(root,f)))});
+return { sourceFiles, sourceSha256: sha(JSON.stringify(sourceFiles)), commit: run("git", ["rev-parse", "HEAD"]).trim() };
 }

@@ -20,7 +20,7 @@ importers:
   packages/openclaw:
     dependencies:
       '@efpiva/observational-memory':
-        specifier: 0.1.0-alpha.1
+        specifier: 0.1.0-alpha.2
         version: link:../core
       '@opentelemetry/api':
         specifier: 1.10.0

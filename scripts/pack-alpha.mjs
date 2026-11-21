@@ -5,16 +5,18 @@ import { createRequire } from 'node:module';
 import { cp, mkdir, mkdtemp, readFile, realpath, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { root, coreName, adapterName, sha, json, run, inventory, validateManifest, collectNativeLicenses } from './package-common.mjs';
+import { root, coreName, adapterName, sha, json, run, inventory, validateManifest, collectNativeLicenses, sourceIdentity } from './package-common.mjs';
+import { targets, validateBuilds } from "./native-contract.mjs";
 const args = process.argv.slice(2);
 assert.ok(args.length === 0 || (args.length === 2 && args[0] === '--output' && path.isAbsolute(args[1])), 'Use --output ABS');
-assert.equal(process.version,'v24.22.2'); assert.equal(process.platform,'darwin'); assert.equal(process.arch,'arm64');
+assert.equal(process.version,'v24.22.2');
 const output = args[1] ?? path.join(root,'artifacts'); await mkdir(output,{recursive:true});
 const stage = await mkdtemp(path.join(tmpdir(),'observational-memory-pack-'));
-const addon = path.join(root,'packages/core/native/om-node.node'), addonSha256 = sha(await readFile(addon));
-const info = createRequire(import.meta.url)(addon).getBindingInfo();
-assert.equal(info.apiVersion,24); assert.equal(info.storeSchemaVersion,12); assert.equal(info.runtimeStoreWireVersion,2);
-assert.equal((await json(path.join(root,'artifacts/native-build.json'))).sha256,addonSha256,'Require inspected matching fresh build');
+const source = await sourceIdentity();
+const nativeBuilds = validateBuilds(await Promise.all(targets.map(async target => {
+  const dir=path.join(root,'artifacts/native',target), b=await json(path.join(dir,'build.json'));
+  assert.equal(b.target,target); assert.equal(sha(await readFile(path.join(dir,'om-node.node'))),b.sha256,'Native artifact hash mismatch'); return b;
+})),source);
 const lock = await readFile(path.join(root,'pnpm-lock.yaml'),'utf8');
 const packages = [];
 let coreStage;
@@ -29,7 +31,10 @@ for (const [directory,name] of [['core',coreName],['openclaw',adapterName]]) {
   for (const f of ['LICENSE','THIRD_PARTY_NOTICES']) await cp(path.join(root,f),path.join(target,f));
   if (directory === 'core') {
     assert.deepEqual(manifest.dependencies ?? {},{});
-    await mkdir(path.join(target,'native')); await cp(addon,path.join(target,'native/om-node.node'));
+    for (const nativeTarget of targets) {
+      await mkdir(path.join(target,'native',nativeTarget),{recursive:true});
+      await cp(path.join(root,'artifacts/native',nativeTarget,'om-node.node'),path.join(target,'native',nativeTarget,'om-node.node'));
+    }
     await collectNativeLicenses(path.join(target,'licenses'));
     coreStage = target;
   } else {
@@ -68,12 +73,10 @@ for (const [directory,name] of [['core',coreName],['openclaw',adapterName]]) {
   }
   const [packed]=JSON.parse(run(path.join(path.dirname(process.execPath),'npm'),['pack','--ignore-scripts','--offline','--json','--pack-destination',output],target));
   const tarball=await readFile(path.join(output,packed.filename));
-  packages.push({name,version:manifest.version,filename:packed.filename,sha256:sha(tarball),integrity:packed.integrity,addonSha256,files:runtimeFiles});
+  packages.push({name,version:manifest.version,filename:packed.filename,sha256:sha(tarball),integrity:packed.integrity,files:runtimeFiles});
 }
-const sourceFiles = [];
-for (const dir of ['crates','scripts','packages/core/src','packages/openclaw/src','tests','.github/workflows','docs']) for (const f of await inventory(path.join(root,dir))) sourceFiles.push({...f,path:`${dir}/${f.path}`});
-for(const f of ['Cargo.lock','Cargo.toml','rust-toolchain.toml','pnpm-lock.yaml','pnpm-workspace.yaml','package.json','.gitignore','README.md','LICENSE','THIRD_PARTY_NOTICES','packages/core/package.json','packages/core/README.md','packages/core/tsconfig.json','packages/core/tsconfig.build.json','packages/openclaw/package.json','packages/openclaw/README.md','packages/openclaw/openclaw.plugin.json','packages/openclaw/tsconfig.json','packages/openclaw/tsconfig.build.json'])sourceFiles.push({path:f,sha256:sha(await readFile(path.join(root,f)))});
-const result={schemaVersion:1,addonSha256,info,sourceSha256:sha(JSON.stringify(sourceFiles)),sourceFiles,packages};
+assert.equal((await sourceIdentity()).sourceSha256,source.sourceSha256,'Source changed while packing');
+const result={schemaVersion:2,targets:nativeBuilds,...source,packages};
 await writeFile(path.join(output,'pack-result.json'),JSON.stringify(result,null,2)+'\n');
 await writeFile(path.join(output,'SHA256SUMS'),packages.map(p=>`${p.sha256}  ${p.filename}`).join('\n')+'\n');
-console.log(JSON.stringify({output,stage,addonSha256,packages:packages.map(({files,...p})=>p)},null,2));
+console.log(JSON.stringify({output,stage,targets:nativeBuilds,packages:packages.map(({files,...p})=>p)},null,2));

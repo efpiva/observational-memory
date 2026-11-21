@@ -98,12 +98,19 @@ test("refuses every absent or non-callable required method and absent lifecycle 
 });
 
 test("restricts Node, platform and architecture to the evidenced exact target", () => {
-  for (const change of [{ nodeVersion: "v24.22.1" }, { nodeVersion: "v25.0.0" }, { platform: "linux" }, { arch: "x64" }]) {
+  for (const change of [{ nodeVersion: "v24.22.1" }, { nodeVersion: "v25.0.0" }, { platform: "win32" }, { arch: "x64" }, { platform: "linux", arch: "ia32" }]) {
     assert.deepEqual(selectHostProfile(fixture(), worker(), { ...target, ...change }), refused("unsupported_target"));
   }
+  for (const arch of ["x64", "arm64"]) {
+    const api = fixture();
+    const selected = selectHostProfile(api, worker(), { ...target, platform: "linux", arch });
+    assert.equal(selected.status, "selected");
+    if (selected.status === "selected") assert.deepEqual(selected.target, { runtimeVersion: "2026.11.5", ...target, platform: "linux", arch });
+    assert.deepEqual(api.calls, []);
+  }
   assert.equal(selectHostProfile(fixture(), worker()).status,
-    process.version === target.nodeVersion && process.platform === target.platform && process.arch === target.arch
-      ? "selected" : "refused");
+    process.version === target.nodeVersion && ((process.platform === "darwin" && process.arch === "arm64")
+      || (process.platform === "linux" && ["x64", "arm64"].includes(process.arch))) ? "selected" : "refused");
 });
 
 test("requires explicit never-injected worker and object sources in pinned agents.entries", () => {

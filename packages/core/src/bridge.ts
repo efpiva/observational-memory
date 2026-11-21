@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { currentNativeTarget } from "./native-platform.ts";
 import { createRequire } from "node:module";
 import { prepareMaintenanceCandidate } from "./maintenance-candidate.ts";
 import type { MaintenanceCandidateRequest, MaintenanceCandidateResult } from "./maintenance-candidate.ts";
@@ -151,7 +152,7 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
 
 /** Resolve only the addon shipped by this core package. */
 export function packagedNativePath(): string {
-  return fileURLToPath(new URL("../native/om-node.node", import.meta.url));
+  return fileURLToPath(new URL(`../native/${currentNativeTarget()}/om-node.node`, import.meta.url));
 }
 export function loadPackagedNativeBinding(diagnosticSink?: DiagnosticSink): NativeBinding {
   return loadNativeBinding(packagedNativePath(), diagnosticSink);

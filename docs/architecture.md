@@ -16,7 +16,17 @@ Node-API exposes the core through bounded, validated commands. The alpha uses bi
 
 ### `packages/core`
 
-`@efpiva/observational-memory` provides the TypeScript/native interface, strict wire validation and the packaged native loader. Its native binary is built for the declared platform. Missing or incompatible binaries fail explicitly; loading never starts a build or download.
+`@efpiva/observational-memory` provides the TypeScript/native interface, strict wire validation and the packaged native loader. The alpha.2 distribution carries three native builds:
+
+```text
+native/darwin-arm64/om-node.node
+native/linux-x64-gnu/om-node.node
+native/linux-arm64-gnu/om-node.node
+```
+
+The loader selects by the running OS and architecture, requiring glibc 2.35 or newer on Linux. It does not accept an operator or model override for packaged target selection. Missing or incompatible binaries and unsupported targets fail explicitly; loading never starts a build or download. The OpenClaw adapter independently checks its supported host, Node version, platform and required capabilities before registration.
+
+CI builds each native target on a matching runner. One packaging job assembles both archives, and all three verification jobs consume those same archives. Platform support does not change the memory, persistence or policy contracts.
 
 Core APIs are low-level embedding APIs. A scope or record ID is not authorization. Callers remain responsible for obtaining current host authority before protected reads, model input, persistence or disclosure.
 

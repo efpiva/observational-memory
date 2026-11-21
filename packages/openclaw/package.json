@@ -1,6 +1,6 @@
 {
   "name": "@efpiva/observational-memory-openclaw",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Restricted session-local observational memory alpha for OpenClaw 2026.11.5",
   "main": "./dist/index.js",
   "openclaw": {
@@ -24,10 +24,12 @@
     "@opentelemetry/sdk-trace"
   ],
   "os": [
-    "darwin"
+    "darwin",
+    "linux"
   ],
   "cpu": [
-    "arm64"
+    "arm64",
+    "x64"
   ],
   "type": "module",
   "engines": {
@@ -48,7 +50,7 @@
     "@opentelemetry/sdk-logs": "3.1.1",
     "@opentelemetry/sdk-metrics": "3.1.1",
     "@opentelemetry/sdk-trace": "3.1.1",
-    "@efpiva/observational-memory": "0.1.0-alpha.1"
+    "@efpiva/observational-memory": "0.1.0-alpha.2"
   },
   "license": "MIT",
   "bugs": {

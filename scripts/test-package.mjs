@@ -4,9 +4,14 @@ import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { root, coreName, adapterName, sha, json, run, inventory, validateManifest } from './package-common.mjs';
+import { currentNativeTarget } from "../packages/core/src/native-platform.ts";
+import { packageIdentities } from "./native-contract.mjs";
+import { validateArchives } from "./release-archives.mjs";
+const target=currentNativeTarget();
 const args=process.argv.slice(2); assert.ok(args.length===0 || (args.length===2 && args[0]==='--output' && path.isAbsolute(args[1])));
 const output=args[1]??path.join(root,'artifacts'), result=await json(path.join(output,'pack-result.json'));
-assert.equal(result.packages.length,2);
+await validateArchives(output,result);
+const nativeSha256=result.targets[target].sha256;
 const scratch=await mkdtemp(path.join(tmpdir(),'observational-memory-smoke-'));
 await mkdir(path.join(scratch,'node_modules/@efpiva'),{recursive:true});
 const dirs=[];
@@ -46,25 +51,26 @@ const sha=b=>createHash('sha256').update(b).digest('hex');
 const binding=loadPackagedNativeBinding(), info=binding.getBindingInfo();
 assert.equal(info.apiVersion,24);assert.equal(info.storeSchemaVersion,12);assert.equal(info.runtimeStoreWireVersion,2);
 const inspect=await binding.inspectJson({capturedJson:'{"hello":"雪"}',objectPaths:[],valuePaths:[['hello']]}); assert.deepEqual(inspect,{wireVersion:1,status:'ok',values:['"雪"']});
-assert.equal(sha(await readFile(packagedNativePath())),${JSON.stringify(result.addonSha256)});
+assert.equal(sha(await readFile(packagedNativePath())),${JSON.stringify(nativeSha256)});
 const adapterManifest=require.resolve('${adapterName}/package.json');
 const adapterRequire=createRequire(adapterManifest);
 const bundledPath=adapterRequire.resolve('${coreName}');
 assert.ok(bundledPath.includes('/${adapterName}/node_modules/${coreName}/'));
 const bundled=await import(bundledPath);
-assert.equal(sha(await readFile(bundled.packagedNativePath())),${JSON.stringify(result.addonSha256)});
+assert.equal(sha(await readFile(bundled.packagedNativePath())),${JSON.stringify(nativeSha256)});
 assert.deepEqual(bundled.loadPackagedNativeBinding().getBindingInfo(),info);
 const plugin=await import('${adapterName}');assert.equal(plugin.default.id,'observational-memory');assert.equal(typeof plugin.default.register,'function');
 for(const p of ${JSON.stringify(Object.keys((await json(path.join(dirs[0],'package.json'))).exports).filter(s=>s!=='.'&&s!=='./package.json'))}) {
   await import('${coreName}/'+p.slice(2));
   await import(adapterRequire.resolve('${coreName}/'+p.slice(2)));
 }
-console.log(JSON.stringify({info,standalone:packagedNativePath(),bundled:bundled.packagedNativePath(),plugin:plugin.default.id}));`;
+assert.deepEqual(await bundled.loadPackagedNativeBinding().inspectJson({capturedJson:'{"hello":"雪"}',objectPaths:[],valuePaths:[['hello']]}),inspect);
+console.log(JSON.stringify({info,plugin:plugin.default.id}));`;
 await writeFile(path.join(scratch,'probe.mjs'),probe);
 const checks=[];
 for(const conditions of [[],['--conditions=development']]) {
   const probeResult=run(process.execPath,[...conditions,'probe.mjs'],scratch);
   checks.push({conditions,result:JSON.parse(probeResult)}); console.log(probeResult);
 }
-await writeFile(path.join(output,'package-smoke.json'),JSON.stringify({scratch,packages:result.packages.map(({name,version,sha256})=>({name,version,sha256})),addonSha256:result.addonSha256,result:checks[0].result,checks},null,2)+'\n');
-console.log(`Offline outside-workspace installation passed under default and development conditions: ${scratch}`);
+await writeFile(path.join(output,`package-smoke-${target}.json`),JSON.stringify({schemaVersion:2,target,packages:packageIdentities(result),nativeSha256,smoke:{default:'passed',development:'passed',standalone:'passed',bundled:'passed',unicode:'passed'}},null,2)+'\n');
+console.log(`Offline exact-archive native smoke passed: ${target}`);

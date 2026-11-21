@@ -1,6 +1,7 @@
 import { types } from "node:util";
 
-const TARGET = Object.freeze({ runtimeVersion: "2026.11.5", nodeVersion: "v24.22.2", platform: "darwin", arch: "arm64" });
+const TARGET = Object.freeze({ runtimeVersion: "2026.11.5", nodeVersion: "v24.22.2" });
+type SelectedTarget = typeof TARGET & { readonly platform: string; readonly arch: string };
 const HELD_PRODUCT_OPERATIONS = Object.freeze([
   "policy_admission", "accepted_payload_capture", "storage_identity", "source_generation_compatibility",
   "model_selection_and_auth", "native_worker_execution", "context_projection", "compaction",
@@ -21,7 +22,7 @@ export type HostProfileResult =
   | {
     readonly status: "selected";
     readonly profile: "openclaw-2026.11.5";
-    readonly target: typeof TARGET;
+    readonly target: SelectedTarget;
     readonly worker: HostWorker;
     readonly qualified: false;
     readonly heldProductOperations: typeof HELD_PRODUCT_OPERATIONS;
@@ -77,8 +78,9 @@ export function selectHostProfile(
     if (!hostObject(api)) return refuse("unsupported_target");
     const runtime = api.runtime;
     if (!hostObject(runtime) || runtime.version !== TARGET.runtimeVersion
-      || environment.nodeVersion !== TARGET.nodeVersion || environment.platform !== TARGET.platform
-      || environment.arch !== TARGET.arch) return refuse("unsupported_target");
+      || environment.nodeVersion !== TARGET.nodeVersion
+      || !((environment.platform === "darwin" && environment.arch === "arm64")
+        || (environment.platform === "linux" && (environment.arch === "x64" || environment.arch === "arm64")))) return refuse("unsupported_target");
     const lifecycle = api.lifecycle;
     const agent = runtime.agent;
     const methods = [
@@ -104,7 +106,7 @@ export function selectHostProfile(
       return refuse("unsupported_tool_discovery");
     }
     return Object.freeze({
-      status: "selected", profile: "openclaw-2026.11.5", target: TARGET, worker: selectedWorker,
+      status: "selected", profile: "openclaw-2026.11.5", target: Object.freeze({ ...TARGET, platform: environment.platform, arch: environment.arch }), worker: selectedWorker,
       qualified: false, heldProductOperations: HELD_PRODUCT_OPERATIONS,
     });
   } catch {

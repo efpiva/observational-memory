@@ -4,7 +4,7 @@ Session-local memory for long-running AI agent conversations, with a Rust engine
 
 The engine captures accepted conversation turns, builds observations and reflections in the background, and carries committed memory into later model context. Exact recall links derived records back to their captured sources.
 
-**Restricted alpha:** the current OpenClaw adapter targets **OpenClaw 2026.11.5, Node.js 24.22.2, and macOS arm64**. Use fresh sessions with small, nonsensitive text. Synthetic integration tests do not establish real-model memory quality, general provider compatibility, or production readiness. See [alpha status](docs/alpha-status.md).
+**Restricted alpha:** the OpenClaw adapter targets **OpenClaw 2026.11.5 and Node.js 24.22.2**. The `0.1.0-alpha.2` release targets **macOS arm64, Linux x64 and Linux arm64**; Linux requires **glibc 2.35 or newer**. Use fresh sessions with small, nonsensitive text. Each release must pass tests on its declared platforms before publication. Synthetic tests do not establish real-model memory quality, general provider compatibility, or production readiness. See [alpha status](docs/alpha-status.md) for recorded evidence.
 
 ## Packages
 
@@ -27,7 +27,7 @@ openclaw plugins install @efpiva/observational-memory-openclaw@alpha --no-enable
 
 Review the [OpenClaw configuration and limitations](packages/openclaw/README.md) before enabling the plugin. It requires an explicitly configured isolated worker agent and conversation access. It does not configure credentials or change your existing memory-provider slot.
 
-For a local build, install the generated OpenClaw `.tgz` from `artifacts/` instead. The package includes the native addon: there is no install-time compilation or runtime binary download.
+For a verified local archive, install the generated OpenClaw `.tgz` from `artifacts/` instead. Both packages include all three native binaries and select the matching one at load time. There is no install-time compilation, optional binary download, or JavaScript fallback. Intel Macs, Windows and musl-based Linux distributions such as Alpine are not supported.
 
 ## How it works
 
@@ -58,7 +58,7 @@ See [architecture](docs/architecture.md) for ownership boundaries and future-ada
 
 ## Development
 
-Requirements: Rust 1.95.0 (including `rust-docs` for redistribution notices), Node.js 24.22.2, pnpm 11.11.0, and macOS arm64 for the distributed native target.
+Requirements: Rust 1.95.0 (including `rust-docs` for redistribution notices), Node.js 24.22.2 and pnpm 11.11.0 on one of the three target platforms. Linux release builds use Ubuntu 22.04 to retain the glibc 2.35 baseline.
 
 ```sh
 rustup toolchain install 1.95.0 --profile minimal --component rust-docs
@@ -67,11 +67,11 @@ cargo +1.95.0 fetch --locked
 pnpm build
 pnpm typecheck
 pnpm test
-pnpm pack:alpha
-pnpm test:package
 ```
 
-The build uses the locked Rust and JavaScript dependency versions. The explicit Cargo fetch also downloads other-platform dependencies needed by the packer's complete, offline license inventory. Tests use synthetic data; no real model credentials are required for local unit tests or package smoke checks. The optional OpenClaw integration fixture uses a separate disposable host and canned loopback responses.
+The build uses locked Rust and JavaScript dependencies and produces the current platform's addon. The explicit Cargo fetch also downloads other-platform crates needed by the offline license inventory. Packaging requires matching native builds for **all three** targets; a single-platform build is not a universal release.
+
+CI assembles the two archives once, then tests those exact archives on all three platforms. Local unit tests and package checks use synthetic data. The OpenClaw acceptance fixture uses a disposable host and canned loopback responses, not real model credentials.
 
 See [publishing](docs/publishing.md) for CI, npm account setup, trusted publishing and release verification.
 
