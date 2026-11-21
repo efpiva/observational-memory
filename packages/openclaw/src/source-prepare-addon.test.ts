@@ -30,7 +30,7 @@ const field = (s: BodySource, path: (string | number)[]) => s.fields.find(f => J
 
 test("actual addon connects pinned normalization to full ordered protected fields and exact arbitrary payloads", async () => {
   const raw = '{ "n":9007199254740993,"n":1e400,"e":1.20E+03,"s":"\\u0061" }';
-  const assistant = `{"type":"message","id":"z","parentId":null,"timestamp":1e3,"appendMode":"side","supersedesEntryId":"prior","message":{"role":"assistant","timestamp":1.20E+03,"stopReason":"error","endTurn":false,"turnId":"t","errorMessage":"full failure","errorCode":null,"errorType":"kind","errorBody":${raw},"retryAfterMs":0,"diagnostics":${raw},"api":"SECRET_API","provider":"SECRET_PROVIDER","model":"SECRET_MODEL","responseModel":"SECRET_RESPONSE_MODEL","responseAccessProgram":"SECRET_PROGRAM","responseId":"SECRET_RESPONSE_ID","providerReplay":{"opaque":"SECRET_REPLAY"},"usage":{"secret":"SECRET_USAGE"},"content":[{"type":"text","text":" full\\ntext ","textSignature":"SECRET_TEXT"},{"type":"thinking","thinking":" plain thinking ","redacted":false,"thinkingSignature":"SECRET_THINKING"},{"type":"toolCall","id":"call","name":"tool","arguments":${raw},"async":true,"executionMode":"parallel","thoughtSignature":"SECRET_CALL"}]}}`;
+  const assistant = `{"type":"message","id":"z","parentId":null,"timestamp":1e3,"appendMode":"side","supersedesEntryId":"prior","message":{"role":"assistant","timestamp":1.20E+03,"stopReason":"error","endTurn":false,"turnId":"t","errorMessage":"full failure","errorCode":null,"errorType":"kind","errorBody":${raw},"retryAfterMs":0,"diagnostics":${raw},"api":"SECRET_API","provider":"SECRET_PROVIDER","model":"SECRET_MODEL","responseModel":"SECRET_RESPONSE_MODEL","responseAccessProgram":"SECRET_PROGRAM","responseId":"SECRET_RESPONSE_ID","providerReplay":{"opaque":"SECRET_REPLAY"},"usage":{"secret":"SECRET_USAGE"},"content":[{"type":"text","text":" full\\ntext ","textSignature":"SECRET_TEXT"},{"type":"thinking","thinking":" plain thinking ","redacted":false,"thinkingSignature":"SECRET_THINKING","openclawReasoningReplay":{"v":1,"source":"openai-responses","provider":"SECRET_REPLAY_PROVIDER","api":"SECRET_REPLAY_API","model":"SECRET_REPLAY_MODEL"}},{"type":"toolCall","id":"call","name":"tool","arguments":${raw},"async":true,"executionMode":"parallel","thoughtSignature":"SECRET_CALL"}]}}`;
   const tool = `{"type":"message","id":"a","parentId":"z","message":{"role":"toolResult","toolCallId":"call","toolName":"tool","isError":true,"details":${raw},"content":[{"type":"text","text":"full outcome"}]}}`;
   const r = await ok([assistant, tool]);
   const [a, t] = bodySources(r.body);
@@ -50,7 +50,7 @@ test("actual addon connects pinned normalization to full ordered protected field
   assert.ok(!r.body.includes("SECRET")); assert.ok(!JSON.stringify(r.excluded).includes("SECRET"));
   assert.deepEqual(r.excluded, [{ sourceId: "z", paths: [
     ...["api", "provider", "model", "responseModel", "responseAccessProgram", "responseId", "providerReplay", "usage"].map(k => ["message", k]),
-    ["message", "content", 0, "textSignature"], ["message", "content", 1, "thinkingSignature"], ["message", "content", 2, "thoughtSignature"],
+    ["message", "content", 0, "textSignature"], ["message", "content", 1, "thinkingSignature"], ["message", "content", 1, "openclawReasoningReplay"], ["message", "content", 2, "thoughtSignature"],
   ] }, { sourceId: "a", paths: [] }]);
 });
 test("source order, empty assistants, absent/null metadata, user markers and timestamp spelling survive", async () => {

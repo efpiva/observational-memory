@@ -103,6 +103,9 @@ async function normalizeMessage<E extends ContentEnvelope>(binding: Pick<NativeB
           case "thinking": {
             if (role !== "assistant") refuse("UNSUPPORTED_CONTENT");
             if (own(block, "redacted") && typeof block.redacted !== "boolean") refuse("INVALID_CONTENT");
+            // Inspect original nested bytes so JSON.parse last-wins cannot
+            // hide duplicate decoded replay keys from the pinned field selector.
+            if (object(block.openclawReasoningReplay)) objectPaths.push([...path, "openclawReasoningReplay"]);
             blocks.push({ kind: "thinking", thinking: string(block.thinking), ...(own(block, "redacted") ? { redacted: block.redacted as boolean } : {}) });
             blockFields.push(inventory(block, ["type", "thinking", "redacted"]));
             break;

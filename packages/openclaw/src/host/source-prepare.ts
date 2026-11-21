@@ -6,8 +6,8 @@ import type { ExcludedPaths, SourceFields } from "@efpiva/observational-memory/s
 import { ACCEPTED_MESSAGE_PROFILE, normalizeAcceptedMessage, normalizeSourceContent } from "./source-content.ts";
 import type { AcceptedMessageEnvelope, SourceContentResult } from "./source-content.ts";
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
-export const SOURCE_SELECTION_PROFILE = "openclaw-2026.11.5/source-fields-v4";
-export const ACCEPTED_SELECTION_PROFILE = "openclaw-2026.11.5/accepted-fields-v4";
+export const SOURCE_SELECTION_PROFILE = "openclaw-2026.11.5/source-fields-v5";
+export const ACCEPTED_SELECTION_PROFILE = "openclaw-2026.11.5/accepted-fields-v5";
 type SelectionProfile = typeof SOURCE_SELECTION_PROFILE | typeof ACCEPTED_SELECTION_PROFILE;
 type PreparationBinding = Pick<NativeBinding, "inspectJson" | "prepareSourceFields">;
 type NormalizationCode = Extract<SourceContentResult, { status: "refused" }>["code"];
@@ -106,7 +106,20 @@ function messageFields(sourceId: string, capturedJson: string, role: AcceptedMes
         case "text": select(block, path, TEXT, ["textSignature"]); break;
         case "thinking":
           if (block.redacted === true) throw "UNRESOLVED_SOURCE";
-          select(block, path, THINKING, ["thinkingSignature"]); break;
+          if (Object.hasOwn(block, "openclawReasoningReplay")) {
+            // Pinned openai-responses-contracts.ts: opaque encrypted-reasoning
+            // replay context is transport metadata, never evidence or authority.
+            const replay = block.openclawReasoningReplay;
+            const hashes = ["baseUrlHash", "sessionHash", "authProfileHash"];
+            if (!object(replay) || replay.v !== 1 || replay.source !== "openai-responses"
+              || Object.keys(replay).some(k => !["v", "source", "provider", "api", "model", ...hashes].includes(k))) throw "UNRESOLVED_SOURCE";
+            for (const key of ["provider", "api", "model"]) identifier(replay[key]);
+            for (const key of hashes) if (Object.hasOwn(replay, key)) {
+              try { text(replay[key], 1024, false); } catch { throw "UNRESOLVED_SOURCE"; }
+            }
+            objectPaths.push([...path, "openclawReasoningReplay"]);
+          }
+          select(block, path, THINKING, ["thinkingSignature", "openclawReasoningReplay"]); break;
         case "toolCall": select(block, path, CALL, ["thoughtSignature"]); break;
         default: throw "UNRESOLVED_SOURCE";
       }
