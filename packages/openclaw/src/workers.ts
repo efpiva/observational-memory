@@ -36,7 +36,7 @@ export interface NativeStageHost {
 /** Structural public-SDK surface. No private host modules are imported. */
 export interface NativeStageParams {
   agentId: string; sessionId: string; runId: string; sessionKey: string;
-  sessionPersistence: "detached"; sandboxSessionKey: string; sandboxAgentId: string;
+  sessionPersistence: "detached";
   workspaceDir: string; config: any;
   prompt: string; extraSystemPrompt: string; abortSignal: AbortSignal;
   provider?: string; model?: string; modelFallbacksOverride: string[];
@@ -381,7 +381,6 @@ export function createNativeStageWorkers(input: {
         try {
           native = await runNative({
             agentId: selected.worker.agentId, sessionId: id, runId: id, sessionKey: key, sessionPersistence: "detached",
-            sandboxSessionKey: boundScope.sessionKey, sandboxAgentId: boundScope.agentId,
             workspaceDir, config: current, prompt: candidate.body, extraSystemPrompt: candidate.systemPrompt,
             ...(route ?? {}), ...(inv.maintenance ? { thinkLevel: "off" as const, reasoningLevel: "off" as const, streamParams: { maxTokens: MAINTENANCE_INPUT_LIMITS.maxTokens } } : {}), modelFallbacksOverride: [], promptMode: "minimal", blindPrompt: true,
             disableMessageTool: true, codeModeOverride: false, toolsAllow: names, toolExecutionAllow: [...names],

@@ -32,6 +32,13 @@ for (const kind of ["observation","reflection"] as const) test(`actual scoped ${
   try {
     const before = await readFile(f.f.databasePath), checkpoint = await f.scoped.readCheckpoint();
     f.scenario(async c => {
+      assert.equal(c.p.agentId,"om-worker");
+      assert.equal(c.p.sessionPersistence,"detached");
+      assert.equal(c.p.sessionId,c.p.runId);
+      assert.equal(c.p.sessionKey,`agent:om-worker:om-worker:${c.p.runId}`);
+      for (const field of ["sandboxAgentId","sandboxSessionKey","sessionTarget","sessionFile","sessionManager"]) assert.equal(field in c.p,false,field);
+      const names = ["search_memory","read_memory",`validate_${kind}_maintenance`,`record_${kind}_maintenance`];
+      assert.deepEqual(c.p.toolsAllow,names); assert.deepEqual(c.p.toolExecutionAllow,names);
       const ids = kind === "observation" ? ["one","two"] : ["r1","r2"];
       const read = await c.call("read_memory",{ ids }); assert.equal(read.status,"ok"); assert.equal(read.cut,f.request.snapshot.cut);
       let cursor = read.cursor; let source = read.page.nodes.some((n: any) => n.kind === "source" && n.status === "ok");

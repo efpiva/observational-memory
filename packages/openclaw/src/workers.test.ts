@@ -113,12 +113,16 @@ for (const stage of ["observer", "reflector"] as const) test(`actual-addon ${sta
     await tools[1].execute("valid", proposal(stage)); return clean(p);
   } });
   try {
+    f.current.agents.entries.main.tools = { allow: ["om_recall"] };
     finished(await f.runner.runStage(await request(stage), f.policy));
     finished(await f.runner.runStage(await request(stage), f.policy, { route: { provider: "synthetic", model: "unchanged/route" } }));
     assert.equal(f.calls.length, 2); assert.notEqual(f.calls[0].runId, f.calls[1].runId);
     const p = f.calls[0]; assert.equal(p.runId, p.sessionId); assert.match(p.runId, /^[0-9a-f-]{36}$/);
     assert.equal(p.sessionKey, `agent:om-worker:om-worker:${p.runId}`);
-    assert.equal(p.sessionPersistence, "detached"); assert.equal(p.sandboxAgentId, "main"); assert.equal(p.sandboxSessionKey, scope.sessionKey);
+    for (const call of f.calls) {
+      assert.equal(call.sessionPersistence, "detached");
+      for (const field of ["sandboxAgentId", "sandboxSessionKey", "sessionTarget", "sessionFile", "sessionManager"]) assert.equal(field in call, false, field);
+    }
     assert.equal(p.workspaceDir, "/synthetic/worker"); assert.equal(p.agentId, "om-worker");
     assert.equal(p.promptMode, "minimal"); assert.equal(p.blindPrompt, true); assert.equal(p.disableMessageTool, true); assert.equal(p.codeModeOverride, false);
     assert.equal(p.disableTrajectory, true); assert.equal(p.retryConnectionErrors, false); assert.equal(p.retryTransientErrors, false); assert.deepEqual(p.modelFallbacksOverride, []);
