@@ -1,0 +1,180 @@
+# Restricted standalone observational-memory alpha
+
+Local candidate for **OpenClaw 2026.11.5**, **Node 24.22.2**, **macOS arm64**.
+Use only fresh sessions, small text inputs and nonsensitive synthetic data.
+This is not broad production qualification or approval for live installation. Real-model
+quality and real-provider behavior are untested. The finite loopback fixture
+uses canned HTTP responses, not a production model evaluation.
+
+The package contains the production JavaScript entry, matching native
+API24/schema12/runtime-wire2 addon, plugin manifest and pinned bundled runtime
+dependencies. There is no runtime build/download, development-addon lookup or
+JavaScript storage fallback. Enablement defaults off.
+
+## Existing behavior and limits
+
+- Accepted-turn capture persists native delivery before acknowledging it.
+- Dedicated native Observer and Reflector workers save exact cited records only
+  after clean terminal completion. Earlier progress survives a later stage failure.
+- Guarded compaction/context projection may replace only a verified processed
+  prefix with selected saved memory. The complete unchanged `OM_CONTEXT_V2`
+  carrier travels in one ordinary user-text message at the first selected index,
+  in the same bounded snapshot that removes exactly the selected originals.
+  Unmatched messages retain their content and order. The carrier is condensed
+  evidence, not a new user instruction, authority or current external state.
+  Native system guidance stays separate. Repeated projected input without
+  original-source correspondence remains unchanged; carrier-looking text grants
+  no authority. Any construction/exposure failure discards the new replacement.
+  Later host bounding/transforms still need small-alpha final-wire qualification;
+  this does not guarantee universal provider preservation.
+- The source actor can call `om_recall` for exact same-session records and captured
+  provenance. A record ID alone is not authority for another session. The actor
+  requires the host's public `assertCompleteResult` capability and checks exact
+  serialized text against its current direct-result budget. Fitting graph nodes
+  paginate; an oversized individual source/record returns `too_large` with
+  `complete:false`, never truncated JSON. Missing capability disables the tool;
+  unknown/tiny budgets refuse safely. This delivery guard does not guarantee
+  preservation through later provider or history transformations.
+- State survives restart. Reset best-effort starts a new processing window while
+  retaining authorized archive recall. Explicit session deletion retires evidence,
+  invalidates matching authority and joins owned local effects.
+
+Standalone classification is `not_configured`, **not** public/declassified.
+Source policy, storage identity, exact session, sandbox and projection guards
+still apply. Unsupported input or unverified history must retain the native/raw
+path. No private host APIs or cross-session memory authority are provided.
+
+Existing maintenance, search and telemetry code is retained, not newly qualified
+by this alpha. History backfill/fragments, complete pressure/search qualification,
+extra operator surfaces, provider/platform expansion and managed-host integration are
+outside acceptance. Explicit maintenance retry is not supported.
+Status/inspection remain admin-only: the pinned host requires a registered
+`operator.write` descriptor, while handlers require explicit admin client scopes
+plus native session-authority currentness at admission and throughout each read.
+Initial handshake scopes alone never grant authority.
+
+## Disposable installation and configuration
+
+The intended npm package is `@efpiva/observational-memory-openclaw`. Once the
+alpha is published, its exact package can be downloaded with:
+
+```sh
+npm install --ignore-scripts @efpiva/observational-memory-openclaw@0.1.0-alpha.1
+```
+
+This npm command does not register or enable the OpenClaw plugin, and publication
+is not established by this README. See the [public alpha status](https://github.com/efpiva/observational-memory/blob/main/docs/alpha-status.md)
+for current qualification and availability.
+
+Use the exact Node binary first on PATH. The fixture takes an absolute tarball,
+creates fresh private HOME/config/state/cache/tmp/workspace directories and runs
+these public CLI commands, without touching your normal profile:
+
+```sh
+export PATH=/ABSOLUTE/node-v24.22.2/bin:/usr/bin:/bin
+# Define fresh isolated HOME, OPENCLAW_STATE_DIR and OPENCLAW_CONFIG_PATH first.
+node /ABSOLUTE/openclaw/openclaw.mjs plugins install /ABSOLUTE/plugin.tgz \
+  --no-enable --force --accept-capabilities
+node /ABSOLUTE/openclaw/openclaw.mjs config validate
+node /ABSOLUTE/openclaw/openclaw.mjs gateway run
+```
+
+The tested configuration and CLI transcripts are retained in the acceptance
+fixture directory reported by `scripts/qualify-alpha.mjs`. Do not copy its
+loopback provider addresses after the fixture server stops. For any separately
+authorized real-model trial, configure the source and dedicated worker through
+ordinary public host configuration. Such a trial is not established by alpha
+acceptance and is not authorized by these instructions.
+
+Required settings (merge into a fresh host configuration):
+
+```json
+{
+  "agents": {
+    "ownership": "explicit",
+    "entries": {
+      "main": { "workspace": "/ABSOLUTE/fresh-source-workspace" },
+      "om-fixture-worker": {
+        "workspace": "/ABSOLUTE/fresh-worker-workspace",
+        "contextInjection": "never",
+        "model": { "primary": "YOUR-PROVIDER/YOUR-MODEL", "fallbacks": [] }
+      }
+    }
+  },
+  "tools": { "toolSearch": false },
+  "plugins": {
+    "allow": ["observational-memory"],
+    "slots": { "contextEngine": "observational-memory" },
+    "entries": {
+      "observational-memory": {
+        "enabled": true,
+        "hooks": { "allowConversationAccess": true },
+        "config": {
+          "enabled": true,
+          "embeddings": null,
+          "telemetry": { "enabled": false },
+          "worker": { "agentId": "om-fixture-worker", "sourceAgentIds": ["main"] },
+          "context": { "recentTokens": 2048 },
+          "work": { "maxWorkers": 1, "maxModelTurns": 8 }
+        }
+      }
+    }
+  }
+}
+```
+
+Keep the worker distinct from configured source agents. Grant the source actor
+`om_recall`, and allow the dedicated native worker the four existing stage tools
+(`validate_source_entry_ids`, `record_observations`,
+`validate_supporting_observation_ids`, `record_reflections`). Preserve ordinary
+host permissions; do not broaden them to bypass a refusal. Do not select or
+replace the host workspace-memory slot. No new model tools are added by alpha.
+
+## Stop, restart, disable and remove
+
+In the isolated foreground instance, stop with Ctrl-C/SIGTERM and wait for normal
+exit before restarting `gateway run` with the **same** isolated environment/state.
+A forced kill is not proof of local effect cleanup.
+
+To disable, stop the Gateway, remove the `plugins.slots.contextEngine` assignment
+(or select the host's supported native context engine), and set
+`plugins.entries.observational-memory.enabled` to `false` in that instance's
+configuration. Validate configuration and restart. Do not leave a disabled plugin
+selected as the context engine.
+
+For removal, stop the isolated Gateway and use the public command:
+
+```sh
+node /ABSOLUTE/openclaw/openclaw.mjs plugins uninstall observational-memory --force
+```
+
+Disable/uninstall does **not** erase private archive files. State is under the
+selected host state root:
+
+```text
+observational-memory/host-namespace.json
+observational-memory/<source-agent-id>/source-store-binding.json
+observational-memory/<source-agent-id>/om.sqlite
+```
+
+Never point alpha at an existing development database, clear a retirement hold,
+regenerate identity beside existing state or delete a database to make a refusal
+look healthy. Best-effort reset adds no lock, cross-process barrier or guaranteed
+in-flight fence. Missed lifecycle notifications and offline revocation are not
+physical-erasure guarantees. Dedicated explicit deletion is separate from
+removing the plugin or resetting a processing window.
+
+## Local artifact acceptance
+
+From the source checkout, use exact Node24.22.2:
+
+```sh
+node scripts/pack-alpha.mjs --output /ABSOLUTE/artifacts
+node scripts/qualify-alpha.mjs --host-root /ABSOLUTE/openclaw \
+  --tarball /ABSOLUTE/artifacts/efpiva-observational-memory-openclaw-0.1.0-alpha.1.tgz
+```
+
+A successful package build alone is not alpha acceptance. Read the criterion-level
+report, cleanup evidence and independent alpha review. Operational diagnostics,
+fixture failures, functional checks and safety findings are reported separately.
+No fixture result claims deployment, real-model support or broad production qualification.

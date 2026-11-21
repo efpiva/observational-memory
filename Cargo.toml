@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/om-core", "crates/om-node"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.95"
+
+[workspace.dependencies]
+om-core = { path = "crates/om-core", version = "=0.1.0" }
+napi = { version = "=2.16.17", default-features = false, features = ["napi3"] }
+napi-derive = { version = "=2.16.13", default-features = false }
+napi-build = "=2.2.4"

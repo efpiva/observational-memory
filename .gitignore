@@ -1,0 +1,7 @@
+.pi/
+/target/
+node_modules/
+/.native/
+/packages/*/dist/
+/packages/core/native/
+/artifacts/

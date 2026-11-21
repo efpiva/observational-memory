@@ -1,0 +1,181 @@
+{
+  "version": "0.1.0-alpha.1",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": "24.22.2"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "bugs": {
+    "url": "https://github.com/efpiva/observational-memory/issues"
+  },
+  "homepage": "https://github.com/efpiva/observational-memory#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public",
+    "tag": "alpha"
+  },
+  "name": "@efpiva/observational-memory",
+  "description": "Host-neutral observational memory native runtime",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./bridge": {
+      "development": "./src/bridge.ts",
+      "types": "./dist/bridge.d.ts",
+      "default": "./dist/bridge.js"
+    },
+    "./admission-wire": {
+      "development": "./src/admission-wire.ts",
+      "types": "./dist/admission-wire.d.ts",
+      "default": "./dist/admission-wire.js"
+    },
+    "./diagnostics": {
+      "development": "./src/diagnostics.ts",
+      "types": "./dist/diagnostics.d.ts",
+      "default": "./dist/diagnostics.js"
+    },
+    "./recording-bridge": {
+      "development": "./src/recording-bridge.ts",
+      "types": "./dist/recording-bridge.d.ts",
+      "default": "./dist/recording-bridge.js"
+    },
+    "./recording-wire": {
+      "development": "./src/recording-wire.ts",
+      "types": "./dist/recording-wire.d.ts",
+      "default": "./dist/recording-wire.js"
+    },
+    "./maintenance-recording-wire": {
+      "development": "./src/maintenance-recording-wire.ts",
+      "types": "./dist/maintenance-recording-wire.d.ts",
+      "default": "./dist/maintenance-recording-wire.js"
+    },
+    "./source-json": {
+      "development": "./src/source-json.ts",
+      "types": "./dist/source-json.d.ts",
+      "default": "./dist/source-json.js"
+    },
+    "./source-prepare": {
+      "development": "./src/source-prepare.ts",
+      "types": "./dist/source-prepare.d.ts",
+      "default": "./dist/source-prepare.js"
+    },
+    "./stage-candidate": {
+      "development": "./src/stage-candidate.ts",
+      "types": "./dist/stage-candidate.d.ts",
+      "default": "./dist/stage-candidate.js"
+    },
+    "./maintenance-candidate": {
+      "development": "./src/maintenance-candidate.ts",
+      "types": "./dist/maintenance-candidate.d.ts",
+      "default": "./dist/maintenance-candidate.js"
+    },
+    "./memory-view": {
+      "development": "./src/memory-view.ts",
+      "types": "./dist/memory-view.d.ts",
+      "default": "./dist/memory-view.js"
+    },
+    "./maintenance-comparison": {
+      "development": "./src/maintenance-comparison.ts",
+      "types": "./dist/maintenance-comparison.d.ts",
+      "default": "./dist/maintenance-comparison.js"
+    },
+    "./projection-cost": {
+      "development": "./src/projection-cost.ts",
+      "types": "./dist/projection-cost.d.ts",
+      "default": "./dist/projection-cost.js"
+    },
+    "./runtime-store": {
+      "development": "./src/runtime-store.ts",
+      "types": "./dist/runtime-store.d.ts",
+      "default": "./dist/runtime-store.js"
+    },
+    "./runtime-store-wire": {
+      "development": "./src/runtime-store-wire.ts",
+      "types": "./dist/runtime-store-wire.d.ts",
+      "default": "./dist/runtime-store-wire.js"
+    },
+    "./inspection-wire": {
+      "development": "./src/inspection-wire.ts",
+      "types": "./dist/inspection-wire.d.ts",
+      "default": "./dist/inspection-wire.js"
+    },
+    "./projection-store-wire": {
+      "development": "./src/projection-store-wire.ts",
+      "types": "./dist/projection-store-wire.d.ts",
+      "default": "./dist/projection-store-wire.js"
+    },
+    "./membership-store-wire": {
+      "development": "./src/membership-store-wire.ts",
+      "types": "./dist/membership-store-wire.d.ts",
+      "default": "./dist/membership-store-wire.js"
+    },
+    "./stage-store-wire": {
+      "development": "./src/stage-store-wire.ts",
+      "types": "./dist/stage-store-wire.d.ts",
+      "default": "./dist/stage-store-wire.js"
+    },
+    "./memory-record-wire": {
+      "development": "./src/memory-record-wire.ts",
+      "types": "./dist/memory-record-wire.d.ts",
+      "default": "./dist/memory-record-wire.js"
+    },
+    "./exact-record-wire": {
+      "development": "./src/exact-record-wire.ts",
+      "types": "./dist/exact-record-wire.d.ts",
+      "default": "./dist/exact-record-wire.js"
+    },
+    "./exact-source-wire": {
+      "development": "./src/exact-source-wire.ts",
+      "types": "./dist/exact-source-wire.d.ts",
+      "default": "./dist/exact-source-wire.js"
+    },
+    "./vector-index-wire": {
+      "development": "./src/vector-index-wire.ts",
+      "types": "./dist/vector-index-wire.d.ts",
+      "default": "./dist/vector-index-wire.js"
+    },
+    "./work-coordinator": {
+      "development": "./src/work-coordinator.ts",
+      "types": "./dist/work-coordinator.d.ts",
+      "default": "./dist/work-coordinator.js"
+    },
+    "./policy/types": {
+      "development": "./src/policy/types.ts",
+      "types": "./dist/policy/types.d.ts",
+      "default": "./dist/policy/types.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "native",
+    "licenses",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/efpiva/observational-memory.git",
+    "directory": "packages/core"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

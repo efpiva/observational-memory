@@ -1,0 +1,165 @@
+/** Internal v2 contract. No SDK, native bridge or production labeling authority. */
+export const POLICY_API_VERSION = 2;
+export const POLICY_LIMITS = Object.freeze({
+  manifestItems: 128,
+  opaqueBytes: 1024,
+  labels: 128,
+  explanationBytes: 8192,
+  manifestBytes: 256 * 1024,
+  databasePathBytes: 4096,
+});
+
+/** All nine identity dimensions must survive the eventual core wire conversion. */
+export interface PolicyScope {
+  readonly hostNamespace: string;
+  readonly persistenceDomain: string;
+  readonly agentId: string;
+  readonly nativeStoreId: string;
+  readonly sessionKey: string;
+  readonly sessionId: string;
+  readonly lineageId: string;
+  readonly nativeGeneration?: string;
+  readonly pluginScopeEpoch: string;
+}
+export interface PolicyContext {
+  readonly scope: PolicyScope;
+  readonly policyRevision: string;
+  readonly classificationMode: "not_configured" | "required";
+  readonly trustedCaller: string;
+}
+export type ClassificationBasis = "inherited" | "inferred" | "mixed";
+export type Classification =
+  | { readonly kind: "not_configured" }
+  | {
+      readonly kind: "uncertain";
+      readonly catalogId: string | null;
+      readonly labelIds: readonly string[];
+      readonly basis: ClassificationBasis | null;
+      readonly explanation: string;
+    }
+  | {
+      readonly kind: "classified";
+      readonly catalogId: string;
+      readonly labelIds: readonly string[];
+      readonly basis: ClassificationBasis;
+      readonly explanation: string | null;
+    };
+export type InputKind = "source" | "observation" | "reflection" | "orientation" | "search" | "read";
+export interface ManifestItem {
+  readonly kind: InputKind;
+  readonly id: string;
+  readonly scope: PolicyScope;
+  readonly contentDigest: string;
+  readonly classification: Classification;
+}
+export type InputManifest = readonly ManifestItem[];
+export type GuardAction =
+  | "source_access" | "record_access" | "search_rank" | "model_request"
+  | "embedding_request" | "commit";
+export interface EmbeddingProfileBinding {
+  readonly protocol: "openai-compatible";
+  readonly provider: string;
+  readonly model: string;
+  readonly profileVersion: string;
+  readonly dimensions: number;
+  readonly auth: "host-api-key";
+}
+export interface EmbeddingInputBinding {
+  readonly kind: "observation" | "reflection" | "search";
+  readonly id: string;
+  readonly serializedDigest: string;
+  readonly serializedBytes: number;
+}
+export interface EmbeddingRequestBinding {
+  readonly profile: EmbeddingProfileBinding;
+  readonly destination: { readonly url: string; readonly method: "POST" };
+  readonly purpose: "documents" | "query";
+  readonly inputs: readonly EmbeddingInputBinding[];
+  readonly bodyDigest: string;
+  readonly bodyBytes: number;
+}
+export interface EmbeddingGuardRequest {
+  readonly action: "embedding_request";
+  readonly manifest: InputManifest;
+  readonly embedding: EmbeddingRequestBinding;
+}
+export type GuardRequest = EmbeddingGuardRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request">;
+  readonly manifest: InputManifest;
+  readonly proposed?: Classification;
+};
+export interface AdmissionRequest {
+  readonly manifest: InputManifest;
+  readonly proposed: Classification;
+}
+export interface ExposureRequest extends AdmissionRequest {
+  readonly contentDigest: string;
+  readonly use: "projection" | "recall";
+}
+export interface Admission {
+  readonly proposed: Classification;
+  readonly admitted: Classification;
+}
+export type AccessRequest = GuardRequest
+  | (AdmissionRequest & { readonly action: "classification_admission" })
+  | (ExposureRequest & { readonly action: "projection" | "recall" })
+  | { readonly action: "storage_resolution"; readonly manifest: InputManifest };
+export interface AccessBinding {
+  readonly context: PolicyContext;
+  readonly request: AccessRequest;
+}
+export interface ExposureBinding {
+  readonly context: PolicyContext;
+  readonly contentDigest: string;
+  readonly use: "projection" | "recall";
+  readonly manifest: InputManifest;
+  readonly proposed: Classification;
+  readonly admitted: Classification;
+}
+export interface ApprovedStorage {
+  readonly context: PolicyContext;
+  readonly mode: "local_database";
+  readonly databasePath: string;
+}
+export type Decision = { readonly status: "allowed" } | { readonly status: "denied" };
+export type FailureStatus = "denied" | "stale" | "unavailable" | "invalid";
+export type FailureCode =
+  | "access_denied" | "policy_denied" | "exposure_denied" | "storage_denied"
+  | "boundary_invalidated" | "boundary_disposed" | "context_changed"
+  | "authority_unavailable" | "effect_failed" | "invalid_configuration"
+  | "invalid_request" | "invalid_authority_reply" | "binding_mismatch"
+  | "classification_mode";
+export type Outcome<T> =
+  | { readonly status: "allowed"; readonly value: T }
+  | { readonly status: FailureStatus; readonly code: FailureCode };
+
+/** Replies are unknown deliberately: every capability reply is validated at runtime. */
+export interface PolicyHost {
+  readonly apiVersion: 2;
+  resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
+  authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
+  attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
+  resolveStorage(context: PolicyContext): unknown | Promise<unknown>;
+  subscribeInvalidation(scope: PolicyScope, invalidate: () => void): () => void;
+}
+export interface Policy {
+  readonly apiVersion: 2;
+  authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
+  admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
+  authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;
+  authorizeStorage(storage: ApprovedStorage): unknown | Promise<unknown>;
+}
+export interface PolicyFactory {
+  readonly apiVersion: 2;
+  create(): Policy;
+}
+export interface PolicyBoundary {
+  /** Synthetic callback only. Real effects must enforce authority at their effect point.
+   * Projection and recall must use expose(), never the generic guard.
+   */
+  guard<T>(request: GuardRequest, effect: (binding: AccessBinding) => T | Promise<T>): Promise<Outcome<T>>;
+  admitClassification(request: AdmissionRequest): Promise<Outcome<Admission>>;
+  expose<T>(request: ExposureRequest, consumer: (binding: ExposureBinding) => T | Promise<T>): Promise<Outcome<T>>;
+  resolveStorage(): Promise<Outcome<ApprovedStorage>>;
+  dispose(): void;
+}

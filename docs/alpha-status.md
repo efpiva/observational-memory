@@ -1,0 +1,40 @@
+# Alpha status and limits
+
+## Supported test target
+
+- OpenClaw **2026.11.5**.
+- Node.js **24.22.2**.
+- **macOS arm64** native addon.
+- Fresh sessions, small supported text inputs and nonsensitive synthetic data.
+- Standalone classification mode **`not_configured`**.
+
+Other Node versions, platforms, provider routes, sensitive-data policies and host versions are not qualified by this alpha.
+
+## Existing integration evidence
+
+The original self-contained alpha passed a disposable canned-model journey covering:
+
+- Installation, configuration and production plugin/native-worker registration.
+- Accepted-source capture and Observer/Reflector publication.
+- Compaction selection and exact saved-carrier delivery, with unmatched context and uncovered messages preserved.
+- Exact same-session recall and foreign-session nondisclosure.
+- Restart persistence, retained recall after best-effort reset, and explicit deletion.
+- Genuine native fallback when OM has no eligible range.
+- Disable/uninstall and normal shutdown.
+
+An independent review found no material blockers for that original restricted target. The new two-package distribution has now passed its own offline package checks and one fresh OpenClaw journey through the seven steps above. See [exact artifacts and validation](release-validation.md). Independent release review and finding-only validation accepted this restricted delivery with no unresolved material findings; these results do not establish broader qualification or successful npm publication.
+
+## Important limits
+
+- Real-model semantic quality has not been evaluated. Canned responses test integration contracts, not whether a model preserves every important fact.
+- No LongMemEval or other public benchmark score is claimed.
+- Historical backfill, oversized-input fragmentation and complete pressure-maintenance/search qualification remain unfinished or unqualified.
+- Existing maintenance/search/telemetry code is retained, but the narrow alpha journey does not qualify every feature or provider route.
+- Reset handling is best effort. Delayed accepted deliveries can race with the new processing-window boundary.
+- SQLite contention can refuse work without waiting. A refusal is not a successful checkpoint; later ordinary activity can recover pending captured work. Duplicate computation is possible.
+- Exact recall is bounded by the host's public complete-result guard. An oversized record or unavailable budget refuses rather than returning truncated JSON.
+- Native worker cancellation does not prove immediate remote-provider termination. Local late effects are fenced independently.
+- No cross-session sharing, Pi adapter, imported legacy Pi history or managed deployment is provided.
+- Installation enables access to conversation data only through explicit configuration. `not_configured` does not mean public, declassified or suitable for sensitive data.
+
+Warnings are retained and assessed separately from functional results. Passing synthetic checks is not a claim of warning-free operation, general reliability or production readiness.

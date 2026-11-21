@@ -1,0 +1,37 @@
+// Build-time only. Runtime loading never downloads or compiles an addon.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
+assert.equal(process.platform, 'darwin'); assert.equal(process.arch, 'arm64'); assert.equal(process.version, 'v24.22.2');
+const run = (cmd, args, extra = {}) => execFileSync(cmd, args, { cwd: root, encoding: 'utf8', ...extra });
+assert.match(run('rustc', ['+1.95.0', '--version']), /^rustc 1\.95\.0 /);
+const cargoHome = realpathSync(process.env.CARGO_HOME ?? path.join(homedir(), '.cargo'));
+const sysroot = run('rustc', ['+1.95.0', '--print', 'sysroot']).trim();
+const remaps = [[root, '/build/observational-memory'], [cargoHome, '/build/cargo'], [sysroot, '/build/rust']];
+// Encoded flags preserve paths containing spaces without shell interpolation.
+const flags = [...(process.env.CARGO_ENCODED_RUSTFLAGS?.split('\x1f') ?? []), ...remaps.map(([from,to]) => `--remap-path-prefix=${from}=${to}`)];
+const env = { ...process.env, CARGO_ENCODED_RUSTFLAGS: flags.join('\x1f') };
+const messages = run('cargo', ['+1.95.0', 'build', '--locked', '--release', '-p', 'om-node', '--message-format=json-render-diagnostics'], { env, stdio: ['inherit','pipe','inherit'], maxBuffer: 16 * 1048576 });
+const artifact = messages.trim().split('\n').map(l => JSON.parse(l)).find(m => m.reason === 'compiler-artifact' && m.target.name === 'om_node' && m.target.crate_types.includes('cdylib'))?.filenames.find(f => f.endsWith('.dylib'));
+assert.ok(artifact, 'Cargo addon output missing');
+mkdirSync(path.join(root, 'packages/core/native'), { recursive: true }); mkdirSync(path.join(root, '.native'), { recursive: true });
+const addon = path.join(root, 'packages/core/native/om-node.node'); copyFileSync(artifact, addon);
+run('install_name_tool', ['-id', '@rpath/om-node.node', addon]);
+run('codesign', ['--force', '--sign', '-', addon]);
+const linkage = run('otool', ['-L', addon]); assert.match(linkage, /@rpath\/om-node\.node/);
+const bytes = readFileSync(addon), strings = run('strings', ['-a', addon], { maxBuffer: 32 * 1048576 });
+for (const prefix of [root, cargoHome, homedir(), '/Users/', '/opt/']) assert.ok(!strings.includes(prefix), `Private native path: ${prefix}`);
+const info = createRequire(import.meta.url)(addon).getBindingInfo();
+assert.equal(info.apiVersion, 24); assert.equal(info.storeSchemaVersion, 12); assert.equal(info.runtimeStoreWireVersion, 2);
+copyFileSync(addon, path.join(root, '.native/om-node.node'));
+run('cargo', ['+1.95.0', 'build', '--locked', '-p', 'om-core', '--example', 'native_admission_fixture'], { stdio: 'inherit' });
+mkdirSync(path.join(root, 'artifacts'), { recursive: true });
+const evidence = { sha256: createHash('sha256').update(bytes).digest('hex'), info, linkage: linkage.split('\n').slice(1).join('\n'), privatePathScan: 'passed', rust: '1.95.0' };
+writeFileSync(path.join(root, 'artifacts/native-build.json'), JSON.stringify(evidence, null, 2) + '\n');
+console.log(JSON.stringify(evidence, null, 2));

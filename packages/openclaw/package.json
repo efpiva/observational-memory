@@ -1,0 +1,68 @@
+{
+  "name": "@efpiva/observational-memory-openclaw",
+  "version": "0.1.0-alpha.1",
+  "description": "Restricted session-local observational memory alpha for OpenClaw 2026.11.5",
+  "main": "./dist/index.js",
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES"
+  ],
+  "bundleDependencies": [
+    "@efpiva/observational-memory",
+    "@opentelemetry/api",
+    "@opentelemetry/resources",
+    "@opentelemetry/sdk-logs",
+    "@opentelemetry/sdk-metrics",
+    "@opentelemetry/sdk-trace"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "type": "module",
+  "engines": {
+    "node": "24.22.2"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "protobufjs": "8.8.1",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/resources": "3.1.1",
+    "@opentelemetry/sdk-logs": "3.1.1",
+    "@opentelemetry/sdk-metrics": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.1",
+    "@efpiva/observational-memory": "0.1.0-alpha.1"
+  },
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/efpiva/observational-memory/issues"
+  },
+  "homepage": "https://github.com/efpiva/observational-memory#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public",
+    "tag": "alpha"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/efpiva/observational-memory.git",
+    "directory": "packages/openclaw"
+  }
+}

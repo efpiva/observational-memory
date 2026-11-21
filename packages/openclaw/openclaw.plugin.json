@@ -1,0 +1,27 @@
+{
+  "id": "observational-memory",
+  "name": "Observational Memory",
+  "description": "Session-local capture and background memory stages. Projection and recall remain in development.",
+  "kind": "context-engine",
+  "contracts": { "tools": ["validate_source_entry_ids", "record_observations", "validate_supporting_observation_ids", "record_reflections", "search_memory", "read_memory", "validate_observation_maintenance", "record_observation_maintenance", "validate_reflection_maintenance", "record_reflection_maintenance", "om_recall"] },
+  "configSchema": {
+    "type":"object","additionalProperties":false,"properties":{
+      "enabled":{"type":"boolean","default":false},
+      "worker":{"type":"object","additionalProperties":false,"properties":{"agentId":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,63}$","maxLength":64},"sourceAgentIds":{"type":"array","items":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,63}$","maxLength":64},"minItems":1,"maxItems":128,"uniqueItems":true}},"required":["agentId","sourceAgentIds"]},
+      "backfill":{"type":"object","additionalProperties":false,"properties":{"eligibility":{"type":"string","const":"retained_history_acceptance_unknown","default":"retained_history_acceptance_unknown"},"lookbackDays":{"anyOf":[{"type":"null"},{"type":"number","exclusiveMinimum":0,"maximum":104249991.37431702}],"default":null}}},
+      "observer":{"type":"object","additionalProperties":false,"properties":{"model":{"anyOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":1024,"x-maxUtf8Bytes":1024}],"default":null},"instructions":{"type":"string","maxLength":8192,"x-maxUtf8Bytes":8192,"default":""},"batchMaxTokens":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":12000}}},
+      "reflector":{"type":"object","additionalProperties":false,"properties":{"model":{"anyOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":1024,"x-maxUtf8Bytes":1024}],"default":null},"instructions":{"type":"string","maxLength":8192,"x-maxUtf8Bytes":8192,"default":""}}},
+      "observationMaintenance":{"type":"object","additionalProperties":false,"properties":{"model":{"anyOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":1024,"x-maxUtf8Bytes":1024}],"default":null},"instructions":{"type":"string","maxLength":8192,"x-maxUtf8Bytes":8192,"default":""}}},
+      "reflectionMaintenance":{"type":"object","additionalProperties":false,"properties":{"model":{"anyOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":1024,"x-maxUtf8Bytes":1024}],"default":null},"instructions":{"type":"string","maxLength":8192,"x-maxUtf8Bytes":8192,"default":""}}},
+      "memory":{"type":"object","additionalProperties":false,"properties":{"pressureTokens":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":12000},"targetTokens":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":8000}}},
+      "context":{"type":"object","additionalProperties":false,"properties":{"recentTokens":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":8000}}},
+      "work":{"type":"object","additionalProperties":false,"properties":{"maxWorkers":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":4},"maxModelTurns":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":16}}},
+      "maintenance":{"type":"object","additionalProperties":false,"properties":{"search":{"type":"object","additionalProperties":false,"properties":{"maxCalls":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":4},"maxResults":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":20}}}}},
+      "provenance":{"type":"object","additionalProperties":false,"properties":{"maxNodes":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":32},"maxDepth":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":4},"maxTokens":{"type":"integer","minimum":1,"maximum":9007199254740991,"default":4000}}},
+      "embeddings":{"default":null,"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{"protocol":{"type":"string","const":"openai-compatible"},"provider":{"type":"string","minLength":1,"maxLength":1024,"x-maxUtf8Bytes":1024},"baseUrl":{"type":"string","minLength":1,"maxLength":4096,"x-maxUtf8Bytes":4096,"format":"uri","pattern":"^[hH][tT][tT][pP][sS]?://"},"model":{"type":"string","minLength":1,"maxLength":1024,"x-maxUtf8Bytes":1024},"profileVersion":{"type":"string","minLength":1,"maxLength":1024,"x-maxUtf8Bytes":1024},"dimensions":{"type":"integer","minimum":1,"maximum":9007199254740991},"auth":{"type":"string","const":"host-api-key"}},"required":["protocol","provider","baseUrl","model","profileVersion","dimensions","auth"]}]},
+      "telemetry":{"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean","default":false}}}
+    },
+    "allOf":[{"if":{"properties":{"enabled":{"const":true}},"required":["enabled"]},"then":{"required":["worker"]}}],
+    "x-maxJsonBytes":131072
+  }
+}

@@ -1,0 +1,50 @@
+# Alpha package validation
+
+These results apply to the first two-package alpha on OpenClaw 2026.11.5, Node.js 24.22.2 and macOS arm64. The native journey used fresh sessions, small nonsensitive text and canned loopback model responses. It did not use a real model or an existing user profile.
+
+## Exact package artifacts
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `efpiva-observational-memory-0.1.0-alpha.1.tgz` | `15454e81b5b8997e0868aa2e46221860ef9168f601373ddb6a36c8b62508d3c2` |
+| `efpiva-observational-memory-openclaw-0.1.0-alpha.1.tgz` | `75bef4d735decb823ec95a70cbfc4206f6e4f2598ea1ba95ad577a67a2167b85` |
+| Native addon in both packages | `e104d20d75baa74a3b81537834314407371a134c2ac55a7f3183d4a9ad45bf04` |
+
+Binding API 24, SQLite schema 12, runtime-store wire 2. These are internal protocol versions, not guarantees of a stable public API. CI builds may produce different native bytes; each build records and tests its own exact artifacts.
+
+## Local validation
+
+- Release native build, TypeScript builds and typechecks passed.
+- The combined TypeScript suite ran 734 cases: 732 passed initially. A moved-module subprocess import and an outdated contention-test expectation were repaired. Both focused regressions passed, including a final strengthened refusal assertion. No test was skipped to make the split pass.
+- Both actual tarballs passed scripts-disabled, offline installation outside the workspace. Tests imported every core export under normal and `development` conditions, loaded standalone and adapter-bundled addons, and performed an actual Unicode JSON operation.
+- Package checks verified exact file inventories, emitted declarations, locked runtime dependencies, MIT and upstream notices, Unicode and SQLite notices, and the linked Rust standard-library notices.
+- The addon has a neutral Mach-O identity and an ad-hoc signature. Embedded-string checks found no targeted private build paths. The core has no OpenClaw dependency.
+- The Rust implementation is unchanged from the source baseline. Rust tests are included in GitHub CI; this local package-validation record does not claim a new Rust test run.
+
+## Fresh OpenClaw journey
+
+The exact OpenClaw archive above passed all seven exercised steps:
+
+| Step | Result |
+| --- | --- |
+| A1 | Public archive install, configuration validation, production registration and native worker execution passed. |
+| A2 | Accepted seed capture produced source-linked observations and reflections with persisted stage progress. Focused tests separately cover save-before-acknowledgment, refusal without acknowledgment/wake, and identical redelivery. |
+| A3 | Manual compaction selected saved memory. The final provider request contained the complete exact carrier, omitted only the selected processed source messages, and retained the uncovered suffix, current exchange and all three unmatched runtime-context texts in order. All four audited original native messages remained unchanged. |
+| A4 | Exact same-session record/provenance/source recall passed; a foreign session could not disclose the record. |
+| A5 | Restart persistence, retained recall after best-effort reset, new processing-window progress and explicit deletion retirement passed. |
+| A6 | Native fallback genuinely compacted when no OM range was eligible, without an engine exception or quarantine, while preserving the audited originals. The canned native summary was marked degraded. |
+| A7 | Disable, configuration validation and uninstall passed. Uninstall retained the private archive as documented. |
+
+Parent inspection matched all 87 recorded installed top-level production-file hashes and all 41 CLI-log hashes. The installed native hash matched the supplied archive. Both Gateway processes exited normally with code 0; no forced cleanup, remaining owned process groups or open fixture server were reported.
+
+The compaction cost comparison fell from 5,202 to 2,610 encoded bytes, or 1,301 to 653 heuristic tokens. These are not measured provider token counts.
+
+## Review and publication status
+
+Independent release review and finding-only validation are complete. The sole finding, missing full Cargo fetch on clean runners, was repaired in both workflows and the clean-build instructions. Validation found no unresolved material issues and accepted this restricted-alpha delivery subject to current-head GitHub CI and npm authority. No registry publication or GitHub CI success is implied by this document. The machine journey report deliberately retains `qualified:false` and `fullD1:false`; the results above establish only this finite restricted-alpha path.
+
+## Diagnostics and limits
+
+Diagnostics were retained rather than suppressed: OpenClaw could not establish official provenance for the local archive, deferred removal of a loaded-module capture, warned about a deprecated SDK read, and reported degraded canned fallback-summary quality. Disable validation also noted remaining configuration for a disabled plugin. Normal cleanup and the functional steps passed; these results do not establish general resource or warning-free behavior.
+
+See [alpha status](alpha-status.md) for unresolved real-model quality, historical backfill, large-input fragmentation, pressure-maintenance/search, provider/platform expansion, reset races and remote-cancellation limits. Raw fixture logs, local paths, configuration and session databases are intentionally not published.

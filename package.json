@@ -1,0 +1,18 @@
+{
+  "name": "observational-memory-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.11.0",
+  "engines": {
+    "node": "24.22.2"
+  },
+  "scripts": {
+    "native:build": "node scripts/native-build.mjs",
+    "build": "pnpm native:build && pnpm --filter @efpiva/observational-memory build && pnpm --filter @efpiva/observational-memory-openclaw build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "node scripts/test.mjs",
+    "pack:alpha": "node scripts/pack-alpha.mjs",
+    "test:package": "node scripts/test-package.mjs"
+  }
+}

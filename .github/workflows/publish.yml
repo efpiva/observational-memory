@@ -1,0 +1,43 @@
+name: Publish alpha
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publish-alpha
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24.22.2
+          registry-url: https://registry.npmjs.org
+      - name: Install pinned build tools
+        run: |
+          npm install --global pnpm@11.11.0 --registry=https://registry.npmjs.org/
+          rustup toolchain install 1.95.0 --profile minimal --component rust-docs
+      - run: pnpm install --frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org/
+      - run: cargo +1.95.0 fetch --locked
+      - run: cargo +1.95.0 test --locked -p om-core
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm pack:alpha
+      - run: pnpm test:package
+      - run: node scripts/validate-release.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-alpha-packages
+          path: artifacts/
+          if-no-files-found: error
+      - name: Publish verified core then adapter
+        # Any failure stops immediately. Never retry or skip an existing version.
+        run: node scripts/publish-alpha.mjs

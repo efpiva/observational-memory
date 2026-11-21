@@ -1,0 +1,37 @@
+[
+  {
+    "name": "napi",
+    "version": "2.16.17",
+    "file": "napi-2.16.17-LICENSE",
+    "url": "https://raw.githubusercontent.com/napi-rs/napi-rs/f2178312d0e3e07beecc19836b91716a229107d3/LICENSE",
+    "revision": "f2178312d0e3e07beecc19836b91716a229107d3"
+  },
+  {
+    "name": "napi-build",
+    "version": "2.2.4",
+    "file": "napi-build-2.2.4-LICENSE",
+    "url": "https://raw.githubusercontent.com/napi-rs/napi-rs/0db7ceb47d0401faa84f9a80163437ff313ecc7c/LICENSE",
+    "revision": "0db7ceb47d0401faa84f9a80163437ff313ecc7c"
+  },
+  {
+    "name": "napi-derive",
+    "version": "2.16.13",
+    "file": "napi-derive-2.16.13-LICENSE",
+    "url": "https://raw.githubusercontent.com/napi-rs/napi-rs/a312b7eb4e12d3e0a3e9770429ee05c333947a39/LICENSE",
+    "revision": "a312b7eb4e12d3e0a3e9770429ee05c333947a39"
+  },
+  {
+    "name": "napi-derive-backend",
+    "version": "1.0.75",
+    "file": "napi-derive-backend-1.0.75-LICENSE",
+    "url": "https://raw.githubusercontent.com/napi-rs/napi-rs/a312b7eb4e12d3e0a3e9770429ee05c333947a39/LICENSE",
+    "revision": "a312b7eb4e12d3e0a3e9770429ee05c333947a39"
+  },
+  {
+    "name": "napi-sys",
+    "version": "2.4.0",
+    "file": "napi-sys-2.4.0-LICENSE",
+    "url": "https://raw.githubusercontent.com/napi-rs/napi-rs/f1b8ab5e645e674df33c796ef75aa278cd1b4a31/LICENSE",
+    "revision": "f1b8ab5e645e674df33c796ef75aa278cd1b4a31"
+  }
+]

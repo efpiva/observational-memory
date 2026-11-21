@@ -1,0 +1,41 @@
+# Architecture
+
+Observational Memory is an embedded library, not a daemon or hosted memory service. Host adapters own access to conversations, model execution and policy. The shared runtime owns memory state and deterministic operations.
+
+## Boundaries
+
+### `crates/om-core`
+
+The Rust engine owns immutable records, scoped SQLite persistence, source and stage progress, provenance, active membership, deterministic rendering, cost comparison and bounded scheduling decisions. It has no OpenClaw or Pi SDK dependency.
+
+Persistence operations and Node/runtime dependencies may synchronize internally. The project does not claim literal lock freedom. No application worker lock is held across model inference.
+
+### `crates/om-node`
+
+Node-API exposes the core through bounded, validated commands. The alpha uses binding API24, store schema12 and runtime-store wire2. Those internal versions are not npm package versions and do not imply a stable public API.
+
+### `packages/core`
+
+`@efpiva/observational-memory` provides the TypeScript/native interface, strict wire validation and the packaged native loader. Its native binary is built for the declared platform. Missing or incompatible binaries fail explicitly; loading never starts a build or download.
+
+Core APIs are low-level embedding APIs. A scope or record ID is not authorization. Callers remain responsible for obtaining current host authority before protected reads, model input, persistence or disclosure.
+
+### `packages/openclaw`
+
+`@efpiva/observational-memory-openclaw` supplies version-specific accepted-turn capture, source correspondence, session authority, classification policy, restricted worker execution, service lifetime, context projection and actor recall. It bundles an exact-version core dependency for a self-contained install.
+
+The plugin does not replace the native memory-provider slot. It registers a context engine and optional tools, and requires explicit conversation access and a dedicated worker configuration. Unsupported identity or source evidence preserves raw context or uses native fallback rather than claiming examination or safe replacement.
+
+## Persistence and context
+
+Each stage saves records with its own completion checkpoint. Later-stage failure does not erase earlier committed progress. Captured deliveries are not automatically proof of current native transcript coverage.
+
+Compaction does not wait for background memory work. It selects a verified processed range using saved progress. The complete selected memory carrier and selected raw-message removals are returned together, so a later host assembly that ignores system-prompt additions cannot remove source context without its replacement. Unmatched messages and the current exchange retain their order and content.
+
+Ordinary maintenance changes active membership without destroying the underlying record or provenance. Reset advances the processing window best effort and preserves same-session archived recall. Explicit deletion retires session evidence and revokes matching access. Known reset races remain part of the alpha's documented limits.
+
+## Future Pi adapter
+
+A future `packages/pi` adapter should consume the shared core and implement Pi-specific source, model, policy, lifecycle and context boundaries. It must not import `packages/openclaw` or assume that OpenClaw's acceptance or reset semantics apply to Pi.
+
+This repository does not include a Pi adapter, a legacy Pi-ledger migration, cross-session memory, or a stable host-adapter SDK. Those require separate design and qualification. The package split makes that work possible without pretending it is complete.

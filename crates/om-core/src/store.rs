@@ -1,0 +1,942 @@
+//! Local SQLite persistence, without retries or policy decisions.
+
+use crate::{admission::*, records::*};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::{de::DeserializeOwned, Serialize};
+use std::{collections::HashSet, fmt, path::Path, sync::Arc};
+
+// Development bounds, not a measured performance or public configuration contract.
+pub const MAX_APPEND_RECORDS: usize = 64;
+pub const MAX_APPEND_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_APPEND_ENCODED_BYTES: usize = 512 * 1024;
+pub const MAX_READ_IDS: usize = 128;
+pub const MAX_PARENTS: usize = 128;
+pub const MAX_ID_BYTES: usize = 1024;
+pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
+pub const SCHEMA_VERSION: i64 = 12;
+mod inspection;
+pub use inspection::*;
+mod projection;
+pub(crate) use projection::source_shape;
+pub use projection::{projection_request_digest, validate_projection_request};
+mod index;
+mod source_read;
+pub use source_read::*;
+mod exact_read;
+pub use exact_read::*;
+pub(crate) use exact_read::{encoded_size, validate_header};
+mod discovery;
+mod membership;
+pub use membership::maintenance_proposal_digest;
+pub(crate) use membership::{memory_snapshot_digest, validate_action, validate_proposal};
+mod progress;
+pub(crate) use progress::valid_position;
+mod runtime;
+mod window_memory;
+pub use discovery::*;
+pub use progress::*;
+pub use runtime::*;
+pub use window_memory::*;
+const APPLICATION_ID: i64 = 0x4f4d5354;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidationError {
+    InvalidPath,
+    InvalidScope,
+    InvalidRecord,
+    InvalidClassification,
+    InvalidSource,
+    InvalidId,
+    RequestTooLarge,
+    DuplicateRecord,
+    SourceConflict,
+    InvalidParentCount,
+    DuplicateParent,
+    MissingParent,
+    WrongParentKind,
+    UncommittedParent,
+    InvalidAdmission,
+    AdmissionConflict,
+    InvalidRevision,
+    InvalidPageLimit,
+    InvalidVectorSpace,
+    InvalidVector,
+    VectorBindingConflict,
+    InvalidMembership,
+    UnexaminedObservation,
+    UnchangedMaintenanceTrigger,
+    MaintenanceConflict,
+    InvalidProjection,
+    ProjectionConflict,
+}
+
+/// Errors never contain record text, labels, explanations, or raw SQLite output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    Validation(ValidationError),
+    StaleRevision { expected: u64, actual: u64 },
+    UnsupportedSchema { version: i64 },
+    UnrelatedDatabase,
+    ScopeNotFound,
+    RetiredScope,
+    Storage { sqlite_code: Option<i32> },
+    InvalidStoredData,
+    ReadBindingMismatch,
+    InvalidCursor,
+    Encoding,
+    RevisionExhausted,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage {
+            sqlite_code: error.sqlite_error().map(|error| error.extended_code),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+fn invalid(error: ValidationError) -> StoreError {
+    StoreError::Validation(error)
+}
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_ID_BYTES
+}
+fn optional_id(id: &Option<String>) -> bool {
+    id.as_deref().map(valid_id).unwrap_or(true)
+}
+fn encode<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|_| StoreError::Encoding)
+}
+fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
+    serde_json::from_str(value).map_err(|_| StoreError::InvalidStoredData)
+}
+
+/// Bound to one exact identity for its lifetime. Not an authorization credential.
+/// All methods are synchronous and must run off the Node event loop.
+pub struct MemoryStore {
+    connection: Connection,
+    scope_key: String,
+    scope: ScopeIdentity,
+    record_page_owner: Arc<()>,
+    managed: bool,
+}
+
+impl MemoryStore {
+    pub fn open(path: &Path, scope: ScopeIdentity) -> Result<Self> {
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Err(invalid(ValidationError::InvalidPath));
+        }
+        let scope_key = scope_key(&scope)?;
+        let mut connection = open_database(path)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let locator = runtime::check_scope(&tx, &scope, false)?;
+        tx.execute(
+            "INSERT INTO scopes(identity, revision, managed_locator) VALUES (?1, 0, ?2) ON CONFLICT(identity) DO NOTHING",
+            params![scope_key, locator],
+        )?;
+        tx.commit()?;
+        Ok(Self {
+            connection,
+            scope_key,
+            scope,
+            record_page_owner: Arc::new(()),
+            managed: false,
+        })
+    }
+
+    pub fn revision(&self) -> Result<u64> {
+        let tx = self.connection.unchecked_transaction()?;
+        runtime::check_scope(&tx, &self.scope, self.managed)?;
+        let value = revision(&tx, &self.scope_key)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Internal descriptor persistence only, never native acknowledgment. Identical
+    /// validated duplicates do not mutate progress, even with a stale revision.
+    pub fn record_admission(
+        &mut self,
+        expected_revision: u64,
+        target: &AdmissionTarget,
+    ) -> Result<AdmissionOutcome> {
+        validate_admission_revision_input(expected_revision)?;
+        crate::admission::validate(target, &self.scope)?;
+        let payload = encode(target)?;
+        if payload.len() > MAX_ADMISSION_ENCODED_BYTES {
+            return Err(invalid(ValidationError::RequestTooLarge));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        runtime::check_scope(&tx, &self.scope, self.managed)?;
+        let captured: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM admission_targets WHERE scope=?1 AND advancement_id=?2 AND (capture_format IS NOT NULL OR messages_json IS NOT NULL))", params![self.scope_key, target.advancement_id], |r| r.get(0))?;
+        if captured {
+            return Err(invalid(ValidationError::AdmissionConflict));
+        }
+        let actual = admission_revision(&tx, &self.scope_key)?;
+        let existing = {
+            let mut statement = tx.prepare(ADMISSION_EXACT_QUERY)?;
+            let mut rows = statement.query(params![
+                self.scope_key,
+                target.advancement_id,
+                MAX_ADMISSION_ENCODED_BYTES as i64,
+                MAX_ID_BYTES as i64
+            ])?;
+            rows.next()?
+                .map(|row| read_admission_row(row, &self.scope, actual))
+                .transpose()?
+        };
+        if let Some(existing) = existing {
+            if existing.target != *target {
+                return Err(invalid(ValidationError::AdmissionConflict));
+            }
+            tx.commit()?;
+            return Ok(AdmissionOutcome::Duplicate {
+                recorded_revision: existing.recorded_revision,
+            });
+        }
+        if actual != expected_revision {
+            return Err(StoreError::StaleRevision {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        let next = actual
+            .checked_add(1)
+            .filter(|value| *value <= i64::MAX as u64)
+            .ok_or(StoreError::RevisionExhausted)?;
+        tx.execute(
+            "INSERT INTO admission_targets(scope,advancement_id,recorded_revision,payload) VALUES (?1,?2,?3,?4)",
+            params![self.scope_key, target.advancement_id, next as i64, payload],
+        )?;
+        let updated = tx.execute(
+            "UPDATE scopes SET revision=?1 WHERE identity=?2 AND revision=?3",
+            params![next as i64, self.scope_key, actual as i64],
+        )?;
+        if updated != 1 || admission_revision(&tx, &self.scope_key)? != next {
+            return Err(StoreError::InvalidStoredData);
+        }
+        tx.commit()?;
+        Ok(AdmissionOutcome::Recorded {
+            recorded_revision: next,
+        })
+    }
+
+    pub fn get_admission(&mut self, advancement_id: &str) -> Result<AdmissionLookup> {
+        if !valid_id(advancement_id) {
+            return Err(invalid(ValidationError::InvalidId));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        runtime::check_scope(&tx, &self.scope, self.managed)?;
+        let actual = admission_revision(&tx, &self.scope_key)?;
+        let target = exact_admission(&tx, &self.scope_key, &self.scope, advancement_id, actual)?;
+        tx.commit()?;
+        Ok(AdmissionLookup {
+            revision: actual,
+            target,
+        })
+    }
+
+    /// One snapshot for revision and all selected rows, including the bounded,
+    /// validated extra has_more probe. Later calls may observe later inserts.
+    pub fn list_admissions(&mut self, after_revision: u64, limit: usize) -> Result<AdmissionPage> {
+        validate_admission_revision_input(after_revision)?;
+        if limit == 0 || limit > MAX_ADMISSION_PAGE_ITEMS {
+            return Err(invalid(ValidationError::InvalidPageLimit));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        runtime::check_scope(&tx, &self.scope, self.managed)?;
+        let actual = admission_revision(&tx, &self.scope_key)?;
+        // A corrupt nonpositive revision must not disappear behind the exclusive
+        // cursor. One indexed scalar probe checks the lower boundary without
+        // scanning old targets or acquiring any descriptor payload.
+        {
+            let mut statement = tx.prepare(
+                "SELECT recorded_revision FROM admission_targets WHERE scope=?1 ORDER BY recorded_revision LIMIT 1",
+            )?;
+            let mut rows = statement.query([&self.scope_key])?;
+            if let Some(row) = rows.next()? {
+                admission_recorded_revision(row, 0, actual)?;
+            }
+        }
+        let mut targets = Vec::with_capacity(limit);
+        let mut has_more = false;
+        {
+            let mut statement = tx.prepare(ADMISSION_PAGE_QUERY)?;
+            let mut rows = statement.query(params![
+                self.scope_key,
+                after_revision as i64,
+                MAX_ADMISSION_ENCODED_BYTES as i64,
+                MAX_ID_BYTES as i64,
+                (limit + 1) as i64
+            ])?;
+            let mut previous = after_revision;
+            while let Some(row) = rows.next()? {
+                let target = read_admission_row(row, &self.scope, actual)?;
+                if target.recorded_revision <= previous {
+                    return Err(StoreError::InvalidStoredData);
+                }
+                previous = target.recorded_revision;
+                if targets.len() == limit {
+                    has_more = true;
+                } else {
+                    targets.push(target);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(AdmissionPage {
+            revision: actual,
+            targets,
+            has_more,
+        })
+    }
+
+    /// Protected finite enumeration only, not membership, progress or policy-safe recall.
+    /// Cursors belong to this exact open handle and cannot survive reopen.
+    pub fn list_records(
+        &mut self,
+        cursor: Option<&crate::record_page::RecordCursor>,
+        limit: usize,
+    ) -> Result<crate::record_page::RecordPage> {
+        crate::record_page::validate_request(&self.record_page_owner, cursor, limit)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        runtime::check_scope(&tx, &self.scope, self.managed)?;
+        let page =
+            crate::record_page::read(&tx, &self.scope_key, &self.record_page_owner, cursor, limit)?;
+        tx.commit()?;
+        Ok(page)
+    }
+
+    /// Protected internal ancestry only, not policy-safe actor or maintenance recall.
+    /// One local read transaction contains the revision and every evidence read.
+    /// No policy/host callback runs here; filtering afterward is not authorization.
+    pub fn ancestry(
+        &mut self,
+        root_id: &str,
+        limits: crate::graph::AncestryLimits,
+    ) -> std::result::Result<crate::graph::AncestryBundle, crate::graph::AncestryError> {
+        limits.validate()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        runtime::check_scope(&tx, &self.scope, self.managed)
+            .map_err(|_| crate::graph::AncestryError::NotFound)?;
+        let bundle = crate::graph::read(&tx, &self.scope_key, root_id, limits)?;
+        tx.commit()?;
+        Ok(bundle)
+    }
+
+    /// Commits the entire batch and revision, or neither. Parents must already be
+    /// committed before this call, even if an earlier batch item defines them.
+    /// A failed/uncertain commit is returned and is never automatically retried.
+    pub fn append(&mut self, expected_revision: u64, records: &[MemoryRecord]) -> Result<u64> {
+        if records.len() > MAX_APPEND_RECORDS {
+            return Err(invalid(ValidationError::RequestTooLarge));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        runtime::check_scope(&tx, &self.scope, self.managed)?;
+        let actual = revision(&tx, &self.scope_key)?;
+        if actual != expected_revision {
+            return Err(StoreError::StaleRevision {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        if records.is_empty() {
+            tx.commit()?;
+            return Ok(actual);
+        }
+        let next = actual
+            .checked_add(1)
+            .filter(|value| *value <= i64::MAX as u64)
+            .ok_or(StoreError::RevisionExhausted)?;
+        insert_records(&tx, &self.scope_key, next, records)?;
+        tx.execute(
+            "UPDATE scopes SET revision=?1 WHERE identity=?2",
+            params![next as i64, self.scope_key],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<MemoryRecord>> {
+        if !valid_id(id) {
+            return Err(invalid(ValidationError::InvalidId));
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        runtime::check_scope(&tx, &self.scope, self.managed)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM records WHERE scope=?1 AND id=?2",
+                params![self.scope_key, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let result = payload.map(|payload| decode(&payload)).transpose()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Results preserve requested order, including explicit missing IDs.
+    pub fn get_many(&self, ids: &[&str]) -> Result<Vec<Option<MemoryRecord>>> {
+        if ids.len() > MAX_READ_IDS {
+            return Err(invalid(ValidationError::RequestTooLarge));
+        }
+        ids.iter().map(|id| self.get(id)).collect()
+    }
+
+    /// Immediate provenance only. No recursive recall, coverage, or admission claim.
+    pub fn provenance(&self, id: &str) -> Result<Option<Derivation>> {
+        Ok(self.get(id)?.map(|record| record.derivation))
+    }
+}
+
+/// Shared validation/insertion under the caller's transaction. Does not publish
+/// scope revision or commit, so stage records and examination progress are atomic.
+fn insert_records(tx: &Connection, scope: &str, next: u64, records: &[MemoryRecord]) -> Result<()> {
+    if records.len() > MAX_APPEND_RECORDS {
+        return Err(invalid(ValidationError::RequestTooLarge));
+    }
+    let mut ids = HashSet::new();
+    let mut text_bytes = 0usize;
+    let mut encoded_bytes = 0usize;
+    let mut payloads = Vec::with_capacity(records.len());
+    for record in records {
+        validate_record(record)?;
+        if !ids.insert(record.id.as_str()) || exists(tx, scope, &record.id)? {
+            return Err(invalid(ValidationError::DuplicateRecord));
+        }
+        text_bytes = text_bytes
+            .checked_add(record.text.len())
+            .ok_or_else(|| invalid(ValidationError::RequestTooLarge))?;
+        let payload = encode(record)?;
+        encoded_bytes = encoded_bytes
+            .checked_add(payload.len())
+            .ok_or_else(|| invalid(ValidationError::RequestTooLarge))?;
+        if text_bytes > MAX_APPEND_TEXT_BYTES || encoded_bytes > MAX_APPEND_ENCODED_BYTES {
+            return Err(invalid(ValidationError::RequestTooLarge));
+        }
+        payloads.push(payload);
+    }
+    // Validate every memory edge before inserting any batch item.
+    for record in records {
+        if let Some((parents, kind)) = memory_parents(&record.derivation) {
+            for parent in parents {
+                if ids.contains(parent.as_str()) {
+                    return Err(invalid(ValidationError::UncommittedParent));
+                }
+                let actual: Option<i64> = tx
+                    .query_row(
+                        "SELECT kind FROM records WHERE scope=?1 AND id=?2",
+                        params![scope, parent],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match actual {
+                    None => return Err(invalid(ValidationError::MissingParent)),
+                    Some(actual) if actual != kind_code(kind) => {
+                        return Err(invalid(ValidationError::WrongParentKind));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (ordinal, (record, payload)) in records.iter().zip(payloads).enumerate() {
+        tx.execute(
+                "INSERT INTO records(scope,id,kind,payload,created_revision,append_ordinal,admitted_classification,payload_digest) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![scope, record.id, kind_code(record.kind()), payload, next as i64, ordinal as i64,
+                    encode(&record.metadata.admitted_classification)?, record_payload_digest(&payload)],
+            )?;
+        match &record.derivation {
+            Derivation::Observation { sources } => {
+                for (ordinal, source) in sources.iter().enumerate() {
+                    let binding = encode(source)?;
+                    let existing: Option<String> = tx
+                        .query_row(
+                            "SELECT binding FROM sources WHERE scope=?1 AND id=?2",
+                            params![scope, source.entry_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(existing) = existing {
+                        let existing: SourceReference = decode(&existing)?;
+                        if existing != *source {
+                            return Err(invalid(ValidationError::SourceConflict));
+                        }
+                    } else {
+                        tx.execute(
+                            "INSERT INTO sources(scope,id,binding) VALUES (?1,?2,?3)",
+                            params![scope, source.entry_id, binding],
+                        )?;
+                    }
+                    tx.execute(
+                        "INSERT INTO edges(scope,child,ordinal,source_id) VALUES (?1,?2,?3,?4)",
+                        params![scope, record.id, ordinal as i64, source.entry_id],
+                    )?;
+                }
+            }
+            derivation => {
+                let (parents, _) =
+                    memory_parents(derivation).ok_or(StoreError::InvalidStoredData)?;
+                for (ordinal, parent) in parents.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO edges(scope,child,ordinal,parent_id) VALUES (?1,?2,?3,?4)",
+                        params![scope, record.id, ordinal as i64, parent],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scope_key(scope: &ScopeIdentity) -> Result<String> {
+    if ![
+        &scope.host_namespace,
+        &scope.persistence_domain,
+        &scope.agent_id,
+        &scope.native_store_id,
+        &scope.session_key,
+        &scope.session_id,
+        &scope.lineage_id,
+        &scope.plugin_scope_epoch,
+    ]
+    .into_iter()
+    .all(|id| valid_id(id))
+        || !optional_id(&scope.native_generation)
+    {
+        return Err(invalid(ValidationError::InvalidScope));
+    }
+    // Struct field order and JSON escaping make this encoding unambiguous.
+    let key = encode(scope)?;
+    if key.len() > MAX_SCOPE_BYTES {
+        return Err(invalid(ValidationError::RequestTooLarge));
+    }
+    Ok(key)
+}
+
+/// One protected exact lookup. Never creates, migrates or inserts a scope.
+/// Ordinary SQLite coordination still applies; this is not filesystem immutability.
+pub fn read_existing_admission(
+    path: &Path,
+    scope: &ScopeIdentity,
+    advancement_id: &str,
+) -> Result<AdmissionLookup> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(invalid(ValidationError::InvalidPath));
+    }
+    let key = scope_key(scope)?;
+    if !valid_id(advancement_id) {
+        return Err(invalid(ValidationError::InvalidId));
+    }
+    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let application: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if application != APPLICATION_ID {
+        return Err(StoreError::UnrelatedDatabase);
+    }
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchema { version });
+    }
+    runtime::check_scope(&tx, scope, false)?;
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scopes WHERE identity=?1)",
+        [&key],
+        |r| r.get(0),
+    )?;
+    if !present {
+        return Err(StoreError::ScopeNotFound);
+    }
+    let revision = admission_revision(&tx, &key)?;
+    let target = exact_admission(&tx, &key, scope, advancement_id, revision)?;
+    tx.commit()?;
+    Ok(AdmissionLookup { revision, target })
+}
+
+fn exact_admission(
+    connection: &Connection,
+    key: &str,
+    scope: &ScopeIdentity,
+    id: &str,
+    revision: u64,
+) -> Result<Option<RecordedAdmissionTarget>> {
+    let mut statement = connection.prepare(ADMISSION_EXACT_QUERY)?;
+    let mut rows = statement.query(params![
+        key,
+        id,
+        MAX_ADMISSION_ENCODED_BYTES as i64,
+        MAX_ID_BYTES as i64
+    ])?;
+    rows.next()?
+        .map(|row| read_admission_row(row, scope, revision))
+        .transpose()
+}
+
+fn revision(connection: &Connection, scope: &str) -> Result<u64> {
+    let value: i64 = connection.query_row(
+        "SELECT revision FROM scopes WHERE identity=?1",
+        [scope],
+        |r| r.get(0),
+    )?;
+    u64::try_from(value).map_err(|_| StoreError::InvalidStoredData)
+}
+fn exists(connection: &Connection, scope: &str, id: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM records WHERE scope=?1 AND id=?2)",
+        params![scope, id],
+        |r| r.get(0),
+    )?)
+}
+pub(crate) fn kind_code(kind: RecordKind) -> i64 {
+    match kind {
+        RecordKind::Observation => 0,
+        RecordKind::Reflection => 1,
+    }
+}
+pub(crate) fn memory_parents(derivation: &Derivation) -> Option<(&[String], RecordKind)> {
+    match derivation {
+        Derivation::Observation { .. } => None,
+        Derivation::ConsolidatedObservation { observation_ids }
+        | Derivation::Reflection { observation_ids } => {
+            Some((observation_ids, RecordKind::Observation))
+        }
+        Derivation::ConsolidatedReflection { reflection_ids } => {
+            Some((reflection_ids, RecordKind::Reflection))
+        }
+    }
+}
+pub(crate) fn validate_classification(classification: &Classification) -> Result<()> {
+    let valid = match classification {
+        Classification::Classified {
+            catalog_id,
+            label_ids,
+            ..
+        } => {
+            valid_id(catalog_id)
+                && !label_ids.is_empty()
+                && label_ids.iter().all(|id| valid_id(id))
+                && label_ids.iter().collect::<HashSet<_>>().len() == label_ids.len()
+        }
+        Classification::Uncertain {
+            catalog_id,
+            label_ids,
+            explanation,
+            ..
+        } => {
+            optional_id(catalog_id)
+                && (label_ids.is_empty() || catalog_id.is_some())
+                && label_ids.iter().all(|id| valid_id(id))
+                && label_ids.iter().collect::<HashSet<_>>().len() == label_ids.len()
+                && !explanation.trim().is_empty()
+        }
+        Classification::NotConfigured => true,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid(ValidationError::InvalidClassification))
+    }
+}
+pub(crate) fn validate_record(record: &MemoryRecord) -> Result<()> {
+    if !valid_id(&record.id)
+        || record.text.trim().is_empty()
+        || !optional_id(&record.metadata.policy_revision)
+    {
+        return Err(invalid(ValidationError::InvalidRecord));
+    }
+    validate_classification(&record.metadata.proposed_classification)?;
+    validate_classification(&record.metadata.admitted_classification)?;
+    let (parent_ids, minimum): (Vec<&str>, usize) = match &record.derivation {
+        Derivation::Observation { sources } => {
+            for source in sources {
+                if !valid_id(&source.entry_id)
+                    || !valid_id(&source.content_digest)
+                    || !optional_id(&source.parent_entry_id)
+                {
+                    return Err(invalid(ValidationError::InvalidSource));
+                }
+            }
+            (sources.iter().map(|s| s.entry_id.as_str()).collect(), 1)
+        }
+        Derivation::Reflection { observation_ids } => {
+            (observation_ids.iter().map(String::as_str).collect(), 1)
+        }
+        Derivation::ConsolidatedObservation { observation_ids } => {
+            (observation_ids.iter().map(String::as_str).collect(), 2)
+        }
+        Derivation::ConsolidatedReflection { reflection_ids } => {
+            (reflection_ids.iter().map(String::as_str).collect(), 2)
+        }
+    };
+    if parent_ids.len() < minimum || parent_ids.len() > MAX_PARENTS {
+        return Err(invalid(ValidationError::InvalidParentCount));
+    }
+    if parent_ids.iter().any(|id| !valid_id(id)) {
+        return Err(invalid(ValidationError::InvalidId));
+    }
+    if parent_ids.iter().copied().collect::<HashSet<_>>().len() != parent_ids.len() {
+        return Err(invalid(ValidationError::DuplicateParent));
+    }
+    Ok(())
+}
+
+fn validate_admission_revision_input(value: u64) -> Result<()> {
+    if value > i64::MAX as u64 {
+        return Err(invalid(ValidationError::InvalidRevision));
+    }
+    Ok(())
+}
+
+fn admission_revision(connection: &Connection, scope: &str) -> Result<u64> {
+    use rusqlite::types::ValueRef;
+    let mut statement = connection.prepare("SELECT revision FROM scopes WHERE identity=?1")?;
+    let mut rows = statement.query([scope])?;
+    let row = rows.next()?.ok_or(StoreError::InvalidStoredData)?;
+    match row.get_ref(0)? {
+        ValueRef::Integer(value) if value >= 0 => Ok(value as u64),
+        _ => Err(StoreError::InvalidStoredData),
+    }
+}
+
+fn read_admission_row(
+    row: &rusqlite::Row<'_>,
+    scope: &ScopeIdentity,
+    revision: u64,
+) -> Result<RecordedAdmissionTarget> {
+    use rusqlite::types::ValueRef;
+    let id = match row.get_ref(0)? {
+        ValueRef::Text(value) if value.len() <= MAX_ID_BYTES => {
+            std::str::from_utf8(value).map_err(|_| StoreError::InvalidStoredData)?
+        }
+        _ => return Err(StoreError::InvalidStoredData),
+    };
+    let recorded_revision = admission_recorded_revision(row, 1, revision)?;
+    // SQL CASE guards payload materialization; borrowed bytes are bounded again
+    // before allocating or decoding. The extra pagination row uses this too.
+    let payload = match row.get_ref(2)? {
+        ValueRef::Text(value) if value.len() <= MAX_ADMISSION_ENCODED_BYTES => {
+            std::str::from_utf8(value).map_err(|_| StoreError::InvalidStoredData)?
+        }
+        _ => return Err(StoreError::InvalidStoredData),
+    };
+    let target: AdmissionTarget = decode(payload)?;
+    crate::admission::validate(&target, scope).map_err(|_| StoreError::InvalidStoredData)?;
+    if target.advancement_id != id {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(RecordedAdmissionTarget {
+        target,
+        recorded_revision,
+    })
+}
+
+fn admission_recorded_revision(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    revision: u64,
+) -> Result<u64> {
+    match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Integer(value) if value > 0 && value as u64 <= revision => {
+            Ok(value as u64)
+        }
+        _ => Err(StoreError::InvalidStoredData),
+    }
+}
+
+// Check byte lengths and SQLite storage classes before returning protected TEXT.
+const ADMISSION_EXACT_QUERY: &str = "
+SELECT CASE WHEN typeof(advancement_id)='text' AND length(CAST(advancement_id AS BLOB))<=?4 THEN advancement_id END,
+       recorded_revision,
+       CASE WHEN typeof(payload)='text' AND length(CAST(payload AS BLOB))<=?3 THEN payload END
+FROM admission_targets WHERE scope=?1 AND advancement_id=?2";
+const ADMISSION_PAGE_QUERY: &str = "
+SELECT CASE WHEN typeof(advancement_id)='text' AND length(CAST(advancement_id AS BLOB))<=?4 THEN advancement_id END,
+       recorded_revision,
+       CASE WHEN typeof(payload)='text' AND length(CAST(payload AS BLOB))<=?3 THEN payload END
+FROM admission_targets WHERE scope=?1 AND recorded_revision>?2
+ORDER BY recorded_revision LIMIT ?5";
+
+const SCHEMA: &str = "
+CREATE TABLE persistence_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    host_namespace TEXT NOT NULL, agent_id TEXT NOT NULL, persistence_domain TEXT NOT NULL
+);
+CREATE TABLE managed_sessions (
+    locator TEXT PRIMARY KEY NOT NULL,
+    lineage_id TEXT, epoch TEXT,
+    retired INTEGER NOT NULL CHECK(retired IN (0,1)),
+    CHECK((lineage_id IS NOT NULL AND epoch IS NOT NULL)
+       OR (retired=1 AND lineage_id IS NULL AND epoch IS NULL))
+) WITHOUT ROWID;
+CREATE TABLE scopes (
+    identity TEXT PRIMARY KEY NOT NULL,
+    managed_locator TEXT REFERENCES managed_sessions(locator),
+    revision INTEGER NOT NULL CHECK(revision >= 0),
+    processing_start INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processing_start)='integer' AND processing_start >= 0),
+    processed_through INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processed_through)='integer' AND processed_through >= processing_start)
+) WITHOUT ROWID;
+CREATE TABLE records (
+    scope TEXT NOT NULL REFERENCES scopes(identity),
+    id TEXT NOT NULL,
+    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+    payload TEXT NOT NULL,
+    admitted_classification TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    created_revision INTEGER NOT NULL CHECK(typeof(created_revision)='integer' AND created_revision > 0),
+    append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal >= 0 AND append_ordinal < 64),
+    PRIMARY KEY(scope,id),
+    UNIQUE(scope,created_revision,append_ordinal)
+) WITHOUT ROWID;
+-- Empty under ordinary writes. This bounded scalar index lets page reads reject
+-- invalid coordinates even outside the selected window, without scanning payloads.
+CREATE INDEX records_invalid_coordinates ON records(scope)
+WHERE typeof(created_revision)!='integer' OR created_revision<=0
+   OR typeof(append_ordinal)!='integer' OR append_ordinal<0 OR append_ordinal>=64;
+CREATE TABLE vectors (
+    scope TEXT NOT NULL,
+    canonical_space TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    vector_bytes BLOB NOT NULL,
+    byte_digest TEXT NOT NULL,
+    created_revision INTEGER NOT NULL CHECK(typeof(created_revision)='integer' AND created_revision>0),
+    PRIMARY KEY(scope,canonical_space,record_id),
+    FOREIGN KEY(scope,record_id) REFERENCES records(scope,id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE sources (
+    scope TEXT NOT NULL REFERENCES scopes(identity),
+    id TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    PRIMARY KEY(scope,id)
+) WITHOUT ROWID;
+CREATE TABLE edges (
+    scope TEXT NOT NULL,
+    child TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    source_id TEXT,
+    parent_id TEXT,
+    PRIMARY KEY(scope,child,ordinal),
+    UNIQUE(scope,child,source_id),
+    UNIQUE(scope,child,parent_id),
+    CHECK((source_id IS NULL) != (parent_id IS NULL)),
+    FOREIGN KEY(scope,child) REFERENCES records(scope,id),
+    FOREIGN KEY(scope,source_id) REFERENCES sources(scope,id),
+    FOREIGN KEY(scope,parent_id) REFERENCES records(scope,id)
+) WITHOUT ROWID;
+CREATE TABLE admission_targets (
+    scope TEXT NOT NULL REFERENCES scopes(identity),
+    advancement_id TEXT NOT NULL,
+    recorded_revision INTEGER NOT NULL CHECK(recorded_revision > 0),
+    payload TEXT NOT NULL,
+    capture_format TEXT,
+    messages_json TEXT,
+    PRIMARY KEY(scope,advancement_id),
+    UNIQUE(scope,recorded_revision)
+) WITHOUT ROWID;
+CREATE TABLE source_bindings (
+    scope TEXT NOT NULL, id TEXT NOT NULL, origin TEXT NOT NULL,
+    PRIMARY KEY(scope,id),
+    FOREIGN KEY(scope,id) REFERENCES sources(scope,id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE record_positions (
+    scope TEXT NOT NULL, id TEXT NOT NULL,
+    processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
+    bounds TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK(origin IN ('observer','reflector','maintenance')),
+    PRIMARY KEY(scope,id),
+    FOREIGN KEY(scope,id) REFERENCES records(scope,id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE stage_progress (
+    scope TEXT NOT NULL REFERENCES scopes(identity) ON DELETE CASCADE,
+    processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
+    stage TEXT NOT NULL CHECK(stage IN ('observer','reflector')),
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0),
+    cursor TEXT NOT NULL,
+    last_batch_id TEXT, last_batch_digest TEXT, last_result TEXT,
+    CHECK((revision=0 AND last_batch_id IS NULL AND last_batch_digest IS NULL AND last_result IS NULL)
+       OR (revision>0 AND last_batch_id IS NOT NULL AND last_batch_digest IS NOT NULL AND last_result IS NOT NULL)),
+    PRIMARY KEY(scope,processing_start,stage)
+) WITHOUT ROWID;
+CREATE INDEX record_positions_window ON record_positions(scope,processing_start,id);
+CREATE TABLE maintenance_attempts (
+    scope TEXT NOT NULL, processing_start INTEGER NOT NULL,
+    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+    attempt_id TEXT NOT NULL, attempt_revision INTEGER NOT NULL CHECK(attempt_revision>0),
+    trigger_digest TEXT NOT NULL, descriptor TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('started','failed','no_progress','completed')),
+    batch_id TEXT,
+    PRIMARY KEY(scope,processing_start,kind,attempt_id),
+    UNIQUE(scope,processing_start,kind,attempt_revision),
+    UNIQUE(scope,processing_start,kind,trigger_digest),
+    FOREIGN KEY(scope) REFERENCES scopes(identity)
+) WITHOUT ROWID;
+CREATE TABLE maintenance_batches (
+    scope TEXT NOT NULL, processing_start INTEGER NOT NULL, batch_id TEXT NOT NULL,
+    committed_revision INTEGER NOT NULL CHECK(committed_revision>0),
+    digest TEXT NOT NULL, result TEXT NOT NULL,
+    PRIMARY KEY(scope,processing_start,batch_id),
+    UNIQUE(scope,committed_revision),
+    FOREIGN KEY(scope) REFERENCES scopes(identity)
+) WITHOUT ROWID;
+CREATE TABLE membership_events (
+    scope TEXT NOT NULL, processing_start INTEGER NOT NULL, record_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0), ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<64),
+    batch_id TEXT NOT NULL, action TEXT NOT NULL,
+    PRIMARY KEY(scope,processing_start,revision,ordinal),
+    UNIQUE(scope,processing_start,batch_id,record_id),
+    FOREIGN KEY(scope,record_id) REFERENCES records(scope,id),
+    FOREIGN KEY(scope,processing_start,batch_id) REFERENCES maintenance_batches(scope,processing_start,batch_id)
+) WITHOUT ROWID;
+CREATE INDEX membership_events_latest ON membership_events(scope,processing_start,record_id,revision DESC,ordinal DESC);
+-- Immutable selection metadata and its independent per-window head.
+CREATE TABLE projection_manifests (
+    scope TEXT NOT NULL REFERENCES scopes(identity),
+    selection_id TEXT NOT NULL,
+    processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
+    selection_revision INTEGER NOT NULL CHECK(typeof(selection_revision)='integer' AND selection_revision>0),
+    digest TEXT NOT NULL,
+    manifest TEXT NOT NULL,
+    PRIMARY KEY(scope,selection_id),
+    UNIQUE(scope,processing_start,selection_revision),
+    UNIQUE(scope,processing_start,selection_id,selection_revision,digest)
+) WITHOUT ROWID;
+CREATE TABLE projection_heads (
+    scope TEXT NOT NULL,
+    processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
+    selection_id TEXT NOT NULL,
+    selection_revision INTEGER NOT NULL CHECK(typeof(selection_revision)='integer' AND selection_revision>0),
+    digest TEXT NOT NULL,
+    PRIMARY KEY(scope,processing_start),
+    FOREIGN KEY(scope,processing_start,selection_id,selection_revision,digest)
+      REFERENCES projection_manifests(scope,processing_start,selection_id,selection_revision,digest)
+) WITHOUT ROWID;
+-- Immutable per-addition examination attachments belong to their batch, not a
+-- progress service. Reflection additions have no observation examination claim.
+CREATE TABLE maintenance_examination (
+    scope TEXT NOT NULL, record_id TEXT NOT NULL, processing_start INTEGER NOT NULL,
+    batch_id TEXT NOT NULL, evidence TEXT NOT NULL,
+    PRIMARY KEY(scope,record_id),
+    FOREIGN KEY(scope,record_id) REFERENCES records(scope,id),
+    FOREIGN KEY(scope,processing_start,batch_id) REFERENCES maintenance_batches(scope,processing_start,batch_id)
+) WITHOUT ROWID;
+";
