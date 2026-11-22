@@ -38,6 +38,9 @@ import { captureVectorCommand, validateVectorReply } from "@efpiva/observational
 import type { RecordHeaderPage, VectorMetadataPage, VectorPutOutcome, VectorRanking } from "@efpiva/observational-memory/vector-index-wire";
 import { documentBatches, indexItems, indexSpace, ownHeaderSearch, ownIndexPage, verifyIndexEmbedding, INDEX_BYTES } from "./indexing.ts";
 import type { HeaderSearchRequest, HeaderSearchResult, IndexDocument, IndexPageRequest, IndexPageResult, IndexUnavailable } from "./indexing.ts";
+import { createHistoricalScopeAccess } from "./historical-access.ts";
+import type { HistoricalScopeAccess } from "./historical-access.ts";
+import type { HistoricalDescriptor } from "@efpiva/observational-memory/runtime-store";
 
 /** Complete protected evidence at one captured cut, not freshness or model delivery. */
 export interface ProtectedMemoryAccounting {
@@ -56,6 +59,8 @@ export interface SessionActivation { readonly agentId: string; readonly sessionK
 export interface SessionInspectionAccess { readInspection(): Promise<Inspection> }
 export interface SessionScopeAccess {
   readonly scope: Readonly<RuntimeScope>;
+  /** Trusted background-only sealed import. No discovery, acquisition or ordinary exposure. */
+  forHistoricalImport(descriptor: HistoricalDescriptor): HistoricalScopeAccess;
   readCheckpoint(): Promise<Readonly<ProcessingCheckpoint>>;
   prepareObserver(): Promise<ObserverInput | null>;
   prepareReflector(): Promise<ReflectorInput | null>;
@@ -222,12 +227,12 @@ export async function createSessionAccess(activation: SessionActivation, options
       const captured = Object.freeze(runtimeScope(value)), key = JSON.stringify(captured), scope = catalog.get(key);
       if (!scope) return refuse();
       const bound = Object.freeze(policyScope(recorderScope({ ...scope, nativeGeneration: scope.nativeGeneration ?? undefined }, false)));
-      function makeBoundary(mode: "inspection" | "source_access" | "record_access" | "stage" | "record_read" | "source_read" | "recall" | "embedding" | "index_metadata" | "index_commit" | "index_rank" | "projection" | "projection_commit" | "projection_readback", manifest?: InputManifest, embedding?: EmbeddingGuardRequest,
-        projection?: { readonly digest?: string; check(): Promise<void> }): PolicyBoundary {
+      function makeBoundary(mode: "inspection" | "source_access" | "record_access" | "stage" | "record_read" | "source_read" | "recall" | "embedding" | "index_metadata" | "index_commit" | "index_rank" | "projection" | "projection_commit" | "projection_readback" | "historical_source" | "historical_record" | "historical_stage", manifest?: InputManifest, embedding?: EmbeddingGuardRequest,
+        projection?: { readonly digest?: string; check(): Promise<void> }, historical?: () => Promise<void>): PolicyBoundary {
         live();
         if (boundaries.size >= 64) return refuse();
         const context: PolicyContext = Object.freeze({ scope: bound, policyRevision: env.revision, classificationMode: "not_configured", trustedCaller: PLUGIN_ID });
-        async function authorized() { await checkpoint(scope!); if (mode === "projection" || mode === "projection_commit") await projection!.check(); live(); }
+        async function authorized() { await checkpoint(scope!); if (mode === "projection" || mode === "projection_commit") await projection!.check(); if (historical) await historical(); live(); }
         const hostPolicy: PolicyHost = {
           apiVersion: 2,
           async resolvePolicyContext() { await authorized(); return context; },
@@ -235,7 +240,7 @@ export async function createSessionAccess(activation: SessionActivation, options
             await authorized();
             const r = binding.request;
             const allowed = mode === "inspection" ? !!actorCurrent && r.action === "record_access" && r.manifest.length === 0 && !("proposed" in r)
-              : r.action === "storage_resolution" ? mode === "stage" && r.manifest.length === 0
+              : r.action === "storage_resolution" ? (mode === "stage" || mode === "historical_stage") && r.manifest.length === 0
               : mode === "index_metadata" || mode === "index_commit" || mode === "index_rank"
                 ? !actorCurrent && r.action === (mode === "index_metadata" ? "record_access" : mode === "index_commit" ? "commit" : "search_rank")
                   && !!manifest?.length && same(r.manifest, manifest) && !("proposed" in r)
@@ -245,6 +250,10 @@ export async function createSessionAccess(activation: SessionActivation, options
                 : mode === "projection" ? !!projectionCurrent && ["projection", "classification_admission"].includes(r.action)
                   && same(r.manifest, manifest) && "proposed" in r && same(r.proposed, { kind: "not_configured" })
                   && (r.action === "classification_admission" || ("contentDigest" in r && r.contentDigest === projection!.digest))
+                : mode === "historical_source" || mode === "historical_record" ? !foregroundCurrent && !!manifest?.length
+                  && r.action === (mode === "historical_source" ? "source_access" : "record_access") && same(r.manifest, manifest) && !("proposed" in r)
+                : mode === "historical_stage" ? !foregroundCurrent && !!manifest?.length
+                  && ["model_request", "classification_admission", "commit"].includes(r.action) && same(r.manifest, manifest)
                 : mode === "stage" ? ["model_request", "classification_admission", "commit"].includes(r.action) && same(r.manifest, manifest)
                 : mode === "recall" ? ["recall", "classification_admission"].includes(r.action) && same(r.manifest, manifest)
                   : mode === "record_read" || mode === "source_read"
@@ -259,7 +268,7 @@ export async function createSessionAccess(activation: SessionActivation, options
                 && same(binding.proposed, { kind: "not_configured" }) && same(binding.admitted, { kind: "not_configured" }));
             return allowed ? { status: "allowed", value: binding } : { status: "denied" };
           },
-          async resolveStorage() { await authorized(); return mode === "stage"
+          async resolveStorage() { await authorized(); return mode === "stage" || mode === "historical_stage"
             ? { status: "allowed", value: { context, mode: "local_database", databasePath: identity!.databasePath } } : { status: "denied" }; },
           subscribeInvalidation(_scope, invalidate) { invalidators.add(invalidate); return () => { invalidators.delete(invalidate); }; },
         };
@@ -772,6 +781,12 @@ export async function createSessionAccess(activation: SessionActivation, options
         },
       });
       return Object.freeze({ scope, indexMemoryPage, searchMemoryHeaders, readActiveMemorySnapshot, prepareMemoryAccounting, prepareProjectionMemory,
+        forHistoricalImport(descriptor: HistoricalDescriptor) {
+          if (foregroundCurrent) return refuse();
+          return createHistoricalScopeAccess(descriptor, { scope, bound, databasePath: identity!.databasePath, store, live, current, supervise,
+            manifest: value => ownedManifest(value, bound),
+            boundary: (mode, manifest, check) => makeBoundary(mode, manifest, undefined, undefined, check) });
+        },
         async readMemoryMemberships(request: { readonly processingStart: string; readonly cut: string; readonly headers: readonly RecordHeader[] }): Promise<readonly RecordMembership[]> {
           let args: { processingStart: string; cut: string; headers: readonly RecordHeader[] }, manifest: InputManifest;
           try {

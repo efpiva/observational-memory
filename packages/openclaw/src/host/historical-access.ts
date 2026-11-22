@@ -1,0 +1,122 @@
+import { createHash } from "node:crypto";
+import { plainData } from "@efpiva/observational-memory/admission-wire";
+import { historicalDescriptor, historicalObserverInput, historicalReflectorInput } from "@efpiva/observational-memory/historical-source-input";
+import { captureRuntimeRequest, validateRuntimeReply } from "@efpiva/observational-memory/runtime-store-wire";
+import type { HistoricalDescriptor, HistoricalEntryPage, HistoricalHeaderPage, HistoricalImportStatus, HistoricalObserverInput, HistoricalRecord, HistoricalReflectorInput, HistoricalSourceHeaderPage, HistoricalStageProgress, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
+import type { InputManifest, PolicyBoundary, PolicyScope } from "@efpiva/observational-memory/policy/types";
+
+const BYTES = 2 * 1024 * 1024;
+const nc = Object.freeze({ kind: "not_configured" } as const);
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const refuse = (): never => { throw new Error("OM_HISTORICAL_ACCESS_REFUSED"); };
+export interface HistoricalScopeAccess {
+  readonly descriptor: HistoricalDescriptor;
+  prepareObserver(): Promise<HistoricalObserverInput | null>;
+  prepareReflector(): Promise<HistoricalReflectorInput | null>;
+  createStagePolicy(manifest: InputManifest): PolicyBoundary;
+}
+/** Internal dependencies only. SessionAccess retains all lifecycle and authority ownership. */
+export interface HistoricalAccessDependencies {
+  readonly scope: RuntimeScope;
+  readonly bound: PolicyScope;
+  readonly databasePath: string;
+  readonly store: Pick<RuntimeStore, "readHistoricalImportStatus" | "readHistoricalStageProgress" | "readHistoricalSourceHeaders" | "readHistoricalEntriesBound" | "readHistoricalRecordHeaders" | "readHistoricalRecordBody">;
+  live(): void;
+  current(): Promise<void>;
+  supervise<T>(operation: () => Promise<T>): Promise<T>;
+  manifest(value: InputManifest): InputManifest;
+  boundary(mode: "historical_source" | "historical_record" | "historical_stage", manifest: InputManifest, check: () => Promise<void>): PolicyBoundary;
+}
+
+export function createHistoricalScopeAccess(value: HistoricalDescriptor, deps: HistoricalAccessDependencies): HistoricalScopeAccess {
+  deps.live();
+  const descriptor = historicalDescriptor(value, deps.scope);
+  if (descriptor.sourceFormat !== "openclaw-2026.11.5/session-v3") return refuse();
+  const digest = createHash("sha256").update("om-historical-container-v1\0").update(JSON.stringify(descriptor)).digest("hex");
+  const container = deps.manifest([{ kind: "read", id: `historical-import:${descriptor.importId}`, scope: deps.bound, contentDigest: digest, classification: nc }]);
+  const request = Object.freeze({ databasePath: deps.databasePath, scope: deps.scope, descriptor });
+  // One current prepared page, not an import catalog, work queue or authorization registry.
+  let prepared: InputManifest | null = null;
+  async function read<T>(operation: Parameters<typeof captureRuntimeRequest>[0], args: Record<string, unknown>, effect: () => Promise<RuntimeResult<T>>): Promise<T> {
+    const captured = captureRuntimeRequest(operation, args);
+    const raw = await effect();
+    // Own and validate the result inside the guard, before post-effect authority awaits.
+    const r = plainData(raw, ["wireVersion", "status", "scope", "result", "code"], ["scope", "result", "code"]);
+    const reply = validateRuntimeReply(JSON.stringify(r.status === "ok" ? { ...r, operation } : r), captured);
+    if (reply.status !== "ok" || !("result" in reply)) return refuse();
+    return reply.result as T;
+  }
+  async function check() {
+    await deps.current(); deps.live();
+    const args = { databasePath: deps.databasePath, scope: deps.scope, importId: descriptor.importId };
+    const status = await read<HistoricalImportStatus | null>("read_historical_import_status", args, () => deps.store.readHistoricalImportStatus(args));
+    if (!status?.sealed || !same(status.descriptor, descriptor)) return refuse();
+    await deps.current(); deps.live();
+  }
+  async function guard<T>(mode: "historical_source" | "historical_record", manifest: InputManifest, effect: () => Promise<T>): Promise<T> {
+    const boundary = deps.boundary(mode, manifest, check);
+    try {
+      const result = await boundary.guard({ action: mode === "historical_source" ? "source_access" : "record_access", manifest }, effect);
+      if (result.status !== "allowed") return refuse();
+      deps.live(); return result.value;
+    } finally { boundary.dispose(); }
+  }
+  const eventManifest = (page: HistoricalSourceHeaderPage) => deps.manifest(page.headers.map(h => ({ kind: "source", id: h.source.entryId, scope: deps.bound, contentDigest: h.source.contentDigest, classification: nc })));
+  const recordManifest = (body: HistoricalRecord) => deps.manifest([{ kind: "observation", id: body.header.id, scope: deps.bound, contentDigest: body.header.payloadDigest, classification: body.record.metadata.admittedClassification }]);
+  return Object.freeze({ descriptor,
+    prepareObserver: () => deps.supervise(async () => {
+      prepared = null;
+      const progressArgs = { ...request, stage: "observer" as const };
+      const progress = await guard("historical_source", container, () => read<HistoricalStageProgress>("read_historical_stage_progress", progressArgs, () => deps.store.readHistoricalStageProgress(progressArgs)));
+      if (progress.cursor.stage !== "observer") return refuse();
+      const startOrdinal = progress.cursor.nextOrdinal;
+      if (startOrdinal === descriptor.expectedEventCount) return null;
+      const headerArgs = { ...request, startOrdinal, limit: 16, maxBytes: BYTES };
+      const page = await guard("historical_source", container, () => read<HistoricalSourceHeaderPage>("read_historical_source_headers", headerArgs, () => deps.store.readHistoricalSourceHeaders(headerArgs)));
+      if (!page.headers.length) return refuse();
+      const inventory = eventManifest(page), manifest = deps.manifest([...container, ...inventory]);
+      const bodyArgs = { ...request, headers: page.headers, maxBytes: BYTES };
+      const bodies = await guard("historical_source", manifest, () => read<HistoricalEntryPage>("read_historical_entries_bound", bodyArgs, () => deps.store.readHistoricalEntriesBound(bodyArgs)));
+      const input = historicalObserverInput({ descriptor, expectedStageRevision: progress.revision, startOrdinal, endOrdinal: page.nextOrdinal,
+        entries: bodies.entries, limit: page.headers.length, maxBytes: BYTES }, deps.scope);
+      deps.live(); prepared = inventory; return input;
+    }),
+    prepareReflector: () => deps.supervise(async () => {
+      prepared = null;
+      const cutArgs = { ...request, kind: "observation" as const, cut: null, after: null, limit: 1 };
+      const first = await guard("historical_record", container, () => read<HistoricalHeaderPage>("read_historical_record_headers", cutArgs, () => deps.store.readHistoricalRecordHeaders(cutArgs)));
+      const cut = first.cut;
+      const headerArgs = { ...request, kind: "observation" as const, cut, after: cut.reflectedAfter, limit: 64 };
+      const page = await guard("historical_record", container, () => read<HistoricalHeaderPage>("read_historical_record_headers", headerArgs, () => deps.store.readHistoricalRecordHeaders(headerArgs)));
+      if (!page.headers.length) return null;
+      const observations: HistoricalRecord[] = [];
+      let input: HistoricalReflectorInput | undefined;
+      for (const header of page.headers) {
+        const manifest = deps.manifest([...container, { kind: "observation", id: header.id, scope: deps.bound, contentDigest: header.payloadDigest, classification: nc }]);
+        const bodyArgs = { ...request, cut, header };
+        const body = await guard("historical_record", manifest, () => read<HistoricalRecord>("read_historical_record_body", bodyArgs, () => deps.store.readHistoricalRecordBody(bodyArgs)));
+        // Headers intentionally contain no labels. Never lower a body's saved labels.
+        if (body.record.metadata.admittedClassification.kind !== "not_configured" || body.record.metadata.proposedClassification.kind !== "not_configured") return refuse();
+        try {
+          input = historicalReflectorInput({ descriptor, expectedStageRevision: cut.reflectorRevision, after: cut.reflectedAfter,
+            upperObserverRevision: cut.observerRevision, observations: [...observations, body], limit: observations.length + 1, maxBytes: BYTES }, deps.scope);
+        } catch {
+          // Body correspondence was already checked separately. Only aggregate fit can fail here.
+          if (!observations.length) return refuse();
+          break;
+        }
+        observations.push(body);
+      }
+      if (!input) return refuse();
+      deps.live(); prepared = deps.manifest(input.observations.flatMap(o => recordManifest(o))); return input;
+    }),
+    createStagePolicy(value: InputManifest) {
+      deps.live(); const inventory = deps.manifest(value);
+      if (!prepared || !same(inventory, prepared)) return refuse();
+      return deps.boundary("historical_stage", inventory, async () => {
+        // Revalidate the independent container grant without adding it to candidate/receipt inventory.
+        await guard("historical_source", container, async () => undefined);
+      });
+    },
+  });
+}

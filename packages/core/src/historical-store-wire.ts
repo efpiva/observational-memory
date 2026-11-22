@@ -150,7 +150,7 @@ export function historicalObserverInput(v: unknown, s: RuntimeScope): Historical
   const r = Object.freeze({ descriptor, expectedStageRevision, startOrdinal, endOrdinal, entries: es, limit, maxBytes });
   if (bytes({ descriptor: coreDescriptor(descriptor), expected_stage_revision: numeric(expectedStageRevision), start_ordinal: numeric(startOrdinal), end_ordinal: numeric(endOrdinal), entries: es.map(coreEntry), limit, max_bytes: maxBytes }) > 8 * 1024 * 1024) invalid(); return r;
 }
-function reflector(v: unknown, s: RuntimeScope): HistoricalReflectorInput {
+export function historicalReflectorInput(v: unknown, s: RuntimeScope): HistoricalReflectorInput {
   const i = plainData(v, ["descriptor", "expectedStageRevision", "after", "upperObserverRevision", "limit", "maxBytes", "observations"]), descriptor = historicalDescriptor(i.descriptor, s), expectedStageRevision = rev(i.expectedStageRevision), after = i.after === null ? null : coordinate(i.after), upperObserverRevision = rev(i.upperObserverRevision), limit = bounded(i.limit, 64), maxBytes = bounded(i.maxBytes, PAGE);
   if ((expectedStageRevision === "0") !== (after === null) || (after !== null && !le(after.stageRevision, upperObserverRevision))) invalid();
   const c = { observerRevision: upperObserverRevision, reflectorRevision: expectedStageRevision, reflectedAfter: after };
@@ -205,7 +205,7 @@ export function captureHistoricalCommand(op: HistoricalOperation, r: Data, s: Ru
     return { batchId: id(r.batchId), input, dispositions, records };
   }
   if (op === "commit_historical_reflector") {
-    const input = reflector(r.input, s), records = memoryRecords(r.records);
+    const input = historicalReflectorInput(r.input, s), records = memoryRecords(r.records);
     for (const r of records) { if (r.derivation.kind !== "reflection" || r.derivation.observationIds.some(id => !input.observations.some(o => o.header.id === id))) invalid(); }
     return { batchId: id(r.batchId), input, records };
   }
@@ -244,7 +244,7 @@ export function validateHistoricalReply(op: HistoricalOperation, v: unknown, c: 
     if (r.stageRevision !== (BigInt(i.expectedStageRevision) + 1n).toString()) invalid(); equal(r.cursor, expected); equal(r.recordIds, (c.records as readonly MemoryRecord[]).map(r => r.id)); return r;
   }
   const d = c.descriptor as HistoricalDescriptor;
-  if (op === "prepare_historical_observer" || op === "prepare_historical_reflector") { if (v === null) return null; const i = op === "prepare_historical_observer" ? historicalObserverInput(v, s) : reflector(v, s); equal(i.descriptor, d); if (i.limit !== c.limit || i.maxBytes !== c.maxBytes) invalid(); return i; }
+  if (op === "prepare_historical_observer" || op === "prepare_historical_reflector") { if (v === null) return null; const i = op === "prepare_historical_observer" ? historicalObserverInput(v, s) : historicalReflectorInput(v, s); equal(i.descriptor, d); if (i.limit !== c.limit || i.maxBytes !== c.maxBytes) invalid(); return i; }
   if (op === "read_historical_source_headers") {
     const r = plainData(v, ["descriptor", "headers", "nextOrdinal"]); equal(historicalDescriptor(r.descriptor, s), d);
     const hs = sourceHeaders(r.headers, d, c.startOrdinal as string, c.limit as number, c.maxBytes as number), nextOrdinal = ordinal(r.nextOrdinal);
