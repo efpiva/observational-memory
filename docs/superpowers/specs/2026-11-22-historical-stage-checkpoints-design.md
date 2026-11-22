@@ -30,7 +30,9 @@ Historical results reuse `MemoryRecord`, `SourceReference`, classification and r
 
 Progress is import-local and stage-specific, not a modification of the live `processing_start` or `processed_through` fields. Each Observer commit covers a contiguous prepared source range and persists the per-entry disposition: examined evidence or an explicit supported exclusion. Excluded source is accounted for but never described as examined. Unknown or unsupported content stops the affected range. Every required part of an entry must be complete before an eventual fragmented path can advance past it; whole-entry-only preparation initially refuses an input that cannot fit.
 
-Each Reflector commit covers a finite ordered page of committed observations. Reading or citing an observation alone does not mark it reflected. The same commit saves its examination checkpoint even when the model returns zero reflections. Newer intake or unrelated live work does not stale a valid historical stage solely by changing the ordinary scope revision.
+Each Reflector commit covers a finite ordered page of committed observations. Reading or citing an observation alone does not mark it reflected. The same commit saves its examination checkpoint and each examined observation's first Reflector revision even when the model returns zero reflections. This write-once metadata lets exact reads validate older cuts rather than infer their examination state from the current frontier. Newer intake or unrelated live work does not stale a valid historical stage solely by changing the ordinary scope revision.
+
+Historical result enumeration retains one finite cut across pages. A continuation must supply that cut and cannot include newer records or newer examination state. Header reads remain metadata-only. A separately authorized record-body read verifies the selected payload and bounded citation metadata without hydrating original source JSON; explicit source reads retain original-payload integrity verification. These are accepted HIST-001 through HIST-003 review repairs, not an expansion of reader authority.
 
 For an uncertain database result, do not rerun inference or issue another write automatically. Read the exact saved batch/progress identity. A known saved result is preserved; unresolved outcomes remain labelled unconfirmed.
 
@@ -49,7 +51,7 @@ The migration endpoint includes validated use within the originating session. Th
 ## Compatibility and operational constraints
 
 - Preserve the nine scope dimensions, managed locator identity and retirement checks.
-- Schema changes must refuse older databases without mutation. Do not upgrade or replace the existing Beacon OM database as part of source implementation. Use a new disposable test database for the new schema and preserve the old one.
+- Schema changes must refuse older databases without mutation. The initial historical schema was 13; the accepted examination-metadata repair advances development storage to 14 and refuses schemas 1–13 without migration. Do not upgrade or replace the existing Beacon OM database as part of source implementation. Use a new disposable test database for the new schema and preserve the old one.
 - Do not change accepted-turn wire semantics, worker tools, fallback behavior, package versions or public releases merely to add storage.
 - No source transcript mutation, private SDK imports, host patches, new credential routes, deleted archive restoration, cross-session memory or public publication.
 - The approved targets remain the actual direct conversation and topics. A separately routed canonical-main group is not implicitly included.
