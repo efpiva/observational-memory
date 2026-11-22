@@ -153,6 +153,29 @@ fn entry(e: &HistoricalEntry) -> Value {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SourceHeaderIn {
+    ordinal: Decimal,
+    native: NativeIn,
+    source: SourceIn,
+    origin: HistoricalOrigin,
+    encoded_bytes: Decimal,
+}
+impl SourceHeaderIn {
+    fn core(self) -> Result<HistoricalSourceHeader> {
+        Ok(HistoricalSourceHeader {
+            ordinal: self.ordinal.0,
+            native: self.native.core()?,
+            source: self.source.into_core()?,
+            origin: self.origin,
+            encoded_bytes: size(self.encoded_bytes)?,
+        })
+    }
+}
+fn source_header(h: &HistoricalSourceHeader) -> Value {
+    json!({"ordinal":Decimal(h.ordinal),"native":native(&h.native),"source":source_out(&h.source),"origin":h.origin,"encodedBytes":h.encoded_bytes.to_string()})
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CoordinateIn {
     stage_revision: Decimal,
     append_ordinal: Decimal,
@@ -374,6 +397,22 @@ pub(crate) enum Command {
         #[serde(rename = "maxBytes")]
         max_bytes: u32,
     },
+    ReadHistoricalSourceHeaders {
+        scope: ScopeWire,
+        descriptor: DescriptorIn,
+        #[serde(rename = "startOrdinal")]
+        start_ordinal: Decimal,
+        limit: u32,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u32,
+    },
+    ReadHistoricalEntriesBound {
+        scope: ScopeWire,
+        descriptor: DescriptorIn,
+        headers: Bounded<SourceHeaderIn, 16>,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u32,
+    },
     ReadHistoricalStageProgress {
         scope: ScopeWire,
         descriptor: DescriptorIn,
@@ -509,6 +548,51 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
                 .map_err(stage_code)?;
             (
                 "read_sealed_historical_entries",
+                scope_value(s.scope()),
+                json!({"descriptor":self::descriptor(&v.descriptor),"entries":v.entries.iter().map(entry).collect::<Vec<_>>(),"nextOrdinal":Decimal(v.next_ordinal)}),
+            )
+        }
+        Command::ReadHistoricalSourceHeaders {
+            scope,
+            descriptor,
+            start_ordinal,
+            limit,
+            max_bytes,
+        } => {
+            let (s, d) = open!(scope, descriptor, open_managed_read_only);
+            let v = s
+                .read_historical_source_headers(
+                    &d,
+                    start_ordinal.0,
+                    limit as usize,
+                    max_bytes as usize,
+                )
+                .map_err(stage_code)?;
+            (
+                "read_historical_source_headers",
+                scope_value(s.scope()),
+                json!({"descriptor":self::descriptor(&v.descriptor),"headers":v.headers.iter().map(source_header).collect::<Vec<_>>(),"nextOrdinal":Decimal(v.next_ordinal)}),
+            )
+        }
+        Command::ReadHistoricalEntriesBound {
+            scope,
+            descriptor,
+            headers,
+            max_bytes,
+        } => {
+            let scope: ScopeIdentity = scope.into();
+            let d = descriptor.core(&scope)?;
+            let headers = headers
+                .0
+                .into_iter()
+                .map(SourceHeaderIn::core)
+                .collect::<Result<Vec<_>>>()?;
+            let s = MemoryStore::open_managed_read_only(path, scope).map_err(stage_code)?;
+            let v = s
+                .read_historical_entries_bound(&d, &headers, max_bytes as usize)
+                .map_err(stage_code)?;
+            (
+                "read_historical_entries_bound",
                 scope_value(s.scope()),
                 json!({"descriptor":self::descriptor(&v.descriptor),"entries":v.entries.iter().map(entry).collect::<Vec<_>>(),"nextOrdinal":Decimal(v.next_ordinal)}),
             )

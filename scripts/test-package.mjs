@@ -49,7 +49,7 @@ import { loadPackagedNativeBinding, packagedNativePath } from '${coreName}';
 const require=createRequire(import.meta.url);
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const binding=loadPackagedNativeBinding(), info=binding.getBindingInfo();
-assert.equal(info.apiVersion,25);assert.equal(info.storeSchemaVersion,14);assert.equal(info.runtimeStoreWireVersion,2);
+assert.equal(info.apiVersion,26);assert.equal(info.storeSchemaVersion,14);assert.equal(info.runtimeStoreWireVersion,2);
 const inspect=await binding.inspectJson({capturedJson:'{"hello":"雪"}',objectPaths:[],valuePaths:[['hello']]}); assert.deepEqual(inspect,{wireVersion:1,status:'ok',values:['"雪"']});
 assert.equal(sha(await readFile(packagedNativePath())),${JSON.stringify(nativeSha256)});
 const adapterManifest=require.resolve('${adapterName}/package.json');

@@ -39,7 +39,7 @@ test("inspection actual addon preserves lossless metadata and selected S1 withou
   const request = await f.request(), saved = ok(await store.saveProjection({ ...f.scoped, request }));
   await f.advance("two");
   const before = ok(await store.readInspection(f.scoped));
-  assert.equal(binding.getBindingInfo().apiVersion, 25);
+  assert.equal(binding.getBindingInfo().apiVersion, 26);
   assert.deepEqual(before.scope, f.scope); assert.equal(Object.keys(before.scope).length, 9);
   assert.ok(BigInt(before.revision) > 9007199254740991n);
   assert.equal(before.selected?.head.selectionId, "S1"); assert.deepEqual(before.selected?.head, saved.head);

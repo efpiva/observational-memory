@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { HISTORICAL_OPERATIONS, captureHistoricalCommand, historicalRequestFields, validateHistoricalReply } from "./historical-store-wire.ts";
-import type { HistoricalOperation, HistoricalReply, HistoricalDescriptorRequest, HistoricalStatusRequest, AppendHistoricalEntriesRequest, HistoricalEntriesRequest, HistoricalProgressRequest, PrepareHistoricalRequest, CommitHistoricalObserverRequest, CommitHistoricalReflectorRequest, HistoricalHeadersRequest, HistoricalBodyRequest, HistoricalDispositionsRequest, HistoricalIntakeResult, HistoricalImportStatus, HistoricalEntryPage, HistoricalStageProgress, HistoricalObserverInput, HistoricalReflectorInput, HistoricalCommitResult, HistoricalHeaderPage, HistoricalRecord, HistoricalEntryDisposition } from "./historical-store-wire.ts";
+import type { HistoricalOperation, HistoricalReply, HistoricalDescriptorRequest, HistoricalStatusRequest, AppendHistoricalEntriesRequest, HistoricalEntriesRequest, HistoricalProgressRequest, PrepareHistoricalRequest, CommitHistoricalObserverRequest, CommitHistoricalReflectorRequest, HistoricalHeadersRequest, HistoricalBodyRequest, HistoricalDispositionsRequest, HistoricalEntriesBoundRequest, HistoricalSourceHeaderPage, HistoricalIntakeResult, HistoricalImportStatus, HistoricalEntryPage, HistoricalStageProgress, HistoricalObserverInput, HistoricalReflectorInput, HistoricalCommitResult, HistoricalHeaderPage, HistoricalRecord, HistoricalEntryDisposition } from "./historical-store-wire.ts";
 import { inspection } from "./inspection-wire.ts";
 import type { Inspection } from "./inspection-wire.ts";
 import { PROJECTION_OPERATIONS, captureProjectionCommand, projectionRequestFields, validateProjectionReply } from "./projection-store-wire.ts";
@@ -61,6 +61,9 @@ export interface RuntimeStore {
   appendHistoricalEntries(input: AppendHistoricalEntriesRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
   sealHistoricalImport(input: HistoricalDescriptorRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
   readSealedHistoricalEntries(input: HistoricalEntriesRequest): Promise<RuntimeResult<HistoricalEntryPage>>;
+  /** Header possession is not authorization. Bound reads hydrate exactly the captured set. */
+  readHistoricalSourceHeaders(input: HistoricalEntriesRequest): Promise<RuntimeResult<HistoricalSourceHeaderPage>>;
+  readHistoricalEntriesBound(input: HistoricalEntriesBoundRequest): Promise<RuntimeResult<HistoricalEntryPage>>;
   readHistoricalStageProgress(input: HistoricalProgressRequest): Promise<RuntimeResult<HistoricalStageProgress>>;
   prepareHistoricalObserver(input: PrepareHistoricalRequest): Promise<RuntimeResult<HistoricalObserverInput | null>>;
   prepareHistoricalReflector(input: PrepareHistoricalRequest): Promise<RuntimeResult<HistoricalReflectorInput | null>>;

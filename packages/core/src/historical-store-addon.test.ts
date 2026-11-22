@@ -50,7 +50,7 @@ async function seal(f: Awaited<ReturnType<typeof fixture>>) {
 test("actual historical addon routes retain exact source bytes and confirmed commits across reopen/replay/cuts/reset/retirement", async () => {
   const f = await fixture();
   try {
-    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 25); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 14);
+    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 26); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 14);
     assert.equal(ok(await store.readHistoricalImportStatus({ ...f.scoped, importId: "history" })), null);
     // Seed independent accepted delivery and clean-empty ordinary progress, not a historical adoption.
     const s = f.scoped.scope, messagesJson = '[{"role":"user","content":"ordinary"}]';
@@ -169,6 +169,67 @@ test("record-bound reads do not hydrate raw historical sources; explicit source 
   } finally { f.clean(); }
 });
 
+test("metadata-first addon reads are finite, exact, read-only and independent of Observer progress", async () => {
+  const f = await fixture();
+  try {
+    assert.deepEqual(await store.readHistoricalSourceHeaders({ ...f.request, startOrdinal: "0", limit: 16, maxBytes: 2097152 }), error("READ_BINDING_MISMATCH"));
+    ok(await store.beginHistoricalImport(f.request));
+    assert.deepEqual(await store.readHistoricalSourceHeaders({ ...f.request, startOrdinal: "0", limit: 16, maxBytes: 2097152 }), error("INVALID_REQUEST"));
+    await seal(f);
+    const ordinary = ok(await store.readProjectionState(f.scoped)), progress = ok(await store.readHistoricalStageProgress({ ...f.request, stage: "observer" }));
+    const budget = Buffer.byteLength(f.entries[0].rawJson), request = { ...f.request, startOrdinal: "0", limit: 16, maxBytes: budget };
+    const page = ok(await store.readHistoricalSourceHeaders(request));
+    assert.equal(page.headers.length, 1); assert.equal(page.nextOrdinal, "1");
+    assert.equal(page.headers[0].encodedBytes, String(budget)); assert.deepEqual(page.headers[0].native, f.entries[0].native);
+    assert.equal("rawJson" in page.headers[0], false);
+    assert.deepEqual(await store.readHistoricalSourceHeaders({ ...request, maxBytes: budget - 1 }), error("TOO_LARGE"));
+    const bound = { ...f.request, headers: page.headers, maxBytes: budget }, body = ok(await store.readHistoricalEntriesBound(bound));
+    assert.equal(body.entries[0].rawJson, f.entries[0].rawJson); assert.equal(body.nextOrdinal, "1");
+    assert.deepEqual(ok(await loadNativeBinding(addon).runtimeStore.readHistoricalEntriesBound(bound)), body);
+    assert.deepEqual(ok(await store.readProjectionState(f.scoped)), ordinary);
+    assert.deepEqual(ok(await store.readHistoricalStageProgress({ ...f.request, stage: "observer" })), progress);
+    const second = ok(await store.readHistoricalSourceHeaders({ ...request, startOrdinal: "1", limit: 1, maxBytes: 2097152 })); assert.equal(second.nextOrdinal, "2");
+    const third = ok(await store.readHistoricalSourceHeaders({ ...request, startOrdinal: "2" })); assert.equal(third.nextOrdinal, "3");
+    assert.deepEqual(ok(await store.readHistoricalSourceHeaders({ ...request, startOrdinal: "3" })).headers, []);
+    // Construct the existing Observer input from the captured progress and exact selected bodies.
+    const input: HistoricalObserverInput = { descriptor: f.descriptor, expectedStageRevision: progress.revision, startOrdinal: page.headers[0].ordinal, endOrdinal: body.nextOrdinal, entries: body.entries, limit: page.headers.length, maxBytes: budget };
+    const commit = { ...f.scoped, batchId: "selected", input, dispositions: [{ ordinal: "0", disposition: { kind: "examined" as const } }], records: [] };
+    ok(await store.commitHistoricalObserver(commit));
+    assert.deepEqual(ok(await store.readHistoricalSourceHeaders(request)), page); assert.deepEqual(ok(await store.readHistoricalEntriesBound(bound)), body);
+    assert.deepEqual(await store.commitHistoricalObserver({ ...commit, batchId: "stale" }), error("STALE_PROGRESS"));
+    assert.equal((await store.resetLocator({ databasePath: f.databasePath, locator: f.acquire.locator })).status, "ok");
+    assert.deepEqual(ok(await store.readHistoricalEntriesBound(bound)), body);
+    const reopen = spawnSync(process.execPath, ["--conditions=development", "--input-type=module", "-e", `import assert from 'node:assert/strict'; import {loadNativeBinding} from ${JSON.stringify(fileURLToPath(new URL("./bridge.ts", import.meta.url)))}; const r=await loadNativeBinding(${JSON.stringify(addon)}).runtimeStore.readHistoricalEntriesBound(${JSON.stringify(bound)}); assert.equal(r.status,'ok'); assert.equal(r.result.entries[0].rawJson,${JSON.stringify(f.entries[0].rawJson)});`], { encoding: "utf8", timeout: 15000 }); assert.equal(reopen.status, 0, reopen.stderr);
+    ok(await store.retire(f.scoped));
+    assert.deepEqual(await store.readHistoricalSourceHeaders(request), error("RETIRED_SCOPE")); assert.deepEqual(await store.readHistoricalEntriesBound(bound), error("RETIRED_SCOPE"));
+  } finally { f.clean(); }
+});
+
+test("actual bound source reads check all headers before raw hydration and never read payload lookahead", async () => {
+  const f = await fixture();
+  try {
+    await seal(f);
+    const request = { ...f.request, startOrdinal: "0", limit: 16, maxBytes: 2097152 }, page = ok(await store.readHistoricalSourceHeaders(request));
+    const db = new DatabaseSync(f.databasePath);
+    db.prepare("UPDATE historical_entries SET raw_json=? WHERE ordinal=0").run("x".repeat(Buffer.byteLength(f.entries[0].rawJson)));
+    assert.deepEqual(ok(await store.readHistoricalSourceHeaders(request)), page, "same-byte raw corruption is invisible to metadata");
+    const bound = { ...f.request, headers: page.headers.slice(0, 2), maxBytes: 2097152 };
+    const changed = bound.headers.map((h, i) => i === 1 ? { ...h, native: { ...h.native, entryId: "mutated" } } : h);
+    const command = { operation: "read_historical_entries_bound", scope: f.scoped.scope, descriptor: f.descriptor, headers: changed, maxBytes: 2097152 }, wire = { wireVersion: 2, databasePath: f.databasePath, command };
+    assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(wire))), error("READ_BINDING_MISMATCH"), "later header mismatch precedes earlier body corruption");
+    assert.deepEqual(await store.readHistoricalEntriesBound(bound), error("INVALID_STORED_DATA"));
+    const later = ok(await store.readHistoricalEntriesBound({ ...f.request, headers: page.headers.slice(1, 2), maxBytes: 2097152 })); assert.equal(later.entries[0].rawJson, f.entries[1].rawJson);
+    db.prepare("UPDATE historical_entries SET raw_json=? WHERE ordinal=0").run(f.entries[0].rawJson);
+    db.prepare("UPDATE historical_entries SET raw_json=? WHERE ordinal=1").run("x".repeat(Buffer.byteLength(f.entries[1].rawJson)));
+    const first = { ...f.request, headers: page.headers.slice(0, 1), maxBytes: 2097152 };
+    assert.equal(ok(await store.readHistoricalEntriesBound(first)).entries[0].rawJson, f.entries[0].rawJson);
+    assert.equal(ok(await store.readHistoricalSourceHeaders({ ...request, maxBytes: Buffer.byteLength(f.entries[0].rawJson) })).nextOrdinal, "1");
+    for (const malformed of [JSON.stringify(wire).replace('"maxBytes":2097152', '"maxBytes":2097152,"maxBytes":2097152'), JSON.stringify({ ...wire, command: { ...command, extra: true } }), JSON.stringify(wire).replace('"parentEntryId":null,', ''), JSON.stringify({ ...wire, command: { ...command, descriptor: { ...f.descriptor, scope: { ...f.scoped.scope, pluginScopeEpoch: "foreign" } } } })]) assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(malformed)), error("INVALID_REQUEST"));
+    db.exec("DELETE FROM historical_entries WHERE ordinal=1");
+    assert.deepEqual(await store.readHistoricalEntriesBound(bound), error("READ_BINDING_MISMATCH")); db.close();
+  } finally { f.clean(); }
+});
+
 test("empty sealed snapshots retain no-input nulls and explicit zero progress", async () => {
   const f = await fixture(0);
   try {
@@ -177,6 +238,7 @@ test("empty sealed snapshots retain no-input nulls and explicit zero progress", 
       const progress = ok(await store.readHistoricalStageProgress({ ...f.request, stage })); assert.equal(progress.revision, "0"); assert.equal(progress.lastResult, null);
     }
     assert.equal(ok(await store.prepareHistoricalObserver({ ...f.request, limit: 16, maxBytes: 2097152 })), null);
+    assert.deepEqual(ok(await store.readHistoricalSourceHeaders({ ...f.request, startOrdinal: "0", limit: 16, maxBytes: 2097152 })).headers, []);
     assert.equal(ok(await store.prepareHistoricalReflector({ ...f.request, limit: 64, maxBytes: 2097152 })), null);
     assert.deepEqual(ok(await store.readHistoricalRecordHeaders({ ...f.request, kind: "observation", cut: null, after: null, limit: 64 })).headers, []);
   } finally { f.clean(); }

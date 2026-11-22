@@ -51,6 +51,8 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     appendHistoricalEntries: input => invoke("append_historical_entries", input),
     sealHistoricalImport: input => invoke("seal_historical_import", input),
     readSealedHistoricalEntries: input => invoke("read_sealed_historical_entries", input),
+    readHistoricalSourceHeaders: input => invoke("read_historical_source_headers", input),
+    readHistoricalEntriesBound: input => invoke("read_historical_entries_bound", input),
     readHistoricalStageProgress: input => invoke("read_historical_stage_progress", input),
     prepareHistoricalObserver: input => invoke("prepare_historical_observer", input),
     prepareHistoricalReflector: input => invoke("prepare_historical_reflector", input),

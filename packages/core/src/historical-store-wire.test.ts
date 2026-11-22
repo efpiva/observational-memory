@@ -13,6 +13,7 @@ const descriptor: HistoricalDescriptor = { scope, importId: "import", sourceForm
 const contentDigest = sha("om-historical-event-json-v1\0", rawJson);
 const sourceId = `historical:${sha("om-historical-source-id-v1\0", JSON.stringify([coreScope(scope), "import", descriptor.snapshotDigest, 0, contentDigest]))}`;
 const entry: HistoricalEntry = { ordinal: "0", rawJson, native: { entryId: "native", parentEntryId: null, timestamp: { kind: "unix_millis", value: "-9007199254740993" } }, source: { entryId: sourceId, contentDigest, parentEntryId: null, sequence: null, timestamp: { kind: "unix_millis", value: "-9007199254740993" } }, origin: { kind: "historical_snapshot", acceptance: "acceptance_unknown" } };
+const sourceHeader = { ordinal: entry.ordinal, native: entry.native, source: entry.source, origin: entry.origin, encodedBytes: String(Buffer.byteLength(rawJson)) };
 const observer: HistoricalObserverInput = { descriptor, expectedStageRevision: "0", startOrdinal: "0", endOrdinal: "1", entries: [entry], limit: 16, maxBytes: 2097152 };
 const record: MemoryRecord = { id: "observation", text: "protected text", metadata: { sourceTime: entry.source.timestamp, eventTime: { kind: "unix_millis", value: "9223372036854775807" }, importance: "high", proposedClassification: { kind: "not_configured" }, admittedClassification: { kind: "not_configured" }, policyRevision: null, explanation: null }, derivation: { kind: "observation", sources: [entry.source] } };
 const payload = coreRecordPayload(record);
@@ -121,6 +122,60 @@ test("status, finite-cut headers, entry pages and dispositions refuse mismatched
   for (const r of [{ ...hp, cut: { ...ct, observerRevision: "2" } }, { ...hp, kind: "reflection" }, { ...hp, next: null }, { ...hp, headers: [header, header] }]) assert.throws(() => parse("read_historical_record_headers", hr, r));
   assert.equal(parse("read_historical_dispositions", { ...scoped, descriptor, startOrdinal: "0", limit: 16 }, [{ ordinal: "0", disposition: { kind: "excluded", reason: "runtime_bookkeeping" } }]).status, "ok");
   assert.throws(() => parse("read_historical_dispositions", { ...scoped, descriptor, startOrdinal: "0", limit: 16 }, [{ ordinal: "0", disposition: { kind: "examined", reason: "runtime_bookkeeping" } }]));
+});
+
+test("metadata-first source replies bind headers without claiming raw integrity and bound replies require exact bodies", () => {
+  const req = { ...requested, startOrdinal: "0" }, page = { descriptor, headers: [sourceHeader], nextOrdinal: "1" };
+  assert.equal(parse("read_historical_source_headers", req, page).status, "ok");
+  const bound = { ...scoped, descriptor, headers: [sourceHeader], maxBytes: Buffer.byteLength(rawJson) };
+  assert.equal(parse("read_historical_entries_bound", bound, { descriptor, entries: [entry], nextOrdinal: "1" }).status, "ok");
+  // Metadata can attest syntax/ID derivation, not recompute an absent raw event digest.
+  const claimedDigest = "0".repeat(64);
+  const claimed = { ...sourceHeader, source: { ...sourceHeader.source, contentDigest: claimedDigest, entryId: `historical:${sha("om-historical-source-id-v1\0", JSON.stringify([coreScope(scope), descriptor.importId, descriptor.snapshotDigest, 0, claimedDigest]))}` } };
+  assert.equal(parse("read_historical_source_headers", req, { ...page, headers: [claimed] }).status, "ok");
+  assert.throws(() => parse("read_historical_entries_bound", { ...bound, headers: [claimed] }, { descriptor, entries: [entry], nextOrdinal: "1" }));
+  for (const mutate of [
+    (h: any) => { h.encodedBytes = String(rawJson.length); },
+    (h: any) => { h.encodedBytes = "01"; },
+    (h: any) => { h.encodedBytes = "0"; },
+    (h: any) => { h.source.entryId = "historical:" + "0".repeat(64); },
+    (h: any) => { h.source.timestamp.value = "-9007199254740992"; },
+    (h: any) => { h.source.sequence = "0"; },
+    (h: any) => { h.origin.acceptance = "accepted"; },
+    (h: any) => { delete h.native.parentEntryId; },
+    (h: any) => { h.ordinal = "1"; },
+  ]) {
+    const h = structuredClone(sourceHeader); mutate(h);
+    if (h.encodedBytes === String(rawJson.length)) {
+      // A plausible length is metadata only; mismatch is detected once the body arrives.
+      assert.equal(parse("read_historical_source_headers", req, { ...page, headers: [h] }).status, "ok");
+      assert.throws(() => parse("read_historical_entries_bound", { ...bound, headers: [h] }, { descriptor, entries: [entry], nextOrdinal: "1" }));
+    } else assert.throws(() => parse("read_historical_source_headers", req, { ...page, headers: [h] }));
+  }
+  for (const malformed of [{ ...page, headers: [] }, { ...page, nextOrdinal: "0" }, { ...page, headers: [sourceHeader, sourceHeader] }, { ...page, rawJson }, { ...page, descriptor: { ...descriptor, importId: "foreign" } }]) assert.throws(() => parse("read_historical_source_headers", req, malformed));
+  for (const malformed of [{ descriptor, entries: [], nextOrdinal: "0" }, { descriptor, entries: [{ ...entry, rawJson: rawJson.trim() }], nextOrdinal: "1" }, { descriptor, entries: [entry], nextOrdinal: "0" }]) assert.throws(() => parse("read_historical_entries_bound", bound, malformed));
+  assert.throws(() => captureRuntimeRequest("read_historical_entries_bound", { ...bound, headers: [] }));
+  assert.throws(() => captureRuntimeRequest("read_historical_entries_bound", { ...bound, maxBytes: Buffer.byteLength(rawJson) - 1 }));
+});
+
+test("bound source request snapshots own headers before await and rejects swapped/noncontiguous selections", async () => {
+  let captured = "", release!: (s: string) => void;
+  const store = createRuntimeStore(s => { captured = s; return new Promise<string>(resolve => { release = resolve; }); });
+  const request = structuredClone({ ...scoped, descriptor, headers: [sourceHeader], maxBytes: 2097152 });
+  const pending = store.readHistoricalEntriesBound(request);
+  request.headers[0].native = { ...request.headers[0].native, entryId: "changed" }; request.headers[0].encodedBytes = "2";
+  release(reply("read_historical_entries_bound", { descriptor, entries: [entry], nextOrdinal: "1" }));
+  assert.equal((await pending).status, "ok"); assert.deepEqual(JSON.parse(captured).command.headers, [sourceHeader]);
+  let calls = 0; const reject = createRuntimeStore(() => { calls++; throw Error("must not call"); });
+  const base = { ...scoped, descriptor, headers: [sourceHeader], maxBytes: 2097152 };
+  for (const r of [{ ...base, headers: [sourceHeader, sourceHeader] }, { ...base, headers: new Proxy(base.headers, {}) }, { ...base, get headers() { assert.fail("getter invoked"); return base.headers; } }]) assert.deepEqual(await reject.readHistoricalEntriesBound(r), error("INVALID_REQUEST"));
+  assert.equal(calls, 0);
+  const d = { ...descriptor, expectedEventCount: "2", expectedEncodedBytes: String((Buffer.byteLength(rawJson) + 1) * 2) };
+  const second = { ...sourceHeader, ordinal: "1", native: { ...entry.native, entryId: "second" }, source: { ...entry.source, entryId: `historical:${sha("om-historical-source-id-v1\0", JSON.stringify([coreScope(scope), d.importId, d.snapshotDigest, 1, contentDigest]))}` } };
+  const bound = { ...base, descriptor: d, headers: [sourceHeader, second] };
+  assert.doesNotThrow(() => captureRuntimeRequest("read_historical_entries_bound", bound));
+  assert.throws(() => captureRuntimeRequest("read_historical_entries_bound", { ...bound, headers: [second, sourceHeader] }));
+  assert.throws(() => captureRuntimeRequest("read_historical_entries_bound", { ...bound, headers: [sourceHeader, sourceHeader] }));
 });
 
 test("entry, prepared and output budgets are distinct from the 12MiB enclosing wire ceiling", () => {
