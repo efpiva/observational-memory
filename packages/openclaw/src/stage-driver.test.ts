@@ -17,7 +17,8 @@ import { createTelemetry } from "./telemetry.ts";
 import type { TelemetryObserver } from "./telemetry.ts";
 import { collector, decodeExport, exportedSpans } from "./telemetry-test-fixture.ts";
 import { createNativeStageWorkers } from "./workers.ts";
-import type { NativeStageParams, NativeStageResult, NativeStageTool } from "./workers.ts";
+import type { NativeStageResult } from "./workers.ts";
+import { clean } from "./stage-worker-test-fixture.ts";
 
 // Real API12 capture, grants, candidates, recorder, coordinator and SQLite effects.
 // Only host/model transport and its prepared-input reports are synthetic local fixtures.
@@ -26,21 +27,6 @@ type Capture = Awaited<ReturnType<typeof captureFixture>>;
 type Stage = "observer" | "reflector";
 function turn(f: Capture, key = "A", messages: unknown[] = [{ role: "user", content: `source ${key}`, timestamp: 123456789 }, { role: "assistant", content: [{ type: "text", text: `answer ${key}` }], timestamp: 123456789 }]) {
   return { ...f.turn(key), messages };
-}
-function clean(p: NativeStageParams, event: any, tools: NativeStageTool[]) {
-  const provider = "synthetic", model = "synthetic";
-  const entries = tools.map(t => ({ name: t.name, schemaHash: inputHash(JSON.stringify(t.parameters)), schemaChars: JSON.stringify(t.parameters).length }));
-  return { meta: { agentMeta: { sessionId: `effective-${p.runId}`, provider, model, agentHarnessId: "openclaw", contextTokens: 32768, compactionCount: 0, assistantTurns: 1,
-    terminalReceipt: { runId: p.runId, sessionId: `effective-${p.runId}`, turnId: `turn-${p.runId}`, requested: { provider, model }, effective: { provider, model }, rerouted: false },
-    contextBudgetStatus: { schemaVersion: 1, source: "pre-prompt-estimate", updatedAt: 1795114875463, sessionId: p.sessionId, provider, model,
-      route: "fits", shouldCompact: false, estimatedPromptTokens: 3800, contextTokenBudget: 32768, promptBudgetBeforeReserve: 24576,
-      reserveTokens: 8192, effectiveReserveTokens: 8192, remainingPromptBudgetTokens: 20776, overflowTokens: 0, toolResultReducibleChars: 0, messageCount: 0, unwindowedMessageCount: 0 } },
-    systemPromptReport: { source: "run", sessionId: p.sessionId, sessionKey: p.sessionKey, provider, model, workspaceDir: p.workspaceDir,
-      systemPrompt: { chars: event.systemPrompt.length, hash: inputHash(event.systemPrompt), projectContextChars: 0, nonProjectContextChars: event.systemPrompt.length },
-      injectedWorkspaceFiles: [], skills: { promptChars: 0, hash: inputHash(""), entries: [] }, tools: { listChars: 0, schemaChars: entries.reduce((n, t) => n + t.schemaChars, 0), entries },
-      currentTurn: { promptChars: p.prompt.length, runtimeContextChars: 0, modelOnlyPromptChars: 0 } },
-    finalPromptText: p.prompt, aborted: false, replayInvalid: true, livenessState: "working", stopReason: "stop", completion: { stopReason: "stop", finishReason: "stop" },
-  } };
 }
 async function fixture(options: {
   messages?: unknown[]; emptyReflection?: boolean; telemetry?: TelemetryObserver;
