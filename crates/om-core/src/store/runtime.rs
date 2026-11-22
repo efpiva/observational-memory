@@ -899,6 +899,8 @@ pub(super) fn locator_retired(c: &Connection, key: &str) -> Result<bool> {
 }
 fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
     for table in [
+        "historical_entries",
+        "historical_imports",
         "projection_heads",
         "projection_manifests",
         "membership_events",

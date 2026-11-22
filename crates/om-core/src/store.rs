@@ -13,7 +13,9 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
+mod history;
+pub use history::*;
 mod inspection;
 pub use inspection::*;
 mod projection;
@@ -793,6 +795,29 @@ CREATE TABLE scopes (
     revision INTEGER NOT NULL CHECK(revision >= 0),
     processing_start INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processing_start)='integer' AND processing_start >= 0),
     processed_through INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processed_through)='integer' AND processed_through >= processing_start)
+) WITHOUT ROWID;
+-- Historical intake is isolated from ordinary records and accepted progress.
+CREATE TABLE historical_imports (
+    scope TEXT NOT NULL REFERENCES scopes(identity),
+    import_id TEXT NOT NULL,
+    descriptor TEXT NOT NULL,
+    stored_event_count INTEGER NOT NULL CHECK(typeof(stored_event_count)='integer' AND stored_event_count>=0 AND stored_event_count<=100000),
+    stored_encoded_bytes INTEGER NOT NULL CHECK(typeof(stored_encoded_bytes)='integer' AND stored_encoded_bytes>=0 AND stored_encoded_bytes<=536870912),
+    sealed INTEGER NOT NULL CHECK(typeof(sealed)='integer' AND sealed IN (0,1)),
+    PRIMARY KEY(scope,import_id)
+) WITHOUT ROWID;
+CREATE TABLE historical_entries (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>=0 AND ordinal<100000),
+    raw_json TEXT NOT NULL,
+    native_entry_id TEXT NOT NULL,
+    native_metadata TEXT NOT NULL,
+    event_digest TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    PRIMARY KEY(scope,import_id,ordinal),
+    UNIQUE(scope,import_id,native_entry_id),
+    UNIQUE(scope,import_id,source_id),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
 ) WITHOUT ROWID;
 CREATE TABLE records (
     scope TEXT NOT NULL REFERENCES scopes(identity),
