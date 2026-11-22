@@ -443,6 +443,7 @@ enum RoutedCommand {
     Existing(Command),
     Membership(crate::membership_store_wire::Command),
     Projection(crate::projection_store_wire::Command),
+    Historical(crate::historical_store_wire::Command),
 }
 pub(crate) fn scope_value(s: &ScopeIdentity) -> Value {
     json!({"hostNamespace":s.host_namespace,"persistenceDomain":s.persistence_domain,"agentId":s.agent_id,"nativeStoreId":s.native_store_id,"sessionKey":s.session_key,"sessionId":s.session_id,"lineageId":s.lineage_id,"nativeGeneration":s.native_generation,"pluginScopeEpoch":s.plugin_scope_epoch})
@@ -581,6 +582,7 @@ fn execute(
         RoutedCommand::Existing(c) => c,
         RoutedCommand::Membership(c) => return crate::membership_store_wire::execute(path, c),
         RoutedCommand::Projection(c) => return crate::projection_store_wire::execute(path, c),
+        RoutedCommand::Historical(c) => return crate::historical_store_wire::execute(path, c),
     };
     let open = |s: ScopeWire| MemoryStore::open_managed(path, s.into()).map_err(code);
     let read = |s: ScopeWire| MemoryStore::open_managed_read_only(path, s.into()).map_err(code);
@@ -1196,6 +1198,10 @@ pub fn runtime_store_command(
     });
     Ok(AsyncTask::new(RuntimeStoreTask { input, sink }))
 }
+
+#[cfg(test)]
+#[path = "historical_store_wire_tests.rs"]
+mod historical_wire_tests;
 
 #[cfg(test)]
 mod diagnostic_tests {

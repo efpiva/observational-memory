@@ -1,6 +1,7 @@
 //! Node-API-only binding foundation. This is not an OM runtime.
 use napi_derive::napi;
 mod admission_read;
+mod historical_store_wire;
 mod maintenance_recording_wire;
 mod membership_store_wire;
 mod memory_view;
