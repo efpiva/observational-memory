@@ -4,6 +4,7 @@ import type { DiagnosticSink, RuntimeCommand } from "./diagnostics.ts";
 import type { CapturedRequest, Operation, RetireLocatorResult, ResetLocatorResult, DiscoverScopesResult, RuntimeResult, RuntimeStore } from "./runtime-store-wire.ts";
 export type { DiscoverScopesRequest, DiscoverScopesResult, DiscoveredScope, ScopeDiscovery, RuntimeStore, ResetLocatorRequest, ResetLocatorResult, ProcessingCheckpoint, ProjectionState, RuntimeScope, NativeSessionLocator, AcquireRequest, RetireLocatorRequest, RetireLocatorResult, RuntimeFailure, ScopedStoreRequest, CaptureRequest, CaptureReadRequest, CapturePageRequest, CapturedTurn, CaptureSaved, CaptureRead, CapturePage, RuntimeResult, RuntimeErrorCode } from "./runtime-store-wire.ts";
 
+export type * from "./historical-store-wire.ts";
 export type * from "./inspection-wire.ts";
 export type * from "./projection-store-wire.ts";
 export { projectionRequestDigest } from "./projection-store-wire.ts";
@@ -45,6 +46,19 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     } catch { return runtimeFailure("INVALID_REPLY"); }
   }
   return {
+    beginHistoricalImport: input => invoke("begin_historical_import", input),
+    readHistoricalImportStatus: input => invoke("read_historical_import_status", input),
+    appendHistoricalEntries: input => invoke("append_historical_entries", input),
+    sealHistoricalImport: input => invoke("seal_historical_import", input),
+    readSealedHistoricalEntries: input => invoke("read_sealed_historical_entries", input),
+    readHistoricalStageProgress: input => invoke("read_historical_stage_progress", input),
+    prepareHistoricalObserver: input => invoke("prepare_historical_observer", input),
+    prepareHistoricalReflector: input => invoke("prepare_historical_reflector", input),
+    commitHistoricalObserver: input => invoke("commit_historical_observer", input),
+    commitHistoricalReflector: input => invoke("commit_historical_reflector", input),
+    readHistoricalRecordHeaders: input => invoke("read_historical_record_headers", input),
+    readHistoricalRecordBody: input => invoke("read_historical_record_body", input),
+    readHistoricalDispositions: input => invoke("read_historical_dispositions", input),
     readInspection: input => invoke("read_inspection", input),
     saveProjection: input => invoke("save_projection", input),
     readSelectedProjection: input => invoke("read_selected_projection", input),

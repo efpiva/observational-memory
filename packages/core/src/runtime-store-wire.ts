@@ -1,4 +1,6 @@
 import { isAbsolute } from "node:path";
+import { HISTORICAL_OPERATIONS, captureHistoricalCommand, historicalRequestFields, validateHistoricalReply } from "./historical-store-wire.ts";
+import type { HistoricalOperation, HistoricalReply, HistoricalDescriptorRequest, HistoricalStatusRequest, AppendHistoricalEntriesRequest, HistoricalEntriesRequest, HistoricalProgressRequest, PrepareHistoricalRequest, CommitHistoricalObserverRequest, CommitHistoricalReflectorRequest, HistoricalHeadersRequest, HistoricalBodyRequest, HistoricalDispositionsRequest, HistoricalIntakeResult, HistoricalImportStatus, HistoricalEntryPage, HistoricalStageProgress, HistoricalObserverInput, HistoricalReflectorInput, HistoricalCommitResult, HistoricalHeaderPage, HistoricalRecord, HistoricalEntryDisposition } from "./historical-store-wire.ts";
 import { inspection } from "./inspection-wire.ts";
 import type { Inspection } from "./inspection-wire.ts";
 import { PROJECTION_OPERATIONS, captureProjectionCommand, projectionRequestFields, validateProjectionReply } from "./projection-store-wire.ts";
@@ -53,6 +55,20 @@ export type RuntimeResult<T> = { wireVersion: 2; status: "ok"; scope: RuntimeSco
 export type RetireLocatorResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
 export type ResetLocatorResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
 export interface RuntimeStore {
+  /** Isolated historical persistence only. No implicit acquisition or source hydration. */
+  beginHistoricalImport(input: HistoricalDescriptorRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
+  readHistoricalImportStatus(input: HistoricalStatusRequest): Promise<RuntimeResult<HistoricalImportStatus | null>>;
+  appendHistoricalEntries(input: AppendHistoricalEntriesRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
+  sealHistoricalImport(input: HistoricalDescriptorRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
+  readSealedHistoricalEntries(input: HistoricalEntriesRequest): Promise<RuntimeResult<HistoricalEntryPage>>;
+  readHistoricalStageProgress(input: HistoricalProgressRequest): Promise<RuntimeResult<HistoricalStageProgress>>;
+  prepareHistoricalObserver(input: PrepareHistoricalRequest): Promise<RuntimeResult<HistoricalObserverInput | null>>;
+  prepareHistoricalReflector(input: PrepareHistoricalRequest): Promise<RuntimeResult<HistoricalReflectorInput | null>>;
+  commitHistoricalObserver(input: CommitHistoricalObserverRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
+  commitHistoricalReflector(input: CommitHistoricalReflectorRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
+  readHistoricalRecordHeaders(input: HistoricalHeadersRequest): Promise<RuntimeResult<HistoricalHeaderPage>>;
+  readHistoricalRecordBody(input: HistoricalBodyRequest): Promise<RuntimeResult<HistoricalRecord>>;
+  readHistoricalDispositions(input: HistoricalDispositionsRequest): Promise<RuntimeResult<readonly HistoricalEntryDisposition[]>>;
   readInspection(input: ScopedStoreRequest): Promise<RuntimeResult<Inspection>>;
   saveProjection(input: SaveProjectionRequest): Promise<RuntimeResult<ProjectionSaveReceipt>>;
   readSelectedProjection(input: ScopedStoreRequest): Promise<RuntimeResult<SelectedProjection>>;
@@ -96,7 +112,7 @@ export interface RuntimeStore {
   page(input: CapturePageRequest): Promise<RuntimeResult<CapturePage>>;
   retire(input: ScopedStoreRequest): Promise<RuntimeResult<null>>;
 }
-export type Operation = ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
+export type Operation = HistoricalOperation | ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
 const MAX_WIRE = 12 * 1024 * 1024;
 const I64_MAX = "9223372036854775807";
 const locatorKeys = ["hostNamespace", "agentId", "nativeStoreId", "sessionKey", "sessionId"] as const;
@@ -152,13 +168,14 @@ function bounded(input: unknown, max: number): number {
 export interface CapturedRequest { json: string; command: Data; operation: Operation }
 /** Copies every field before invoking native work. No getters, proxies or toJSON. */
 export function captureRuntimeRequest(operation: Operation, input: unknown): CapturedRequest {
+  const isHistorical = HISTORICAL_OPERATIONS.includes(operation as HistoricalOperation);
   const isProjection = PROJECTION_OPERATIONS.includes(operation as ProjectionOperation);
   const isMembership = MEMBERSHIP_OPERATIONS.includes(operation as MembershipOperation);
   const isVector = VECTOR_OPERATIONS.includes(operation as VectorOperation);
   const isStage = STAGE_OPERATIONS.includes(operation as StageOperation);
   const isExact = EXACT_RECORD_OPERATIONS.includes(operation as ExactRecordOperation);
   const isSource = EXACT_SOURCE_OPERATIONS.includes(operation as ExactSourceOperation);
-  const fields = isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
+  const fields = isHistorical ? ["scope", ...historicalRequestFields(operation as HistoricalOperation)] : isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
   const r = plainData(input, ["databasePath", ...fields]);
   const databasePath = text(r.databasePath, 4096);
   if (!isAbsolute(databasePath) || databasePath.includes("\0")) invalid();
@@ -171,7 +188,8 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
     }
   } else {
     const s = scope(r.scope); command.scope = s;
-    if (isProjection) Object.assign(command, captureProjectionCommand(operation as ProjectionOperation, r, s));
+    if (isHistorical) Object.assign(command, captureHistoricalCommand(operation as HistoricalOperation, r, s));
+    else if (isProjection) Object.assign(command, captureProjectionCommand(operation as ProjectionOperation, r, s));
     else if (isMembership) Object.assign(command, captureMembershipCommand(operation as MembershipOperation, r, s));
     else if (isVector) Object.assign(command, captureVectorCommand(operation as VectorOperation, r, s));
     else if (isSource) Object.assign(command, captureSourceCommand(operation as ExactSourceOperation, r, s));
@@ -205,7 +223,7 @@ function captured(input: unknown, s: RuntimeScope, revision: string, expectedId?
   return { recordedRevision, target, captureFormat: r.captureFormat, messagesJson: text(r.messagesJson, 4 * 1024 * 1024) };
 }
 export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: 2, status: "error", code }; }
-export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
+export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
   const parsed: unknown = JSON.parse(text(input, MAX_WIRE));
   const p = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result", "code", "locator", "outcome"], ["operation", "scope", "result", "code", "locator", "outcome"]);
   if (p.wireVersion !== 2) invalid();
@@ -263,6 +281,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     if (s.nativeGeneration !== c.nativeGeneration) invalid();
   } else for (const key of scopeKeys) if (s[key] !== (c.scope as Data)[key]) invalid();
   const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: 2, status: "ok", scope: s, result });
+  if (HISTORICAL_OPERATIONS.includes(request.operation as HistoricalOperation)) return success(validateHistoricalReply(request.operation as HistoricalOperation, r.result, c, s));
   if (PROJECTION_OPERATIONS.includes(request.operation as ProjectionOperation)) return success(validateProjectionReply(request.operation as ProjectionOperation, r.result, c, s));
   if (MEMBERSHIP_OPERATIONS.includes(request.operation as MembershipOperation)) return success(validateMembershipReply(request.operation as MembershipOperation, r.result, c, s));
   if (VECTOR_OPERATIONS.includes(request.operation as VectorOperation)) return success(validateVectorReply(request.operation as VectorOperation, r.result, c, s));

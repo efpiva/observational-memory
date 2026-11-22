@@ -40,7 +40,7 @@ const error = (code: string) => ({ wireVersion: 1, status: "error", code });
 const fixed = (code: string) => (e: unknown) => e instanceof Error && e.message === code;
 
 // Synthetic invalid-reply/control fixture only. Successful drafts below come from the addon.
-const fakeInfo = "prepareMemoryView(){},createWorkCoordinator(){},runtimeStoreCommand(){},prepareStageCandidate(){},prepareSourceFields(){},inspectJson(){},getBindingInfo:()=>({apiVersion:24,memoryViewWireVersion:1,workWireVersion:1,runtimeStoreWireVersion:2,stageWireVersion:1,sourceWireVersion:1,coreVersion:'0.1.0',storeSchemaVersion:12,admissionWireVersion:1,recordingWireVersion:1,jsonWireVersion:1}),readAdmission(){}";
+const fakeInfo = "prepareMemoryView(){},createWorkCoordinator(){},runtimeStoreCommand(){},prepareStageCandidate(){},prepareSourceFields(){},inspectJson(){},getBindingInfo:()=>({apiVersion:25,memoryViewWireVersion:1,workWireVersion:1,runtimeStoreWireVersion:2,stageWireVersion:1,sourceWireVersion:1,coreVersion:'0.1.0',storeSchemaVersion:14,admissionWireVersion:1,recordingWireVersion:1,jsonWireVersion:1}),readAdmission(){}";
 
 test("real async recorder round-trips both stages, complete classification metadata and lossless source integers", async () => {
   assert.throws(() => new raw.NativeRecorder());
