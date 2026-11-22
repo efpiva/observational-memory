@@ -252,10 +252,22 @@ fn read_progress(
                 if !coordinate_valid(*p) {
                     return Err(StoreError::InvalidStoredData);
                 }
-                let (present, examined_count): (bool, i64) = c.query_row("SELECT EXISTS(SELECT 1 FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=0 AND stage_revision=?3 AND append_ordinal=?4), (SELECT count(*) FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=0 AND (stage_revision<?3 OR (stage_revision=?3 AND append_ordinal<=?4)))",params![key,d.import_id,p.stage_revision as i64,p.append_ordinal as i64],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                if !present || rev > examined_count {
-                    return Err(StoreError::InvalidStoredData);
-                }
+            }
+            // Examination revisions form a nonempty, ordered prefix per commit.
+            // Aggregate scalar metadata, never hydrate the observation inventory.
+            let (groups, min, max, bad): (i64, Option<i64>, Option<i64>, bool) = c.query_row(
+                "SELECT count(DISTINCT first_reflector_revision),min(first_reflector_revision),max(first_reflector_revision),coalesce(max(first_reflector_revision IS NOT NULL AND (kind!=0 OR typeof(first_reflector_revision)!='integer' OR first_reflector_revision<=0 OR first_reflector_revision>?3)),0) FROM historical_records WHERE scope=?1 AND import_id=?2",
+                params![key,d.import_id,rev], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            let disorder: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM (SELECT coalesce(first_reflector_revision,9223372036854775807) AS examination,lag(coalesce(first_reflector_revision,9223372036854775807)) OVER (ORDER BY stage_revision,append_ordinal) AS previous FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=0) WHERE previous>examination)",
+                params![key,d.import_id], |r| r.get(0))?;
+            if bad
+                || disorder
+                || groups != rev
+                || (rev > 0 && (min != Some(1) || max != Some(rev)))
+                || examined_terminal(c, key, d, rev as u64)? != *after
+            {
+                return Err(StoreError::InvalidStoredData);
             }
         }
         _ => return Err(StoreError::InvalidStoredData),
@@ -310,6 +322,27 @@ fn cut(o: &HistoricalStageProgress, r: &HistoricalStageProgress) -> HistoricalRe
         reflected_after: after,
     }
 }
+fn examined_terminal(
+    c: &Connection,
+    key: &str,
+    d: &HistoricalImportDescriptor,
+    revision: u64,
+) -> Result<Option<HistoricalCoordinate>> {
+    let row: Option<(i64, i64)> = c.query_row(
+        "SELECT stage_revision,append_ordinal FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=0 AND first_reflector_revision<=?3 ORDER BY stage_revision DESC,append_ordinal DESC LIMIT 1",
+        params![key,d.import_id,revision as i64], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    row.map(|(rev, ordinal)| {
+        let p = HistoricalCoordinate {
+            stage_revision: rev as u64,
+            append_ordinal: ordinal as usize,
+        };
+        if rev <= 0 || ordinal < 0 || !coordinate_valid(p) {
+            return Err(StoreError::InvalidStoredData);
+        }
+        Ok(p)
+    })
+    .transpose()
+}
 fn validate_cut(
     c: &Connection,
     key: &str,
@@ -324,13 +357,7 @@ fn validate_cut(
     {
         return Err(StoreError::ReadBindingMismatch);
     }
-    let HistoricalCursor::Reflector { after: current } = r.cursor else {
-        unreachable!()
-    };
-    if cut.reflected_after > current {
-        return Err(StoreError::ReadBindingMismatch);
-    }
-    if cut.reflector_revision == r.revision && cut.reflected_after != current {
+    if examined_terminal(c, key, d, cut.reflector_revision)? != cut.reflected_after {
         return Err(StoreError::ReadBindingMismatch);
     }
     if let Some(p) = cut.reflected_after {
@@ -373,7 +400,7 @@ fn observer_input(
     Ok(Some(input))
 }
 // Headers intentionally do not select payload, sources, parent lists, or classification.
-const HEADER_SELECT: &str = "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=1024 THEN id END,kind,stage_revision,append_ordinal,start_ordinal,end_ordinal,CASE WHEN typeof(payload_digest)='text' AND length(CAST(payload_digest AS BLOB))<=128 THEN payload_digest END,length(CAST(payload AS BLOB)),typeof(payload)='text' FROM historical_records";
+const HEADER_SELECT: &str = "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=1024 THEN id END,kind,stage_revision,append_ordinal,start_ordinal,end_ordinal,CASE WHEN typeof(payload_digest)='text' AND length(CAST(payload_digest AS BLOB))<=128 THEN payload_digest END,length(CAST(payload AS BLOB)),typeof(payload)='text',first_reflector_revision FROM historical_records";
 fn header_row(
     row: &rusqlite::Row<'_>,
     d: &HistoricalImportDescriptor,
@@ -392,6 +419,7 @@ fn header_row(
         .ok_or(StoreError::InvalidStoredData)?;
     let bytes: i64 = row.get(7)?;
     let text: bool = row.get(8)?;
+    let first_reflector_revision: Option<i64> = row.get(9)?;
     let upper = if kind == 0 {
         cut.observer_revision
     } else {
@@ -410,6 +438,7 @@ fn header_row(
         || !text
         || bytes <= 0
         || bytes > MAX_APPEND_ENCODED_BYTES as i64
+        || first_reflector_revision.is_some_and(|r| kind != 0 || r <= 0)
     {
         return Err(StoreError::InvalidStoredData);
     }
@@ -432,7 +461,8 @@ fn header_row(
         payload_digest: digest,
         encoded_bytes: bytes as usize,
         origin: ORIGIN,
-        reflected: kind == 0 && cut.reflected_after.is_some_and(|p| coordinate <= p),
+        reflected: kind == 0
+            && first_reflector_revision.is_some_and(|r| r as u64 <= cut.reflector_revision),
     })
 }
 fn headers(
@@ -501,6 +531,37 @@ fn union(spans: &[HistoricalSpan]) -> Result<HistoricalSpan> {
             .ok_or_else(|| invalid(ValidationError::InvalidParentCount))?,
     })
 }
+// Citation checks have source-reference authority only, never original-body access.
+fn citation_ordinal(
+    c: &Connection,
+    key: &str,
+    d: &HistoricalImportDescriptor,
+    observer_revision: u64,
+    source: &SourceReference,
+) -> Result<u64> {
+    let row: Option<(i64, Option<String>, Option<String>, Option<String>, Option<String>)> = c.query_row(
+        "SELECT e.ordinal, CASE WHEN typeof(e.native_metadata)='text' AND length(CAST(e.native_metadata AS BLOB))<=16384 THEN e.native_metadata END, CASE WHEN typeof(e.native_entry_id)='text' AND length(CAST(e.native_entry_id AS BLOB))<=1024 THEN e.native_entry_id END, CASE WHEN typeof(e.event_digest)='text' AND length(CAST(e.event_digest AS BLOB))=64 THEN e.event_digest END, CASE WHEN typeof(e.source_id)='text' AND length(CAST(e.source_id AS BLOB))=75 THEN e.source_id END FROM historical_entries e JOIN historical_dispositions a ON a.scope=e.scope AND a.import_id=e.import_id AND a.ordinal=e.ordinal WHERE e.scope=?1 AND e.import_id=?2 AND e.source_id=?3 AND a.disposition='examined' AND a.observer_revision=?4",
+        params![key,d.import_id,source.entry_id,observer_revision as i64],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    ).optional()?;
+    let (ordinal, native, native_id, digest, source_id) =
+        row.ok_or(StoreError::InvalidStoredData)?;
+    let native: HistoricalNativeMetadata = decode(&native.ok_or(StoreError::InvalidStoredData)?)?;
+    validate_native(&native).map_err(|_| StoreError::InvalidStoredData)?;
+    let digest = digest.ok_or(StoreError::InvalidStoredData)?;
+    if ordinal < 0
+        || ordinal as u64 >= d.expected_event_count
+        || native_id.as_deref() != Some(&native.entry_id)
+        || !digest_valid(&digest)
+    {
+        return Err(StoreError::InvalidStoredData);
+    }
+    let expected = source_reference_from_digest(d, ordinal as u64, digest, &native)?;
+    if source_id.as_deref() != Some(&expected.entry_id) || expected != *source {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(ordinal as u64)
+}
 fn body(
     c: &Connection,
     key: &str,
@@ -525,15 +586,10 @@ fn body(
     match &record.derivation {
         Derivation::Observation { sources } => {
             for source in sources {
-                let ordinal:Option<i64>=c.query_row("SELECT e.ordinal FROM historical_entries e JOIN historical_dispositions a ON a.scope=e.scope AND a.import_id=e.import_id AND a.ordinal=e.ordinal WHERE e.scope=?1 AND e.import_id=?2 AND e.source_id=?3 AND a.disposition='examined' AND a.observer_revision=?4",params![key,d.import_id,source.entry_id,h.coordinate.stage_revision as i64],|r|r.get(0)).optional()?;
-                let ordinal = ordinal.ok_or(StoreError::InvalidStoredData)?;
-                let e = read_entry(c, key, d, ordinal as u64)?;
-                if e.source != *source {
-                    return Err(StoreError::InvalidStoredData);
-                }
+                let ordinal = citation_ordinal(c, key, d, h.coordinate.stage_revision, source)?;
                 spans.push(HistoricalSpan {
-                    start_ordinal: e.ordinal,
-                    end_ordinal: e.ordinal,
+                    start_ordinal: ordinal,
+                    end_ordinal: ordinal,
                 });
             }
         }
@@ -913,6 +969,16 @@ impl MemoryStore {
             &payloads,
             &spans,
         )?;
+        let revision = next_revision(r.revision)?;
+        for observation in &input.observations {
+            let h = &observation.header;
+            if tx.execute(
+                "UPDATE historical_records SET first_reflector_revision=?1 WHERE scope=?2 AND import_id=?3 AND kind=0 AND id=?4 AND stage_revision=?5 AND append_ordinal=?6 AND first_reflector_revision IS NULL",
+                params![revision as i64,self.scope_key,input.descriptor.import_id,h.id,h.coordinate.stage_revision as i64,h.coordinate.append_ordinal as i64],
+            )? != 1 {
+                return Err(StoreError::InvalidStoredData);
+            }
+        }
         let result = save(
             &tx,
             &self.scope_key,
@@ -940,6 +1006,7 @@ impl MemoryStore {
         &self,
         d: &HistoricalImportDescriptor,
         kind: RecordKind,
+        supplied_cut: Option<&HistoricalRecordCut>,
         after: Option<HistoricalCoordinate>,
         limit: usize,
     ) -> Result<HistoricalRecordPage> {
@@ -948,7 +1015,27 @@ impl MemoryStore {
         limits(limit, MAX_REFLECTOR_INPUT_BYTES)?;
         let tx = self.connection.unchecked_transaction()?;
         let (o, r) = checked(&tx, &self.scope_key, d, &self.scope)?;
-        let cut = cut(&o, &r);
+        if after.is_some() && supplied_cut.is_none() {
+            return Err(StoreError::InvalidCursor);
+        }
+        let cut = supplied_cut.cloned().unwrap_or_else(|| cut(&o, &r));
+        validate_cut(&tx, &self.scope_key, d, &cut, &o, &r)?;
+        if let Some(p) = after {
+            let upper = if kind == RecordKind::Observation {
+                cut.observer_revision
+            } else {
+                cut.reflector_revision
+            };
+            if !coordinate_valid(p) || p.stage_revision > upper {
+                return Err(StoreError::InvalidCursor);
+            }
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=?3 AND stage_revision=?4 AND append_ordinal=?5)",
+                params![self.scope_key,d.import_id,kind_number(kind),p.stage_revision as i64,p.append_ordinal as i64], |r| r.get(0))?;
+            if !present {
+                return Err(StoreError::InvalidCursor);
+            }
+        }
         let headers = headers(&tx, &self.scope_key, d, &cut, kind, after, limit)?;
         let next = headers.last().map(|h| h.coordinate);
         tx.commit()?;

@@ -426,16 +426,20 @@ fn validate_entry(e: &HistoricalInputEntry) -> Result<()> {
     if e.raw_json.len() > MAX_HISTORICAL_PAGE_BYTES {
         return Err(invalid(ValidationError::RequestTooLarge));
     }
-    if !valid_id(&e.native.entry_id) || !optional_id(&e.native.parent_entry_id) {
-        return Err(invalid(ValidationError::InvalidSource));
-    }
-    if encode(&e.native)?.len() > MAX_NATIVE_METADATA_BYTES {
-        return Err(invalid(ValidationError::RequestTooLarge));
-    }
+    validate_native(&e.native)?;
     let raw: &serde_json::value::RawValue =
         serde_json::from_str(&e.raw_json).map_err(|_| invalid(ValidationError::InvalidSource))?;
     if !raw.get().starts_with('{') {
         return Err(invalid(ValidationError::InvalidSource));
+    }
+    Ok(())
+}
+fn validate_native(native: &HistoricalNativeMetadata) -> Result<()> {
+    if !valid_id(&native.entry_id) || !optional_id(&native.parent_entry_id) {
+        return Err(invalid(ValidationError::InvalidSource));
+    }
+    if encode(native)?.len() > MAX_NATIVE_METADATA_BYTES {
+        return Err(invalid(ValidationError::RequestTooLarge));
     }
     Ok(())
 }
@@ -448,7 +452,14 @@ fn source_reference(
     let mut hash = Sha256::new();
     hash.update(b"om-historical-event-json-v1\0");
     hash.update(raw.as_bytes());
-    let content_digest = format!("{:x}", hash.finalize());
+    source_reference_from_digest(d, ordinal, format!("{:x}", hash.finalize()), native)
+}
+fn source_reference_from_digest(
+    d: &HistoricalImportDescriptor,
+    ordinal: u64,
+    content_digest: String,
+    native: &HistoricalNativeMetadata,
+) -> Result<SourceReference> {
     let mut hash = Sha256::new();
     hash.update(b"om-historical-source-id-v1\0");
     hash.update(

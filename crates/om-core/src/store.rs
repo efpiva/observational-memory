@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 mod history;
 pub use history::*;
 mod inspection;
@@ -846,6 +846,8 @@ CREATE TABLE historical_records (
     start_ordinal INTEGER NOT NULL CHECK(typeof(start_ordinal)='integer' AND start_ordinal>=0),
     end_ordinal INTEGER NOT NULL CHECK(typeof(end_ordinal)='integer' AND end_ordinal>=start_ordinal),
     payload TEXT NOT NULL, payload_digest TEXT NOT NULL,
+    first_reflector_revision INTEGER,
+    CHECK(first_reflector_revision IS NULL OR (kind=0 AND typeof(first_reflector_revision)='integer' AND first_reflector_revision>0)),
     PRIMARY KEY(scope,import_id,id),
     UNIQUE(scope,import_id,kind,stage_revision,append_ordinal),
     FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)

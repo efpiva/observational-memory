@@ -561,7 +561,7 @@ fn reads_work_under_reserved_writer_and_writes_refuse_without_wait_or_progress()
     let rp = reflector(&s, &d, 64);
     let op_next = observer(&s, &d, 16);
     let headers = s
-        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
         .unwrap();
     let body = s
         .read_historical_record_body(&d, &headers.cut, &headers.headers[0])
@@ -576,7 +576,7 @@ fn reads_work_under_reserved_writer_and_writes_refuse_without_wait_or_progress()
     assert_eq!(load(&s, &d), p);
     assert_eq!(load(&ro, &d), p);
     assert_eq!(
-        ro.read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        ro.read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
             .unwrap(),
         headers
     );
@@ -698,7 +698,7 @@ fn schema_twelve_is_refused_without_mutating_existing_state() {
     drop(c);
     let path = dir.path().join("memory.sqlite");
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
     assert!(matches!(
         MemoryStore::acquire(&path, &locator(), None),
         Err(StoreError::UnsupportedSchema { version: 12 })
@@ -898,7 +898,7 @@ fn independent_clean_empty_and_all_excluded_progress_survives_reopen() {
     );
     assert_eq!(s.revision().unwrap(), 0);
     let page = s
-        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
         .unwrap();
     assert!(page.headers[0].reflected);
     assert_eq!(
@@ -1028,7 +1028,7 @@ fn exact_observer_binding_dispositions_and_citations_refuse_without_progress() {
     s.commit_historical_observer("good", &p, &examined(&p), &[good])
         .unwrap();
     let page = s
-        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
         .unwrap();
     assert_eq!(
         page.headers[0].span,
@@ -1174,6 +1174,7 @@ fn failed_inserts_dispositions_and_checkpoints_roll_back_both_stages() {
         "observer-checkpoint",
         "reflection",
         "reflector-checkpoint",
+        "reflector-examination",
     ] {
         let (dir, mut s) = fixture();
         if operation == "progress-init" {
@@ -1188,8 +1189,13 @@ fn failed_inserts_dispositions_and_checkpoints_roll_back_both_stages() {
         let p = observer(&s, &d, 16);
         let is_reflector = operation.starts_with("reflect");
         if is_reflector {
-            s.commit_historical_observer("o", &p, &examined(&p), &[observation("o", &p, &[0])])
-                .unwrap();
+            s.commit_historical_observer(
+                "o",
+                &p,
+                &examined(&p),
+                &[observation("o", &p, &[0]), observation("other", &p, &[1])],
+            )
+            .unwrap();
         }
         let o = progress(&s, &d, Stage::Observer);
         let r = progress(&s, &d, Stage::Reflector);
@@ -1199,6 +1205,7 @@ fn failed_inserts_dispositions_and_checkpoints_roll_back_both_stages() {
             "disposition" => "CREATE TRIGGER obstruction BEFORE INSERT ON historical_dispositions WHEN NEW.ordinal=1 BEGIN SELECT RAISE(IGNORE); END",
             "observer-checkpoint" => "CREATE TRIGGER obstruction BEFORE UPDATE ON historical_progress WHEN NEW.stage='observer' BEGIN SELECT RAISE(IGNORE); END",
             "reflection" => "CREATE TRIGGER obstruction BEFORE INSERT ON historical_records WHEN NEW.kind=1 AND NEW.append_ordinal=1 BEGIN SELECT RAISE(ABORT,'blocked'); END",
+            "reflector-examination" => "CREATE TRIGGER obstruction BEFORE UPDATE OF first_reflector_revision ON historical_records WHEN NEW.id='other' BEGIN SELECT RAISE(IGNORE); END",
             _ => "CREATE TRIGGER obstruction BEFORE UPDATE ON historical_progress WHEN NEW.stage='reflector' BEGIN SELECT RAISE(IGNORE); END",
         };
         db(&dir).execute_batch(sql).unwrap();
@@ -1224,6 +1231,7 @@ fn failed_inserts_dispositions_and_checkpoints_roll_back_both_stages() {
         assert_eq!(progress(&s, &d, Stage::Observer), o, "{operation}");
         assert_eq!(progress(&s, &d, Stage::Reflector), r, "{operation}");
         assert_eq!(historical_counts(&dir), counts, "{operation}");
+        assert_eq!(db(&dir).query_row("SELECT count(*) FROM historical_records WHERE first_reflector_revision IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{operation}");
         assert_eq!(s.revision().unwrap(), 0);
     }
 }
@@ -1236,7 +1244,7 @@ fn bounded_metadata_first_body_binding_and_corruption_refusal() {
     s.commit_historical_observer("o", &p, &examined(&p), &[observation("o", &p, &[0])])
         .unwrap();
     let page = s
-        .read_historical_record_headers(&d, RecordKind::Observation, None, 1)
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 1)
         .unwrap();
     let header = &page.headers[0];
     let body = s
@@ -1265,7 +1273,7 @@ fn bounded_metadata_first_body_binding_and_corruption_refusal() {
     assert!(s.read_historical_record_body(&d, &bad_cut, header).is_err());
     for n in [0, 65] {
         assert!(s
-            .read_historical_record_headers(&d, RecordKind::Observation, None, n)
+            .read_historical_record_headers(&d, RecordKind::Observation, None, None, n)
             .is_err());
     }
     let rp = reflector(&s, &d, 64);
@@ -1278,14 +1286,14 @@ fn bounded_metadata_first_body_binding_and_corruption_refusal() {
         body
     );
     let current = s
-        .read_historical_record_headers(&d, RecordKind::Observation, None, 1)
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 1)
         .unwrap();
     assert!(current.headers[0].reflected);
     assert!(s
         .read_historical_record_body(&d, &current.cut, header)
         .is_err());
     let refl = s
-        .read_historical_record_headers(&d, RecordKind::Reflection, None, 1)
+        .read_historical_record_headers(&d, RecordKind::Reflection, None, None, 1)
         .unwrap();
     assert_eq!(
         s.read_historical_record_body(&d, &refl.cut, &refl.headers[0])
@@ -1297,7 +1305,7 @@ fn bounded_metadata_first_body_binding_and_corruption_refusal() {
     // Metadata reads survive same-sized corrupt bodies and corrupt sources/parents.
     db(&dir).execute_batch("UPDATE historical_records SET payload=replace(payload,'historical observation','xxxxxxxxxx observation') WHERE id='o'; UPDATE historical_entries SET raw_json='not json',native_metadata='not json'").unwrap();
     assert_eq!(
-        s.read_historical_record_headers(&d, RecordKind::Observation, None, 1)
+        s.read_historical_record_headers(&d, RecordKind::Observation, None, None, 1)
             .unwrap(),
         current
     );
@@ -1349,13 +1357,13 @@ fn stage_records_are_invisible_reset_retains_and_retirement_revokes() {
     let o = progress(&s, &d, Stage::Observer);
     let r = progress(&s, &d, Stage::Reflector);
     let page = s
-        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
         .unwrap();
     MemoryStore::reset_locator(&dir.path().join("memory.sqlite"), &locator()).unwrap();
     assert_eq!(progress(&s, &d, Stage::Observer), o);
     assert_eq!(progress(&s, &d, Stage::Reflector), r);
     assert_eq!(
-        s.read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        s.read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
             .unwrap(),
         page
     );
@@ -1388,6 +1396,328 @@ fn stage_records_are_invisible_reset_retains_and_retirement_revokes() {
         old.commit_historical_reflector("r", &rp, &[]),
         Err(StoreError::RetiredScope)
     );
+}
+
+#[test]
+fn exact_old_reflector_cuts_survive_later_clean_empty_commits_and_reopen() {
+    let (dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let p = observer(&s, &d, 16);
+    let records: Vec<_> = (0..3)
+        .map(|n| observation(&format!("o{n}"), &p, &[n]))
+        .collect();
+    s.commit_historical_observer("o", &p, &examined(&p), &records)
+        .unwrap();
+    let first = reflector(&s, &d, 1);
+    s.commit_historical_reflector("r1", &first, &[]).unwrap();
+    let old = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
+        .unwrap();
+    assert_eq!(old.cut.reflector_revision, 1);
+    assert_eq!(
+        old.cut.reflected_after,
+        Some(HistoricalCoordinate {
+            stage_revision: 1,
+            append_ordinal: 0
+        })
+    );
+    assert_eq!(
+        old.headers.iter().map(|h| h.reflected).collect::<Vec<_>>(),
+        vec![true, false, false]
+    );
+    let second = reflector(&s, &d, 64);
+    s.commit_historical_reflector("r2", &second, &[]).unwrap();
+    let current = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
+        .unwrap();
+    assert_eq!(current.cut.reflector_revision, 2);
+    assert_eq!(
+        current.cut.reflected_after,
+        Some(HistoricalCoordinate {
+            stage_revision: 1,
+            append_ordinal: 2
+        })
+    );
+    assert!(current.headers.iter().all(|h| h.reflected));
+    let scope = s.scope().clone();
+    drop(s);
+    let s = MemoryStore::open_managed_read_only(&dir.path().join("memory.sqlite"), scope).unwrap();
+    assert_eq!(
+        s.read_historical_record_headers(&d, RecordKind::Observation, Some(&old.cut), None, 64)
+            .unwrap(),
+        old
+    );
+    for h in &old.headers {
+        assert_eq!(
+            s.read_historical_record_body(&d, &old.cut, h)
+                .unwrap()
+                .record,
+            records[h.coordinate.append_ordinal]
+        );
+    }
+    for (revision, frontier) in [
+        (1, current.cut.reflected_after),
+        (2, old.cut.reflected_after),
+    ] {
+        let mixed = HistoricalRecordCut {
+            reflector_revision: revision,
+            reflected_after: frontier,
+            ..old.cut.clone()
+        };
+        assert_eq!(
+            s.read_historical_record_headers(&d, RecordKind::Observation, Some(&mixed), None, 64),
+            Err(StoreError::ReadBindingMismatch)
+        );
+        assert_eq!(
+            s.read_historical_record_body(&d, &mixed, &old.headers[0]),
+            Err(StoreError::ReadBindingMismatch)
+        );
+    }
+    let c = db(&dir);
+    let revisions: Vec<i64> = c
+        .prepare("SELECT first_reflector_revision FROM historical_records ORDER BY append_ordinal")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(revisions, vec![1, 2, 2]);
+    // Current checkpoint consistency is checked from scalar metadata, too.
+    for sql in [
+        "UPDATE historical_records SET first_reflector_revision=NULL WHERE id='o1'",
+        "UPDATE historical_records SET first_reflector_revision=2 WHERE id='o0'",
+        "UPDATE historical_records SET first_reflector_revision=3 WHERE id='o2'",
+        "UPDATE historical_records SET first_reflector_revision=1 WHERE id='o2'",
+    ] {
+        c.execute_batch(sql).unwrap();
+        assert_eq!(
+            s.read_historical_stage_progress(&d, Stage::Reflector),
+            Err(StoreError::InvalidStoredData),
+            "{sql}"
+        );
+        c.execute_batch("UPDATE historical_records SET first_reflector_revision=CASE id WHEN 'o0' THEN 1 ELSE 2 END").unwrap();
+    }
+}
+
+#[test]
+fn header_continuations_and_restarts_keep_the_saved_cut() {
+    let (_dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let p = observer(&s, &d, 1);
+    s.commit_historical_observer(
+        "o1",
+        &p,
+        &examined(&p),
+        &[observation("a", &p, &[0]), observation("b", &p, &[0])],
+    )
+    .unwrap();
+    let first = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 1)
+        .unwrap();
+    let rp = reflector(&s, &d, 1);
+    s.commit_historical_reflector("r1", &rp, &[reflection("r", &["a"])])
+        .unwrap();
+    let p = observer(&s, &d, 1);
+    s.commit_historical_observer("o2", &p, &examined(&p), &[observation("new", &p, &[0])])
+        .unwrap();
+    let rp = reflector(&s, &d, 64);
+    s.commit_historical_reflector("r2", &rp, &[]).unwrap();
+    let continuation = s
+        .read_historical_record_headers(
+            &d,
+            RecordKind::Observation,
+            Some(&first.cut),
+            first.next,
+            64,
+        )
+        .unwrap();
+    assert_eq!(continuation.cut, first.cut);
+    assert_eq!(
+        continuation
+            .headers
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b"]
+    );
+    assert!(!continuation.headers[0].reflected);
+    let restart = s
+        .read_historical_record_headers(&d, RecordKind::Observation, Some(&first.cut), None, 64)
+        .unwrap();
+    assert_eq!(
+        restart.headers,
+        [first.headers.clone(), continuation.headers.clone()].concat()
+    );
+    assert_eq!(
+        s.read_historical_record_headers(&d, RecordKind::Observation, None, first.next, 1),
+        Err(StoreError::InvalidCursor)
+    );
+    let current = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 64)
+        .unwrap();
+    assert_eq!(
+        current
+            .headers
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "new"]
+    );
+    assert!(current.headers.iter().all(|h| h.reflected));
+    for after in [
+        HistoricalCoordinate {
+            stage_revision: 0,
+            append_ordinal: 0,
+        },
+        HistoricalCoordinate {
+            stage_revision: 1,
+            append_ordinal: 63,
+        },
+        current.headers[2].coordinate,
+    ] {
+        assert_eq!(
+            s.read_historical_record_headers(
+                &d,
+                RecordKind::Observation,
+                Some(&first.cut),
+                Some(after),
+                1
+            ),
+            Err(StoreError::InvalidCursor)
+        );
+    }
+    assert!(s
+        .read_historical_record_headers(&d, RecordKind::Reflection, Some(&first.cut), None, 64)
+        .unwrap()
+        .headers
+        .is_empty());
+    assert_eq!(
+        s.read_historical_record_headers(
+            &d,
+            RecordKind::Reflection,
+            Some(&first.cut),
+            first.next,
+            1
+        ),
+        Err(StoreError::InvalidCursor)
+    );
+    let mut foreign = d.clone();
+    foreign.scope.session_id = "foreign".into();
+    assert!(s
+        .read_historical_record_headers(
+            &foreign,
+            RecordKind::Observation,
+            Some(&first.cut),
+            None,
+            1
+        )
+        .is_err());
+    let mut inconsistent = d.clone();
+    inconsistent.snapshot_digest = "0".repeat(64);
+    assert!(s
+        .read_historical_record_headers(
+            &inconsistent,
+            RecordKind::Observation,
+            Some(&first.cut),
+            None,
+            1
+        )
+        .is_err());
+}
+
+#[test]
+fn schema_thirteen_is_refused_without_mutation_and_fourteen_reopens() {
+    let (dir, s) = fixture();
+    let scope = s.scope().clone();
+    let path = dir.path().join("memory.sqlite");
+    drop(s);
+    let s = MemoryStore::open_managed(&path, scope.clone()).unwrap();
+    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(
+        db(&dir)
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        14
+    );
+    drop(s);
+    db(&dir).pragma_update(None, "user_version", 13).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        MemoryStore::acquire(&path, &locator(), None),
+        Err(StoreError::UnsupportedSchema { version: 13 })
+    ));
+    assert!(matches!(
+        MemoryStore::open_managed(&path, scope.clone()),
+        Err(StoreError::UnsupportedSchema { version: 13 })
+    ));
+    assert!(matches!(
+        MemoryStore::open_managed_read_only(&path, scope),
+        Err(StoreError::UnsupportedSchema { version: 13 })
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn record_citations_verify_metadata_without_hydrating_original_json() {
+    let (dir, mut s) = fixture();
+    let raw = format!("{{\"large\":\"{}\"}}", "x".repeat(1_500_000));
+    let d = sealed(&mut s, "import", &[entry("large", &raw)]);
+    let p = observer(&s, &d, 1);
+    s.commit_historical_observer("o", &p, &examined(&p), &[observation("o", &p, &[0])])
+        .unwrap();
+    let page = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, None, 1)
+        .unwrap();
+    let original = s
+        .read_historical_record_body(&d, &page.cut, &page.headers[0])
+        .unwrap();
+    let prepared = reflector(&s, &d, 1);
+    db(&dir)
+        .execute_batch("UPDATE historical_entries SET raw_json='not json'")
+        .unwrap();
+    assert_eq!(
+        s.read_historical_record_body(&d, &page.cut, &page.headers[0])
+            .unwrap(),
+        original
+    );
+    assert_eq!(reflector(&s, &d, 1), prepared);
+    assert!(s
+        .read_sealed_historical_entries(&d, 0, 1, MAX_HISTORICAL_PAGE_BYTES)
+        .is_err());
+    let c = db(&dir);
+    let saved: (String, String, String, String) = c
+        .query_row(
+            "SELECT native_metadata,native_entry_id,event_digest,source_id FROM historical_entries",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    for sql in [
+        "UPDATE historical_entries SET event_digest=printf('%064d',0)",
+        "UPDATE historical_entries SET source_id='historical:invalid'",
+        "UPDATE historical_entries SET native_entry_id='changed'",
+        "UPDATE historical_entries SET native_metadata='{}'",
+        "UPDATE historical_entries SET native_metadata=replace(native_metadata,'-123','-124')",
+        "UPDATE historical_dispositions SET disposition='runtime_bookkeeping'",
+        "UPDATE historical_dispositions SET observer_revision=2",
+    ] {
+        c.execute_batch(sql).unwrap();
+        assert!(
+            s.read_historical_record_body(&d, &page.cut, &page.headers[0])
+                .is_err(),
+            "{sql}"
+        );
+        assert!(
+            s.prepare_historical_reflector(&d, 1, MAX_REFLECTOR_INPUT_BYTES)
+                .is_err(),
+            "{sql}"
+        );
+        c.execute("UPDATE historical_entries SET native_metadata=?1,native_entry_id=?2,event_digest=?3,source_id=?4", rusqlite::params![saved.0,saved.1,saved.2,saved.3]).unwrap();
+        c.execute_batch(
+            "UPDATE historical_dispositions SET disposition='examined',observer_revision=1",
+        )
+        .unwrap();
+    }
 }
 
 #[test]
