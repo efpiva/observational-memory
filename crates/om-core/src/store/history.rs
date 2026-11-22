@@ -81,6 +81,22 @@ pub enum HistoricalIntakeOutcome {
     Stored,
     Duplicate,
 }
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalSourceHeader {
+    pub ordinal: u64,
+    pub native: HistoricalNativeMetadata,
+    pub source: SourceReference,
+    pub origin: HistoricalOrigin,
+    /// Exact UTF-8 raw JSON bytes, excluding snapshot LF framing.
+    pub encoded_bytes: usize,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct HistoricalSourceHeaderPage {
+    pub descriptor: HistoricalImportDescriptor,
+    pub headers: Vec<HistoricalSourceHeader>,
+    pub next_ordinal: u64,
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct HistoricalEntryPage {
     pub descriptor: HistoricalImportDescriptor,
@@ -98,8 +114,11 @@ protected_debug!(
     HistoricalInputEntry,
     HistoricalEntry,
     HistoricalImportStatus,
-    HistoricalEntryPage
+    HistoricalEntryPage,
+    HistoricalSourceHeader,
+    HistoricalSourceHeaderPage
 );
+mod source_reads;
 mod stages;
 pub use stages::*;
 

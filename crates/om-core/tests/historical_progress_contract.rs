@@ -3,6 +3,234 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+#[test]
+fn source_headers_budget_exact_bytes_and_bound_reads_preserve_metadata_without_progress() {
+    let (dir, mut s) = fixture();
+    seed_live(&mut s);
+    let ordinary = s.read_projection_state().unwrap();
+    let e = entries();
+    let d = sealed(&mut s, "import", &e);
+    let before = progress(&s, &d, Stage::Observer);
+    let page = s
+        .read_historical_source_headers(&d, 0, 16, e[0].raw_json.len())
+        .unwrap();
+    assert_eq!(page.next_ordinal, 1);
+    assert_eq!(page.headers.len(), 1);
+    let h = &page.headers[0];
+    assert_eq!(h.encoded_bytes, e[0].raw_json.len());
+    assert_eq!(h.native, e[0].native);
+    assert_eq!(h.source, load(&s, &d).entries[0].source);
+    assert!(!format!("{h:?}").contains("native-A"));
+    assert_eq!(
+        s.read_historical_entries_bound(&d, &page.headers, h.encoded_bytes)
+            .unwrap()
+            .entries[0],
+        load(&s, &d).entries[0]
+    );
+    assert!(s
+        .read_historical_source_headers(&d, 0, 16, h.encoded_bytes - 1)
+        .is_err());
+    assert!(s
+        .read_historical_entries_bound(&d, &page.headers, h.encoded_bytes - 1)
+        .is_err());
+    for (limit, bytes) in [(0, 1), (17, 1), (1, 0), (1, MAX_HISTORICAL_PAGE_BYTES + 1)] {
+        assert!(s
+            .read_historical_source_headers(&d, 0, limit, bytes)
+            .is_err());
+    }
+    assert!(s.read_historical_entries_bound(&d, &[], 1).is_err());
+    assert!(s.read_historical_source_headers(&d, 4, 1, 1).is_err());
+    assert!(s
+        .read_historical_source_headers(&d, 3, 1, 1)
+        .unwrap()
+        .headers
+        .is_empty());
+    let empty = sealed(&mut s, "empty", &[]);
+    assert!(s
+        .read_historical_source_headers(&empty, 0, 1, 1)
+        .unwrap()
+        .headers
+        .is_empty());
+    let path = dir.path().join("memory.sqlite");
+    let bytes = std::fs::read(&path).unwrap();
+    let reopened = MemoryStore::open_managed_read_only(&path, s.scope().clone()).unwrap();
+    assert_eq!(
+        reopened
+            .read_historical_source_headers(&d, 0, 16, h.encoded_bytes)
+            .unwrap(),
+        page
+    );
+    assert_eq!(s.read_projection_state().unwrap(), ordinary);
+    assert_eq!(progress(&s, &d, Stage::Observer), before);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn source_bound_reads_validate_all_headers_before_any_body_and_never_look_ahead() {
+    let (dir, mut s) = fixture();
+    let e = entries();
+    let d = sealed(&mut s, "import", &e);
+    let page = s
+        .read_historical_source_headers(&d, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
+        .unwrap();
+    // The first corrupt body would be an integrity error if read before the later mismatch.
+    let corrupt = "x".repeat(e[0].raw_json.len());
+    db(&dir)
+        .execute(
+            "UPDATE historical_entries SET raw_json=?1 WHERE ordinal=0",
+            [&corrupt],
+        )
+        .unwrap();
+    assert_eq!(
+        s.read_historical_source_headers(&d, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
+            .unwrap(),
+        page
+    );
+    let mut changed = page.headers[..2].to_vec();
+    changed[1].native.entry_id = "changed".into();
+    assert_eq!(
+        s.read_historical_entries_bound(&d, &changed, MAX_HISTORICAL_PAGE_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(
+        s.read_historical_entries_bound(&d, &page.headers[..1], MAX_HISTORICAL_PAGE_BYTES),
+        Err(StoreError::InvalidStoredData)
+    );
+    // A requested later entry ignores corrupt bodies outside that exact range.
+    assert_eq!(
+        s.read_historical_entries_bound(&d, &page.headers[1..2], MAX_HISTORICAL_PAGE_BYTES)
+            .unwrap()
+            .entries[0]
+            .raw_json,
+        e[1].raw_json
+    );
+    db(&dir)
+        .execute(
+            "UPDATE historical_entries SET raw_json=?1 WHERE ordinal=0",
+            [&e[0].raw_json],
+        )
+        .unwrap();
+    db(&dir)
+        .execute(
+            "UPDATE historical_entries SET raw_json='not JSON' WHERE ordinal=1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        s.read_historical_entries_bound(&d, &page.headers[..1], MAX_HISTORICAL_PAGE_BYTES)
+            .unwrap()
+            .next_ordinal,
+        1
+    );
+    // Budget lookahead is metadata only, despite a same-length corrupt body.
+    db(&dir)
+        .execute(
+            "UPDATE historical_entries SET raw_json=?1 WHERE ordinal=1",
+            ["x".repeat(e[1].raw_json.len())],
+        )
+        .unwrap();
+    assert_eq!(
+        s.read_historical_source_headers(&d, 0, 16, e[0].raw_json.len())
+            .unwrap()
+            .headers,
+        page.headers[..1]
+    );
+    db(&dir)
+        .execute(
+            "UPDATE historical_entries SET event_digest=?1 WHERE ordinal=1",
+            ["g".repeat(64)],
+        )
+        .unwrap();
+    assert_eq!(
+        s.read_historical_source_headers(&d, 0, 16, e[0].raw_json.len()),
+        Err(StoreError::InvalidStoredData)
+    );
+}
+
+#[test]
+fn exact_source_headers_refuse_rebinding_and_remain_fixed_across_progress_reset_and_retirement() {
+    let (dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let page = s
+        .read_historical_source_headers(&d, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
+        .unwrap();
+    for field in ["ordinal", "native", "source", "origin", "bytes", "time"] {
+        let mut hs = page.headers.clone();
+        match field {
+            "ordinal" => hs.swap(0, 1),
+            "native" => hs[1].native.parent_entry_id = None,
+            "source" => hs[1].source.sequence = Some(1),
+            "origin" => hs[1].source.entry_id = "historical:wrong".into(),
+            "bytes" => hs[1].encoded_bytes += 1,
+            _ => hs[1].native.timestamp = EvidenceTime::Unknown,
+        }
+        assert_eq!(
+            s.read_historical_entries_bound(&d, &hs, MAX_HISTORICAL_PAGE_BYTES),
+            Err(StoreError::ReadBindingMismatch),
+            "{field}"
+        );
+    }
+    let mut wrong = d.clone();
+    wrong.snapshot_digest = "0".repeat(64);
+    assert!(s
+        .read_historical_source_headers(&wrong, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
+        .is_err());
+    assert!(s
+        .read_historical_entries_bound(&wrong, &page.headers, MAX_HISTORICAL_PAGE_BYTES)
+        .is_err());
+    let unsealed = descriptor(&s, "unsealed", &entries());
+    s.begin_historical_import(&unsealed).unwrap();
+    assert!(s
+        .read_historical_source_headers(&unsealed, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
+        .is_err());
+    assert!(s
+        .read_historical_entries_bound(&unsealed, &page.headers, MAX_HISTORICAL_PAGE_BYTES)
+        .is_err());
+    let input = HistoricalObserverInput {
+        descriptor: d.clone(),
+        expected_stage_revision: 0,
+        start_ordinal: 0,
+        end_ordinal: page.next_ordinal,
+        entries: s
+            .read_historical_entries_bound(&d, &page.headers, MAX_HISTORICAL_PAGE_BYTES)
+            .unwrap()
+            .entries,
+        limit: page.headers.len(),
+        max_bytes: MAX_HISTORICAL_PAGE_BYTES,
+    };
+    s.commit_historical_observer("advance", &input, &examined(&input), &[])
+        .unwrap();
+    assert_eq!(
+        s.read_historical_source_headers(&d, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
+            .unwrap(),
+        page
+    );
+    assert_eq!(
+        s.read_historical_entries_bound(&d, &page.headers, MAX_HISTORICAL_PAGE_BYTES)
+            .unwrap()
+            .entries,
+        input.entries
+    );
+    assert!(s
+        .commit_historical_observer("stale", &input, &examined(&input), &[])
+        .is_err());
+    MemoryStore::reset_locator(&dir.path().join("memory.sqlite"), &locator()).unwrap();
+    assert_eq!(
+        s.read_historical_source_headers(&d, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
+            .unwrap(),
+        page
+    );
+    s.retire().unwrap();
+    assert_eq!(
+        s.read_historical_source_headers(&d, 0, 16, MAX_HISTORICAL_PAGE_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        s.read_historical_entries_bound(&d, &page.headers, MAX_HISTORICAL_PAGE_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+}
+
 fn locator() -> NativeSessionLocator {
     NativeSessionLocator {
         host_namespace: "host".into(),
