@@ -37,6 +37,7 @@ fn view(id: &str) -> MemoryView {
 fn request(observer: bool) -> CandidateInput {
     CandidateInput {
         scope: scope(),
+        provenance: None,
         classification_mode: ClassificationMode::NotConfigured,
         evidence: if observer {
             Evidence::Observer(vec![source("source")])
@@ -51,6 +52,59 @@ fn refused(r: CandidateInput, expected: CandidateError) {
     match prepare_stage_candidate(r) {
         Err(e) => assert_eq!(e, expected),
         Ok(_) => panic!("unexpected candidate"),
+    }
+}
+#[test]
+fn historical_candidates_have_exact_provenance_prompt_and_unchanged_tools() {
+    for observer in [true, false] {
+        let mut normal = request(observer);
+        normal.orientation.clear();
+        let baseline = prepare_stage_candidate(normal).unwrap();
+        let mut historical = request(observer);
+        historical.orientation.clear();
+        historical.provenance = Some(CandidateProvenance::HistoricalSnapshot {
+            acceptance: HistoricalAcceptance::AcceptanceUnknown,
+        });
+        let candidate = prepare_stage_candidate(historical).unwrap();
+        let mut body: Value = serde_json::from_str(&candidate.body).unwrap();
+        assert_eq!(
+            body["provenance"],
+            json!({"kind":"historical_snapshot","acceptance":"acceptance_unknown"})
+        );
+        assert_eq!(body["orientation"], json!([]));
+        body.as_object_mut().unwrap().remove("provenance");
+        assert_eq!(body, serde_json::from_str::<Value>(&baseline.body).unwrap());
+        assert!(!baseline.body.contains("provenance"));
+        assert_eq!(candidate.tools, baseline.tools);
+        assert_eq!(candidate.recorder_request, baseline.recorder_request);
+        assert_eq!(candidate.input_inventory, baseline.input_inventory);
+        assert_eq!(
+            candidate.prompt_version,
+            if observer {
+                "om-observer-historical-v1"
+            } else {
+                "om-reflector-historical-v1"
+            }
+        );
+        assert_eq!(
+            candidate.system_prompt,
+            format!(
+                "{}{}",
+                baseline.system_prompt,
+                include_str!("../prompts/om-historical-v1.txt")
+            )
+        );
+        assert_eq!(
+            candidate.request_bytes,
+            candidate.system_prompt.len()
+                + candidate.body.len()
+                + serde_json::to_string(&candidate.tools).unwrap().len()
+        );
+        let mut bad = request(observer);
+        bad.provenance = Some(CandidateProvenance::HistoricalSnapshot {
+            acceptance: HistoricalAcceptance::AcceptanceUnknown,
+        });
+        refused(bad, CandidateError::InvalidRequest);
     }
 }
 #[test]

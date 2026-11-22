@@ -6,9 +6,14 @@ import type { ExcludedPaths, SourceFields } from "@efpiva/observational-memory/s
 import { ACCEPTED_MESSAGE_PROFILE, normalizeAcceptedMessage, normalizeSourceContent } from "./source-content.ts";
 import type { AcceptedMessageEnvelope, SourceContentResult } from "./source-content.ts";
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
+import { historicalObserverInput } from "@efpiva/observational-memory/historical-source-input";
+import type { HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
+import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 export const SOURCE_SELECTION_PROFILE = "openclaw-2026.11.5/source-fields-v5";
 export const ACCEPTED_SELECTION_PROFILE = "openclaw-2026.11.5/accepted-fields-v5";
-type SelectionProfile = typeof SOURCE_SELECTION_PROFILE | typeof ACCEPTED_SELECTION_PROFILE;
+export const HISTORICAL_SELECTION_PROFILE = "openclaw-2026.11.5/historical-event-v1";
+type SelectionProfile = typeof SOURCE_SELECTION_PROFILE | typeof ACCEPTED_SELECTION_PROFILE | typeof HISTORICAL_SELECTION_PROFILE;
 type PreparationBinding = Pick<NativeBinding, "inspectJson" | "prepareSourceFields">;
 type NormalizationCode = Extract<SourceContentResult, { status: "refused" }>["code"];
 export type SourceBatchResult = Readonly<{
@@ -151,6 +156,37 @@ export async function selectSourceBatchFields(binding: PreparationBinding, profi
         entry.message as Record<string, unknown>, ["message"], entry));
     }
     return selected(SOURCE_SELECTION_PROFILE, sources);
+  } catch (code) { return selectionFailure(code); }
+}
+/** Descriptor-bound historical field selection only. No source read, acceptance,
+ * completeness, disposition or model authority is established by validation. */
+export async function selectHistoricalBatchFields(binding: PreparationBinding, request: {
+  readonly profile: string; readonly scope: RuntimeScope; readonly input: HistoricalObserverInput;
+}): Promise<SourceSelectionResult> {
+  let input: HistoricalObserverInput;
+  try {
+    const r = plainData(request, ["profile", "scope", "input"]);
+    if (r.profile !== HISTORICAL_SELECTION_PROFILE) return refuse("INVALID_REQUEST");
+    input = historicalObserverInput(r.input, runtimeScope(r.scope));
+    if (input.descriptor.sourceFormat !== SOURCE_EVENT_PROFILE) return refuse("INVALID_REQUEST");
+  } catch { return refuse("INVALID_REQUEST"); }
+  try {
+    const sources: SourceFields[] = [];
+    for (const capture of input.entries) {
+      const normalized = await normalizeSourceContent(binding, SOURCE_EVENT_PROFILE, capture.rawJson);
+      if (normalized.status !== "normalized_subset") return normalized;
+      const envelope = normalized.envelope;
+      if (envelope.category !== "message") return refuse("NON_MESSAGE");
+      if (envelope.id !== capture.native.entryId || envelope.parentId !== capture.native.parentEntryId
+        || envelope.appendMode !== undefined || envelope.supersedesEntryId !== undefined) return refuse("UNRESOLVED_SOURCE");
+      const entry = JSON.parse(capture.rawJson) as Record<string, unknown>;
+      // Refuse explicit undefined-like/unknown navigation fields as well; only
+      // absence qualifies this initial historical profile.
+      if (Object.hasOwn(entry, "appendMode") || Object.hasOwn(entry, "supersedesEntryId")) return refuse("UNRESOLVED_SOURCE");
+      sources.push(messageFields(capture.source.entryId, capture.rawJson, envelope.role,
+        entry.message as Record<string, unknown>, ["message"], entry));
+    }
+    return selected(HISTORICAL_SELECTION_PROFILE, sources);
   } catch (code) { return selectionFailure(code); }
 }
 /** Whole supplied accepted-message batch, with plugin IDs kept separate from

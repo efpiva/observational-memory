@@ -142,7 +142,7 @@ function historicalRecord(v: unknown, d: HistoricalDescriptor, c: HistoricalCut)
   if (String(Buffer.byteLength(payload)) !== h.encodedBytes || payloadDigest !== h.payloadDigest) invalid();
   return Object.freeze({ header: h, record });
 }
-function observer(v: unknown, s: RuntimeScope): HistoricalObserverInput {
+export function historicalObserverInput(v: unknown, s: RuntimeScope): HistoricalObserverInput {
   const i = plainData(v, ["descriptor", "expectedStageRevision", "startOrdinal", "endOrdinal", "entries", "limit", "maxBytes"]), descriptor = historicalDescriptor(i.descriptor, s);
   const startOrdinal = ordinal(i.startOrdinal), endOrdinal = ordinal(i.endOrdinal), expectedStageRevision = rev(i.expectedStageRevision), limit = bounded(i.limit, 16), maxBytes = bounded(i.maxBytes, PAGE);
   const es = entries(i.entries, descriptor, startOrdinal, limit, maxBytes);
@@ -195,7 +195,7 @@ export function historicalRequestFields(op: HistoricalOperation): readonly strin
 export function captureHistoricalCommand(op: HistoricalOperation, r: Data, s: RuntimeScope): Data {
   if (op === "read_historical_import_status") return { importId: id(r.importId) };
   if (op === "commit_historical_observer") {
-    const input = observer(r.input, s), dispositions = Object.freeze(array(r.dispositions, 16).map(disposition)), records = memoryRecords(r.records);
+    const input = historicalObserverInput(r.input, s), dispositions = Object.freeze(array(r.dispositions, 16).map(disposition)), records = memoryRecords(r.records);
     if (dispositions.length !== input.entries.length) invalid();
     dispositions.forEach((d, i) => { if (d.ordinal !== input.entries[i].ordinal) invalid(); });
     for (const r of records) {
@@ -244,7 +244,7 @@ export function validateHistoricalReply(op: HistoricalOperation, v: unknown, c: 
     if (r.stageRevision !== (BigInt(i.expectedStageRevision) + 1n).toString()) invalid(); equal(r.cursor, expected); equal(r.recordIds, (c.records as readonly MemoryRecord[]).map(r => r.id)); return r;
   }
   const d = c.descriptor as HistoricalDescriptor;
-  if (op === "prepare_historical_observer" || op === "prepare_historical_reflector") { if (v === null) return null; const i = op === "prepare_historical_observer" ? observer(v, s) : reflector(v, s); equal(i.descriptor, d); if (i.limit !== c.limit || i.maxBytes !== c.maxBytes) invalid(); return i; }
+  if (op === "prepare_historical_observer" || op === "prepare_historical_reflector") { if (v === null) return null; const i = op === "prepare_historical_observer" ? historicalObserverInput(v, s) : reflector(v, s); equal(i.descriptor, d); if (i.limit !== c.limit || i.maxBytes !== c.maxBytes) invalid(); return i; }
   if (op === "read_historical_source_headers") {
     const r = plainData(v, ["descriptor", "headers", "nextOrdinal"]); equal(historicalDescriptor(r.descriptor, s), d);
     const hs = sourceHeaders(r.headers, d, c.startOrdinal as string, c.limit as number, c.maxBytes as number), nextOrdinal = ordinal(r.nextOrdinal);

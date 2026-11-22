@@ -6,7 +6,7 @@ use crate::{
     source_prepare::{prepare_source_fields, ExcludedPaths, SourceFields},
     store::{scope_key, valid_id},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::HashSet,
@@ -17,6 +17,24 @@ pub const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const OBSERVER_PROMPT: &str = include_str!("../prompts/om-observer-v3.txt");
 pub const REFLECTOR_PROMPT: &str = include_str!("../prompts/om-reflector-v3.txt");
+pub const OBSERVER_HISTORICAL_PROMPT: &str = concat!(
+    include_str!("../prompts/om-observer-v3.txt"),
+    include_str!("../prompts/om-historical-v1.txt")
+);
+pub const REFLECTOR_HISTORICAL_PROMPT: &str = concat!(
+    include_str!("../prompts/om-reflector-v3.txt"),
+    include_str!("../prompts/om-historical-v1.txt")
+);
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalAcceptance {
+    AcceptanceUnknown,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CandidateProvenance {
+    HistoricalSnapshot { acceptance: HistoricalAcceptance },
+}
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ClassificationMode {
     NotConfigured,
@@ -49,6 +67,8 @@ pub enum Evidence {
 #[derive(Serialize)]
 pub struct CandidateInput {
     pub scope: ScopeIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<CandidateProvenance>,
     pub classification_mode: ClassificationMode,
     pub evidence: Evidence,
     pub orientation: Vec<MemoryView>,
@@ -198,6 +218,9 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
     if input.max_output_bytes == 0 || input.max_output_bytes > MAX_REQUEST_BYTES {
         return Err(CandidateError::InvalidRequest);
     }
+    if input.provenance.is_some() && !input.orientation.is_empty() {
+        return Err(CandidateError::InvalidRequest);
+    }
     if input.orientation.len() > 64 {
         return Err(CandidateError::CannotFit);
     }
@@ -244,6 +267,12 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
             (Stage::Reflector, "reflector", REFLECTOR_PROMPT)
         }
     };
+    let (prompt_version, prompt) = match (stage, input.provenance.is_some()) {
+        (Stage::Observer, true) => ("om-observer-historical-v1", OBSERVER_HISTORICAL_PROMPT),
+        (Stage::Reflector, true) => ("om-reflector-historical-v1", REFLECTOR_HISTORICAL_PROMPT),
+        (Stage::Observer, false) => ("om-observer-v3", prompt),
+        (Stage::Reflector, false) => ("om-reflector-v3", prompt),
+    };
     for v in &input.orientation {
         check_view(v, &input.scope, &mut ids, &mut memory_bytes)?;
     }
@@ -280,6 +309,8 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
                 format: &'static str,
                 stage: &'static str,
                 classification_mode: &'static str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                provenance: Option<CandidateProvenance>,
                 source_fields: &'a RawValue,
                 source_metadata: Vec<Value>,
                 orientation: Vec<Value>,
@@ -292,6 +323,7 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
                     format: "om-stage-input-v1",
                     stage: name,
                     classification_mode: "not_configured",
+                    provenance: input.provenance,
                     source_fields: &raw,
                     source_metadata: metadata,
                     orientation,
@@ -304,10 +336,12 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
                 input_inventory.push(inventory("observation", &v.id, &v.scope, &v.content_digest));
                 references.push(json!({"kind":"memory","scope":scope_wire(&v.scope),"id":v.id,"recordKind":"observation"}));
             }
-            encode_bounded(
-                &json!({"format":"om-stage-input-v1","stage":name,"classificationMode":"not_configured","observations":views.iter().map(view_wire).collect::<Vec<_>>(),"orientation":orientation}),
-                input.max_output_bytes,
-            )?
+            let mut body = json!({"format":"om-stage-input-v1","stage":name,"classificationMode":"not_configured","observations":views.iter().map(view_wire).collect::<Vec<_>>(),"orientation":orientation});
+            if let Some(provenance) = input.provenance {
+                body["provenance"] =
+                    serde_json::to_value(provenance).map_err(|_| CandidateError::InvalidRequest)?;
+            }
+            encode_bounded(&body, input.max_output_bytes)?
         }
     };
     for v in &input.orientation {
@@ -330,11 +364,7 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
         input_accounting: "constructed_candidate_only",
         token_fit: "unassessed",
         stage: name,
-        prompt_version: if stage == Stage::Observer {
-            "om-observer-v3"
-        } else {
-            "om-reflector-v3"
-        },
+        prompt_version,
         system_prompt: prompt,
         body,
         request_bytes,

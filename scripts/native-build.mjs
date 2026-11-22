@@ -60,7 +60,7 @@ if (process.platform === 'darwin') {
 const strings=run('strings',['-a',addon],{maxBuffer:32*1048576});
 for(const prefix of [root,cargoHome,homedir(),'/Users/','/opt/','/home/','/private/tmp/','/private/var/']) assert.ok(!strings.includes(prefix),`Private native path: ${prefix}`);
 const binding=createRequire(import.meta.url)(addon), info=binding.getBindingInfo();
-assert.equal(info.apiVersion,26); assert.equal(info.storeSchemaVersion,14); assert.equal(info.runtimeStoreWireVersion,2);
+assert.equal(info.apiVersion,27); assert.equal(info.storeSchemaVersion,14); assert.equal(info.runtimeStoreWireVersion,2);
 const inspected=JSON.parse(await binding.inspectJson(JSON.stringify({wireVersion:1,capturedJson:'{"hello":"雪🌿"}',objectPaths:[],valuePaths:[['hello']]})));
 assert.equal(inspected.status,'ok'); assert.deepEqual(inspected.values,['"雪🌿"']);
 copyFileSync(addon,path.join(root,'.native/om-node.node'));

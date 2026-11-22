@@ -592,6 +592,7 @@ fn descriptor_shapes_reuse_classification_and_current_maintenance_language() {
         assert_eq!(addition["properties"]["parentIds"]["uniqueItems"], true);
         let extraction = prepare_stage_candidate(CandidateInput {
             scope: scope(),
+            provenance: None,
             classification_mode: ClassificationMode::NotConfigured,
             evidence: Evidence::Reflector(vec![]),
             orientation: vec![],

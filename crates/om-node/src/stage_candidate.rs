@@ -9,6 +9,11 @@ use serde::{Deserialize, Deserializer};
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     Option::<T>::deserialize(d)
 }
+// An absent field defaults to None; an explicit null must deserialize as the
+// exact provenance enum and therefore refuses, unlike ordinary Option parsing.
+fn provenance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CandidateProvenance>, D::Error> {
+    CandidateProvenance::deserialize(d).map(Some)
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -148,6 +153,8 @@ enum Request {
         wire_version: u32,
         scope: ScopeWire,
         classification_mode: Mode,
+        #[serde(default, deserialize_with = "provenance")]
+        provenance: Option<CandidateProvenance>,
         orientation: Bounded<View, 64>,
         max_output_bytes: usize,
         sources: Bounded<Source, 16>,
@@ -157,6 +164,8 @@ enum Request {
         wire_version: u32,
         scope: ScopeWire,
         classification_mode: Mode,
+        #[serde(default, deserialize_with = "provenance")]
+        provenance: Option<CandidateProvenance>,
         orientation: Bounded<View, 64>,
         max_output_bytes: usize,
         observations: Bounded<View, 64>,
@@ -167,11 +176,12 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
         return Err("CANNOT_FIT");
     }
     let r: Request = serde_json::from_str(input).map_err(|_| "INVALID_REQUEST")?;
-    let (version, scope, mode, orientation, max_output_bytes, evidence) = match r {
+    let (version, scope, mode, provenance, orientation, max_output_bytes, evidence) = match r {
         Request::Observer {
             wire_version,
             scope,
             classification_mode,
+            provenance,
             orientation,
             max_output_bytes,
             sources,
@@ -192,6 +202,7 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
                 wire_version,
                 scope,
                 classification_mode,
+                provenance,
                 orientation,
                 max_output_bytes,
                 Evidence::Observer(sources),
@@ -201,6 +212,7 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
             wire_version,
             scope,
             classification_mode,
+            provenance,
             orientation,
             max_output_bytes,
             observations,
@@ -208,6 +220,7 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
             wire_version,
             scope,
             classification_mode,
+            provenance,
             orientation,
             max_output_bytes,
             Evidence::Reflector(
@@ -224,6 +237,7 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
     }
     let candidate = prepare_stage_candidate(CandidateInput {
         scope: scope.into(),
+        provenance,
         classification_mode: match mode {
             Mode::NotConfigured => ClassificationMode::NotConfigured,
             Mode::Required => ClassificationMode::Required,

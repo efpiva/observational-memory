@@ -127,6 +127,11 @@
       "types": "./dist/stage-store-wire.d.ts",
       "default": "./dist/stage-store-wire.js"
     },
+    "./historical-source-input": {
+      "development": "./src/historical-source-input.ts",
+      "types": "./dist/historical-source-input.d.ts",
+      "default": "./dist/historical-source-input.js"
+    },
     "./memory-record-wire": {
       "development": "./src/memory-record-wire.ts",
       "types": "./dist/memory-record-wire.d.ts",

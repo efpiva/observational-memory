@@ -16,7 +16,8 @@ export interface MemoryView {
   readonly importance: "critical" | "high" | "medium" | "low"; readonly classification: Classification;
 }
 export interface CandidateSource { readonly fields: SourceFields; readonly scope: PolicyScope; readonly source: RecorderSource; readonly classification: Classification }
-interface Common { readonly scope: PolicyScope; readonly classificationMode: "not_configured" | "required"; readonly orientation: readonly MemoryView[]; readonly maxOutputBytes: number }
+export interface CandidateProvenance { readonly kind: "historical_snapshot"; readonly acceptance: "acceptance_unknown" }
+interface Common { readonly provenance?: CandidateProvenance; readonly scope: PolicyScope; readonly classificationMode: "not_configured" | "required"; readonly orientation: readonly MemoryView[]; readonly maxOutputBytes: number }
 export type StageCandidateRequest = Common & ({ readonly stage: "observer"; readonly sources: readonly CandidateSource[] } | { readonly stage: "reflector"; readonly observations: readonly MemoryView[] });
 export interface CandidateInventory { readonly role: "source" | "observation" | "orientation"; readonly id: string; readonly scope: PolicyScope; readonly contentDigest: string; readonly classification: Classification }
 export interface StageTool { readonly name: string; readonly description: string; readonly inputSchema: Readonly<Record<string, unknown>> }
@@ -37,21 +38,28 @@ function view(input: unknown, wire: boolean) {
   if ((v.recordKind !== "observation" && v.recordKind !== "reflection") || !["critical", "high", "medium", "low"].includes(v.importance as string)) invalid();
   return { scope: scope(v.scope, wire), id: id(v.id), recordKind: v.recordKind, text: text(v.text, 65536), contentDigest: id(v.contentDigest), sourceTime: timestamp(v.sourceTime), eventTime: timestamp(v.eventTime), importance: v.importance, classification: classification(v.classification) };
 }
+function provenance(input: unknown): CandidateProvenance {
+  const p = plainData(input, ["kind", "acceptance"]);
+  if (p.kind !== "historical_snapshot" || p.acceptance !== "acceptance_unknown") invalid();
+  return Object.freeze({ kind: "historical_snapshot", acceptance: "acceptance_unknown" });
+}
 function capture(input: unknown) {
-  const r = plainData(input, ["scope", "stage", "classificationMode", "orientation", "maxOutputBytes", "sources", "observations"], ["sources", "observations"]);
+  const r = plainData(input, ["scope", "stage", "classificationMode", "orientation", "maxOutputBytes", "provenance", "sources", "observations"], ["provenance", "sources", "observations"]);
   if (r.stage !== "observer" && r.stage !== "reflector") invalid();
   const evidenceKey = r.stage === "observer" ? "sources" : "observations";
-  plainData(input, ["scope", "stage", "classificationMode", "orientation", "maxOutputBytes", evidenceKey]);
+  plainData(input, ["scope", "stage", "classificationMode", "orientation", "maxOutputBytes", "provenance", evidenceKey], ["provenance"]);
+  const capturedProvenance = Object.hasOwn(r, "provenance") ? provenance(r.provenance) : undefined;
   if (r.classificationMode !== "not_configured" && r.classificationMode !== "required") invalid();
   if (typeof r.maxOutputBytes !== "number" || !Number.isInteger(r.maxOutputBytes) || r.maxOutputBytes < 1 || r.maxOutputBytes > MAX_BYTES) invalid();
   const capturedScope = scope(r.scope, false);
   const orientation = array(r.orientation, 64).map(v => view(v, false));
+  if (capturedProvenance && orientation.length) invalid();
   const observations = r.stage === "reflector" ? array(r.observations, 64).map(v => view(v, false)) : [];
   const rawSources = r.stage === "observer" ? array(r.sources, 16).map(s => plainData(s, ["fields", "scope", "source", "classification"])) : [];
   const fields = r.stage === "observer" ? captureSourceFields(rawSources.map(s => s.fields)) : [];
   const sources = rawSources.map((s, i) => ({ fields: fields[i], scope: scope(s.scope, false), source: source(s.source), classification: classification(s.classification) }));
   const stage: RecorderStage = r.stage;
-  const captured = { wireVersion: 1, scope: capturedScope, stage, classificationMode: r.classificationMode, orientation, maxOutputBytes: r.maxOutputBytes, ...(r.stage === "observer" ? { sources } : { observations }) };
+  const captured = { wireVersion: 1, scope: capturedScope, stage, ...(capturedProvenance ? { provenance: capturedProvenance } : {}), classificationMode: r.classificationMode, orientation, maxOutputBytes: r.maxOutputBytes, ...(r.stage === "observer" ? { sources } : { observations }) };
   const json = text(JSON.stringify(captured), WIRE_BYTES, false);
   return { ...captured, sources, observations, json };
 }
@@ -140,7 +148,7 @@ export async function prepareStageCandidate(native: (wire: string) => unknown, i
       return failure(marker.code as StageCode);
     }
     const r = plainData(parsed, ["wireVersion", "status", "completeness", "inputAccounting", "tokenFit", "stage", "promptVersion", "systemPrompt", "body", "requestBytes", "tools", "recorderRequest", "inputInventory", "excluded"]);
-    if (r.status !== "candidate" || r.completeness !== "unassessed" || r.inputAccounting !== "constructed_candidate_only" || r.tokenFit !== "unassessed" || r.stage !== captured.stage || r.promptVersion !== `om-${captured.stage}-v3` || captured.classificationMode !== "not_configured") invalid();
+    if (r.status !== "candidate" || r.completeness !== "unassessed" || r.inputAccounting !== "constructed_candidate_only" || r.tokenFit !== "unassessed" || r.stage !== captured.stage || r.promptVersion !== (captured.provenance ? `om-${captured.stage}-historical-v1` : `om-${captured.stage}-v3`) || captured.classificationMode !== "not_configured") invalid();
     const systemPrompt = text(r.systemPrompt, MAX_BYTES); const body = text(r.body, MAX_BYTES);
     const tools = validateTools(r.tools, captured.stage);
     const requestBytes = Buffer.byteLength(systemPrompt) + Buffer.byteLength(body) + Buffer.byteLength(JSON.stringify(r.tools));
@@ -170,7 +178,8 @@ export async function prepareStageCandidate(native: (wire: string) => unknown, i
       return { ...normalized, scope: policyScope(normalized.scope) } as CandidateInventory;
     });
     if (inventory.length !== expectedInventory.length) invalid();
-    const b = plainData(JSON.parse(body), ["format", "stage", "classificationMode", "orientation", ...(captured.stage === "observer" ? ["sourceFields", "sourceMetadata"] : ["observations"])]);
+    const b = plainData(JSON.parse(body), ["format", "stage", "classificationMode", "orientation", ...(captured.provenance ? ["provenance"] : []), ...(captured.stage === "observer" ? ["sourceFields", "sourceMetadata"] : ["observations"])]);
+    if (captured.provenance && !same(provenance(b.provenance), captured.provenance)) invalid();
     if (b.format !== "om-stage-input-v1" || b.stage !== captured.stage || b.classificationMode !== "not_configured") invalid();
     const bodyView = (v: ReturnType<typeof view>) => { const { scope: _scope, ...rest } = v; return rest; };
     const checkViews = (values: unknown, expected: ReturnType<typeof view>[]) => {
