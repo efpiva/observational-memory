@@ -76,6 +76,12 @@ No source reader/normalizer changes, fragmentation, worker/service integration, 
 - [ ] Run `node --conditions=development --test packages/core/src/historical-store-wire.test.ts packages/core/src/historical-store-addon.test.ts packages/core/src/bridge.test.ts packages/core/src/runtime-store-addon.test.ts packages/core/src/stage-store-wire.test.ts` and `pnpm -r typecheck`. Run `node --test scripts/native-contract.test.mjs` for changed build-witness expectations. Use bg_run for builds/tests; broaden only for an actual new failure or risk. The prior69 core tests already cover unchanged persistence; no identical rerun is required solely for chronology.
 - [ ] Self-review, commit only scoped source/tests/build-witness changes and report exact results. Parent verifies actual diff/evidence, then reviews this complete bridge deliverable once. Accepted repairs use finding-only validation.
 
+## Completed local deliverable
+
+Tasks 1–3 are complete in `0f84314` and `eabd2ad`. The parent verified the source diff, the offline macOS arm64 addon/admission-fixture build, 50 focused Node tests, two native-contract tests, and both package typechecks. The rebuilt addon reports API25/schema14, with existing wire versions unchanged. Its SHA-256 is `8e39d2401e546a2848c15c4b273c003c7dab6c302085be5156eb5a06ac8ce8b7`.
+
+Independent whole-bridge review of `da68d17..eabd2ad` found no material issues. The parent accepted the local transport deliverable. Reports, corrected log locations and review are retained in `.superpowers/sdd/2026-11-22-historical-store-bridge/`. This does not qualify Linux packages, historical source policy, worker processing or migration. The two pre-existing worker-owned documents remain untouched.
+
 ## Continuation
 
 This bridge carries protected evidence but authorizes nothing. Once accepted, the next brief must extend the existing historical source-policy and candidate preparation and reuse `runStage` and session scheduling. Whole-entry limits and real-history metadata interpretation still need explicit handling before sending historical sources to Luna. Retained source reader evidence alone does not establish complete or faithful backfill.
