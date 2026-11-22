@@ -555,6 +555,17 @@ fn reads_work_under_reserved_writer_and_writes_refuse_without_wait_or_progress()
     s.seal_historical_import(&d).unwrap();
     let before = status(&s, &d);
     let p = load(&s, &d);
+    let op = observer(&s, &d, 1);
+    s.commit_historical_observer("o", &op, &examined(&op), &[observation("o", &op, &[0])])
+        .unwrap();
+    let rp = reflector(&s, &d, 64);
+    let op_next = observer(&s, &d, 16);
+    let headers = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .unwrap();
+    let body = s
+        .read_historical_record_body(&d, &headers.cut, &headers.headers[0])
+        .unwrap();
     let ro =
         MemoryStore::open_managed_read_only(&dir.path().join("memory.sqlite"), s.scope().clone())
             .unwrap();
@@ -564,6 +575,22 @@ fn reads_work_under_reserved_writer_and_writes_refuse_without_wait_or_progress()
     assert_eq!(status(&ro, &d), before);
     assert_eq!(load(&s, &d), p);
     assert_eq!(load(&ro, &d), p);
+    assert_eq!(
+        ro.read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+            .unwrap(),
+        headers
+    );
+    assert_eq!(
+        ro.read_historical_record_body(&d, &headers.cut, &headers.headers[0])
+            .unwrap(),
+        body
+    );
+    assert_eq!(
+        ro.prepare_historical_reflector(&d, 64, MAX_REFLECTOR_INPUT_BYTES)
+            .unwrap()
+            .unwrap(),
+        rp
+    );
     let start = std::time::Instant::now();
     for result in [
         s.begin_historical_import(&d),
@@ -577,6 +604,18 @@ fn reads_work_under_reserved_writer_and_writes_refuse_without_wait_or_progress()
             })
         ));
     }
+    assert!(matches!(
+        s.commit_historical_observer("blocked", &op_next, &examined(&op_next), &[]),
+        Err(StoreError::Storage {
+            sqlite_code: Some(5)
+        })
+    ));
+    assert!(matches!(
+        s.commit_historical_reflector("blocked", &rp, &[]),
+        Err(StoreError::Storage {
+            sqlite_code: Some(5)
+        })
+    ));
     assert!(start.elapsed() < std::time::Duration::from_secs(1));
     c.execute_batch("ROLLBACK").unwrap();
     assert_eq!(status(&s, &d), before);
@@ -705,4 +744,687 @@ fn unmanaged_and_missing_exact_scope_cannot_access_intake() {
         s.read_historical_import_status("import"),
         Err(StoreError::ScopeNotFound)
     );
+}
+
+fn sealed(s: &mut MemoryStore, id: &str, e: &[HistoricalInputEntry]) -> HistoricalImportDescriptor {
+    let d = descriptor(s, id, e);
+    s.begin_historical_import(&d).unwrap();
+    for (page, entries) in e.chunks(16).enumerate() {
+        s.append_historical_entries(&d, (page * 16) as u64, entries)
+            .unwrap();
+    }
+    s.seal_historical_import(&d).unwrap();
+    d
+}
+fn observer(
+    s: &MemoryStore,
+    d: &HistoricalImportDescriptor,
+    limit: usize,
+) -> HistoricalObserverInput {
+    s.prepare_historical_observer(d, limit, MAX_HISTORICAL_PAGE_BYTES)
+        .unwrap()
+        .unwrap()
+}
+fn reflector(
+    s: &MemoryStore,
+    d: &HistoricalImportDescriptor,
+    limit: usize,
+) -> HistoricalReflectorInput {
+    s.prepare_historical_reflector(d, limit, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap()
+        .unwrap()
+}
+fn examined(p: &HistoricalObserverInput) -> Vec<HistoricalEntryDisposition> {
+    p.entries
+        .iter()
+        .map(|e| HistoricalEntryDisposition {
+            ordinal: e.ordinal,
+            disposition: HistoricalDisposition::Examined,
+        })
+        .collect()
+}
+fn metadata() -> RecordMetadata {
+    RecordMetadata {
+        source_time: EvidenceTime::Unknown,
+        event_time: EvidenceTime::Unknown,
+        importance: Importance::Medium,
+        proposed_classification: Classification::NotConfigured,
+        admitted_classification: Classification::NotConfigured,
+        policy_revision: None,
+        explanation: None,
+    }
+}
+fn observation(id: &str, p: &HistoricalObserverInput, indices: &[usize]) -> MemoryRecord {
+    MemoryRecord {
+        id: id.into(),
+        text: "historical observation".into(),
+        metadata: metadata(),
+        derivation: Derivation::Observation {
+            sources: indices
+                .iter()
+                .map(|i| p.entries[*i].source.clone())
+                .collect(),
+        },
+    }
+}
+fn reflection(id: &str, parents: &[&str]) -> MemoryRecord {
+    MemoryRecord {
+        id: id.into(),
+        text: "historical reflection".into(),
+        metadata: metadata(),
+        derivation: Derivation::Reflection {
+            observation_ids: parents.iter().map(|id| (*id).into()).collect(),
+        },
+    }
+}
+fn historical_counts(d: &TempDir) -> Vec<i64> {
+    [
+        "historical_records",
+        "historical_dispositions",
+        "historical_progress",
+    ]
+    .iter()
+    .map(|t| {
+        db(d)
+            .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    })
+    .collect()
+}
+fn progress(
+    s: &MemoryStore,
+    d: &HistoricalImportDescriptor,
+    stage: Stage,
+) -> HistoricalStageProgress {
+    s.read_historical_stage_progress(d, stage).unwrap()
+}
+
+#[test]
+fn independent_clean_empty_and_all_excluded_progress_survives_reopen() {
+    let (dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let empty = sealed(&mut s, "empty", &[]);
+    assert!(s
+        .prepare_historical_observer(&empty, 16, MAX_HISTORICAL_PAGE_BYTES)
+        .unwrap()
+        .is_none());
+    assert!(s
+        .prepare_historical_reflector(&d, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap()
+        .is_none());
+    let first = observer(&s, &d, 1);
+    let result = s
+        .commit_historical_observer("clean", &first, &examined(&first), &[])
+        .unwrap();
+    assert_eq!(
+        result.cursor,
+        HistoricalCursor::Observer { next_ordinal: 1 }
+    );
+    assert_eq!(progress(&s, &d, Stage::Reflector).revision, 0);
+    let p = observer(&s, &d, 1);
+    let r = observation("o", &p, &[0]);
+    s.commit_historical_observer("observation", &p, &examined(&p), &[r])
+        .unwrap();
+    let p = reflector(&s, &d, 64);
+    s.commit_historical_reflector("clean-reflector", &p, &[])
+        .unwrap();
+    assert!(s
+        .prepare_historical_reflector(&d, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap()
+        .is_none());
+    let last = observer(&s, &d, 16);
+    let dispositions = vec![HistoricalEntryDisposition {
+        ordinal: 2,
+        disposition: HistoricalDisposition::Excluded {
+            reason: HistoricalExclusion::GeneratedSummary,
+        },
+    }];
+    s.commit_historical_observer("excluded", &last, &dispositions, &[])
+        .unwrap();
+    let o = progress(&s, &d, Stage::Observer);
+    let r = progress(&s, &d, Stage::Reflector);
+    let scope = s.scope().clone();
+    drop(s);
+    let s = MemoryStore::open_managed_read_only(&dir.path().join("memory.sqlite"), scope).unwrap();
+    assert_eq!(progress(&s, &d, Stage::Observer), o);
+    assert_eq!(progress(&s, &d, Stage::Reflector), r);
+    assert!(s
+        .prepare_historical_observer(&d, 16, MAX_HISTORICAL_PAGE_BYTES)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        s.read_historical_dispositions(&d, 2, 16).unwrap(),
+        dispositions
+    );
+    assert_eq!(s.revision().unwrap(), 0);
+    let page = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .unwrap();
+    assert!(page.headers[0].reflected);
+    assert_eq!(
+        page.headers[0].span,
+        HistoricalSpan {
+            start_ordinal: 1,
+            end_ordinal: 1
+        }
+    );
+}
+
+#[test]
+fn exact_observer_binding_dispositions_and_citations_refuse_without_progress() {
+    let (dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let d2 = sealed(&mut s, "foreign", &entries());
+    let p = observer(&s, &d, 16);
+    assert!(s.prepare_historical_observer(&d, 16, 1).is_err());
+    assert_eq!(
+        s.prepare_historical_observer(&d, 16, p.entries[0].raw_json.len())
+            .unwrap()
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    let before = progress(&s, &d, Stage::Observer);
+    for field in [
+        "raw", "native", "source", "omit", "reorder", "range", "limit", "import", "scope",
+        "revision",
+    ] {
+        let mut changed = p.clone();
+        match field {
+            "raw" => changed.entries[0].raw_json = "{}".into(),
+            "native" => changed.entries[0].native.entry_id = "rebound".into(),
+            "source" => changed.entries[0].source.sequence = Some(1),
+            "omit" => {
+                changed.entries.pop();
+            }
+            "reorder" => changed.entries.swap(0, 1),
+            "range" => changed.end_ordinal -= 1,
+            "limit" => changed.limit = 1,
+            "import" => changed.descriptor = d2.clone(),
+            "scope" => changed.descriptor.scope.session_id = "foreign".into(),
+            _ => changed.expected_stage_revision = 9,
+        }
+        assert!(
+            s.commit_historical_observer("bad", &changed, &examined(&changed), &[])
+                .is_err(),
+            "{field}"
+        );
+    }
+    let mut a = examined(&p);
+    a[1].ordinal = 0;
+    assert!(s.commit_historical_observer("bad", &p, &a, &[]).is_err());
+    assert!(s
+        .commit_historical_observer("bad", &p, &a[..2], &[])
+        .is_err());
+    let mut a = examined(&p);
+    a[0].disposition = HistoricalDisposition::Excluded {
+        reason: HistoricalExclusion::RuntimeBookkeeping,
+    };
+    let good = observation("o", &p, &[0, 2]);
+    assert!(s
+        .commit_historical_observer("bad", &p, &a, &[good.clone()])
+        .is_err());
+    let foreign = observer(&s, &d2, 16);
+    assert!(s
+        .commit_historical_observer(
+            "bad",
+            &p,
+            &examined(&p),
+            &[observation("o", &foreign, &[0])]
+        )
+        .is_err());
+    for field in [
+        "digest",
+        "sequence",
+        "parent",
+        "time",
+        "id",
+        "consolidation",
+        "blank",
+        "text",
+        "metadata",
+        "encoding",
+    ] {
+        let mut r = good.clone();
+        if let Derivation::Observation { sources } = &mut r.derivation {
+            match field {
+                "digest" => sources[0].content_digest = "0".repeat(64),
+                "sequence" => sources[0].sequence = Some(7),
+                "parent" => sources[0].parent_entry_id = Some("native-A".into()),
+                "time" => sources[0].timestamp = EvidenceTime::Unknown,
+                "id" => sources[0].entry_id = "native-A".into(),
+                _ => {}
+            }
+        }
+        match field {
+            "consolidation" => {
+                r.derivation = Derivation::ConsolidatedObservation {
+                    observation_ids: vec!["a".into(), "b".into()],
+                }
+            }
+            "blank" => r.text = " ".into(),
+            "text" => r.text = "x".repeat(MAX_APPEND_TEXT_BYTES + 1),
+            "metadata" => r.metadata.policy_revision = Some(" ".into()),
+            "encoding" => r.metadata.explanation = Some("x".repeat(MAX_APPEND_ENCODED_BYTES)),
+            _ => {}
+        }
+        assert!(
+            s.commit_historical_observer("bad", &p, &examined(&p), &[r])
+                .is_err(),
+            "{field}"
+        );
+    }
+    let excessive = vec![good.clone(); MAX_APPEND_RECORDS + 1];
+    assert!(s
+        .commit_historical_observer("bad", &p, &examined(&p), &excessive)
+        .is_err());
+    assert_eq!(progress(&s, &d, Stage::Observer), before);
+    assert_eq!(historical_counts(&dir), vec![0, 0, 4]);
+    assert!(serde_json::from_str::<HistoricalDisposition>(
+        r#"{"kind":"excluded","reason":"duplicate"}"#
+    )
+    .is_err());
+    s.commit_historical_observer("good", &p, &examined(&p), &[good])
+        .unwrap();
+    let page = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .unwrap();
+    assert_eq!(
+        page.headers[0].span,
+        HistoricalSpan {
+            start_ordinal: 0,
+            end_ordinal: 2
+        }
+    );
+}
+
+#[test]
+fn most_recent_exact_replay_conflicts_and_older_stale_requests_refuse() {
+    let (dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let p = observer(&s, &d, 1);
+    let records = vec![observation("o", &p, &[0])];
+    let result = s
+        .commit_historical_observer("batch", &p, &examined(&p), &records)
+        .unwrap();
+    let before = historical_counts(&dir);
+    assert_eq!(
+        s.commit_historical_observer("batch", &p, &examined(&p), &records)
+            .unwrap(),
+        result
+    );
+    let mut altered = records.clone();
+    altered[0].text = "changed".into();
+    assert!(s
+        .commit_historical_observer("batch", &p, &examined(&p), &altered)
+        .is_err());
+    let mut rebound = p.clone();
+    rebound.start_ordinal = 1;
+    assert!(s
+        .commit_historical_observer("batch", &rebound, &examined(&p), &records)
+        .is_err());
+    assert_eq!(historical_counts(&dir), before);
+    let rp = reflector(&s, &d, 1);
+    let rr = vec![reflection("r", &["o"])];
+    let saved = s.commit_historical_reflector("r-batch", &rp, &rr).unwrap();
+    assert_eq!(
+        s.commit_historical_reflector("r-batch", &rp, &rr).unwrap(),
+        saved
+    );
+    assert!(s.commit_historical_reflector("r-batch", &rp, &[]).is_err());
+    let p2 = observer(&s, &d, 1);
+    s.commit_historical_observer("next", &p2, &examined(&p2), &[observation("o2", &p2, &[0])])
+        .unwrap();
+    assert!(s
+        .commit_historical_observer("batch", &p, &examined(&p), &records)
+        .is_err());
+    let rp2 = reflector(&s, &d, 1);
+    s.commit_historical_reflector("r-next", &rp2, &[]).unwrap();
+    assert!(s.commit_historical_reflector("r-batch", &rp, &rr).is_err());
+    let p3 = observer(&s, &d, 1);
+    assert!(s
+        .commit_historical_observer(
+            "reuse-id",
+            &p3,
+            &examined(&p3),
+            &[observation("r", &p3, &[0])]
+        )
+        .is_err());
+}
+
+#[test]
+fn finite_reflector_cut_ignores_new_observer_results_and_rejects_wrong_parents() {
+    let (_dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let p = observer(&s, &d, 1);
+    let rs: Vec<_> = (0..64)
+        .map(|n| observation(&format!("o{n}"), &p, &[0]))
+        .collect();
+    s.commit_historical_observer("o", &p, &examined(&p), &rs)
+        .unwrap();
+    assert!(s
+        .prepare_historical_reflector(&d, 65, MAX_REFLECTOR_INPUT_BYTES)
+        .is_err());
+    assert!(s.prepare_historical_reflector(&d, 64, 1).is_err());
+    let rp = reflector(&s, &d, 64);
+    assert_eq!(rp.observations.len(), 64);
+    let byte_page = s
+        .prepare_historical_reflector(&d, 64, 8192)
+        .unwrap()
+        .unwrap();
+    assert!(byte_page.observations.len() < 64);
+    assert!(serde_json::to_vec(&byte_page).unwrap().len() <= 8192);
+    // Historical prepared work is not fenced by ordinary accepted capture/progress.
+    seed_live(&mut s);
+    let p2 = observer(&s, &d, 1);
+    s.commit_historical_observer("o2", &p2, &examined(&p2), &[observation("new", &p2, &[0])])
+        .unwrap();
+    let o_saved = progress(&s, &d, Stage::Observer);
+    for field in [
+        "omit", "reorder", "body", "digest", "upper", "frontier", "foreign",
+    ] {
+        let mut changed = rp.clone();
+        match field {
+            "omit" => {
+                changed.observations.pop();
+            }
+            "reorder" => changed.observations.swap(0, 1),
+            "body" => changed.observations[0].record.text = "changed".into(),
+            "digest" => changed.observations[0].header.payload_digest = "0".repeat(64),
+            "upper" => changed.upper_observer_revision = 999,
+            "frontier" => changed.after = Some(changed.observations[0].header.coordinate),
+            _ => changed.descriptor.import_id = "foreign".into(),
+        }
+        assert!(
+            s.commit_historical_reflector("bad", &changed, &[]).is_err(),
+            "{field}"
+        );
+    }
+    for parents in [
+        vec!["missing"],
+        vec!["new"],
+        vec!["o0", "o0"],
+        vec!["ordinary-live"],
+    ] {
+        assert!(s
+            .commit_historical_reflector("bad", &rp, &[reflection("r", &parents)])
+            .is_err());
+    }
+    assert!(s
+        .commit_historical_reflector("bad", &rp, &[observation("wrong-kind", &p, &[0])])
+        .is_err());
+    assert_eq!(progress(&s, &d, Stage::Observer), o_saved);
+    assert_eq!(progress(&s, &d, Stage::Reflector).revision, 0);
+    s.commit_historical_reflector("good", &rp, &[reflection("r", &["o0", "o63"])])
+        .unwrap();
+    let next = reflector(&s, &d, 64);
+    assert_eq!(next.observations.len(), 1);
+    assert_eq!(next.observations[0].record.id, "new");
+    assert_eq!(next.observations[0].header.coordinate.stage_revision, 2);
+    assert_eq!(progress(&s, &d, Stage::Observer), o_saved);
+}
+
+#[test]
+fn failed_inserts_dispositions_and_checkpoints_roll_back_both_stages() {
+    for operation in [
+        "progress-init",
+        "observation",
+        "disposition",
+        "observer-checkpoint",
+        "reflection",
+        "reflector-checkpoint",
+    ] {
+        let (dir, mut s) = fixture();
+        if operation == "progress-init" {
+            let d = descriptor(&s, "import", &entries());
+            db(&dir).execute_batch("CREATE TRIGGER obstruction BEFORE INSERT ON historical_progress WHEN NEW.stage='reflector' BEGIN SELECT RAISE(IGNORE); END").unwrap();
+            assert!(s.begin_historical_import(&d).is_err());
+            assert_eq!(intake_counts(&dir), (0, 0));
+            assert_eq!(historical_counts(&dir), vec![0, 0, 0]);
+            continue;
+        }
+        let d = sealed(&mut s, "import", &entries());
+        let p = observer(&s, &d, 16);
+        let is_reflector = operation.starts_with("reflect");
+        if is_reflector {
+            s.commit_historical_observer("o", &p, &examined(&p), &[observation("o", &p, &[0])])
+                .unwrap();
+        }
+        let o = progress(&s, &d, Stage::Observer);
+        let r = progress(&s, &d, Stage::Reflector);
+        let counts = historical_counts(&dir);
+        let sql = match operation {
+            "observation" => "CREATE TRIGGER obstruction BEFORE INSERT ON historical_records WHEN NEW.append_ordinal=1 BEGIN SELECT RAISE(ABORT,'blocked'); END",
+            "disposition" => "CREATE TRIGGER obstruction BEFORE INSERT ON historical_dispositions WHEN NEW.ordinal=1 BEGIN SELECT RAISE(IGNORE); END",
+            "observer-checkpoint" => "CREATE TRIGGER obstruction BEFORE UPDATE ON historical_progress WHEN NEW.stage='observer' BEGIN SELECT RAISE(IGNORE); END",
+            "reflection" => "CREATE TRIGGER obstruction BEFORE INSERT ON historical_records WHEN NEW.kind=1 AND NEW.append_ordinal=1 BEGIN SELECT RAISE(ABORT,'blocked'); END",
+            _ => "CREATE TRIGGER obstruction BEFORE UPDATE ON historical_progress WHEN NEW.stage='reflector' BEGIN SELECT RAISE(IGNORE); END",
+        };
+        db(&dir).execute_batch(sql).unwrap();
+        if is_reflector {
+            let rp = reflector(&s, &d, 64);
+            assert!(s
+                .commit_historical_reflector(
+                    "bad",
+                    &rp,
+                    &[reflection("r0", &["o"]), reflection("r1", &["o"])]
+                )
+                .is_err());
+        } else {
+            assert!(s
+                .commit_historical_observer(
+                    "bad",
+                    &p,
+                    &examined(&p),
+                    &[observation("o0", &p, &[0]), observation("o1", &p, &[1])]
+                )
+                .is_err());
+        }
+        assert_eq!(progress(&s, &d, Stage::Observer), o, "{operation}");
+        assert_eq!(progress(&s, &d, Stage::Reflector), r, "{operation}");
+        assert_eq!(historical_counts(&dir), counts, "{operation}");
+        assert_eq!(s.revision().unwrap(), 0);
+    }
+}
+
+#[test]
+fn bounded_metadata_first_body_binding_and_corruption_refusal() {
+    let (dir, mut s) = fixture();
+    let d = sealed(&mut s, "import", &entries());
+    let p = observer(&s, &d, 1);
+    s.commit_historical_observer("o", &p, &examined(&p), &[observation("o", &p, &[0])])
+        .unwrap();
+    let page = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, 1)
+        .unwrap();
+    let header = &page.headers[0];
+    let body = s
+        .read_historical_record_body(&d, &page.cut, header)
+        .unwrap();
+    assert_eq!(body.record.id, "o");
+    assert!(!format!("{body:?}").contains("historical observation"));
+    for field in ["digest", "span", "coordinate", "bytes", "kind", "reflected"] {
+        let mut changed = header.clone();
+        match field {
+            "digest" => changed.payload_digest = "0".repeat(64),
+            "span" => changed.span.end_ordinal = 2,
+            "coordinate" => changed.coordinate.append_ordinal = 1,
+            "bytes" => changed.encoded_bytes += 1,
+            "kind" => changed.kind = RecordKind::Reflection,
+            _ => changed.reflected = true,
+        }
+        assert!(
+            s.read_historical_record_body(&d, &page.cut, &changed)
+                .is_err(),
+            "{field}"
+        );
+    }
+    let mut bad_cut = page.cut.clone();
+    bad_cut.observer_revision = 0;
+    assert!(s.read_historical_record_body(&d, &bad_cut, header).is_err());
+    for n in [0, 65] {
+        assert!(s
+            .read_historical_record_headers(&d, RecordKind::Observation, None, n)
+            .is_err());
+    }
+    let rp = reflector(&s, &d, 64);
+    s.commit_historical_reflector("r", &rp, &[reflection("r", &["o"])])
+        .unwrap();
+    // Older exact header/cut remains valid after independent later stage progress.
+    assert_eq!(
+        s.read_historical_record_body(&d, &page.cut, header)
+            .unwrap(),
+        body
+    );
+    let current = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, 1)
+        .unwrap();
+    assert!(current.headers[0].reflected);
+    assert!(s
+        .read_historical_record_body(&d, &current.cut, header)
+        .is_err());
+    let refl = s
+        .read_historical_record_headers(&d, RecordKind::Reflection, None, 1)
+        .unwrap();
+    assert_eq!(
+        s.read_historical_record_body(&d, &refl.cut, &refl.headers[0])
+            .unwrap()
+            .header
+            .span,
+        header.span
+    );
+    // Metadata reads survive same-sized corrupt bodies and corrupt sources/parents.
+    db(&dir).execute_batch("UPDATE historical_records SET payload=replace(payload,'historical observation','xxxxxxxxxx observation') WHERE id='o'; UPDATE historical_entries SET raw_json='not json',native_metadata='not json'").unwrap();
+    assert_eq!(
+        s.read_historical_record_headers(&d, RecordKind::Observation, None, 1)
+            .unwrap(),
+        current
+    );
+    assert!(s
+        .read_historical_record_body(&d, &page.cut, header)
+        .is_err());
+    assert!(s
+        .prepare_historical_reflector(&d, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap()
+        .is_none());
+    assert_eq!(progress(&s, &d, Stage::Observer).revision, 1);
+}
+
+#[test]
+fn stage_records_are_invisible_reset_retains_and_retirement_revokes() {
+    let (dir, mut s) = fixture();
+    seed_live(&mut s);
+    let ordinary = s.read_projection_state().unwrap();
+    let rev = s.revision().unwrap();
+    let d = sealed(&mut s, "import", &entries());
+    let p = observer(&s, &d, 16);
+    s.commit_historical_observer("o", &p, &examined(&p), &[observation("o", &p, &[1])])
+        .unwrap();
+    let rp = reflector(&s, &d, 64);
+    s.commit_historical_reflector("r", &rp, &[reflection("r", &["o"])])
+        .unwrap();
+    assert_eq!(s.get("o").unwrap(), None);
+    assert_eq!(s.get("r").unwrap(), None);
+    assert_eq!(s.revision().unwrap(), rev);
+    assert_eq!(s.read_projection_state().unwrap(), ordinary);
+    for t in [
+        "records",
+        "sources",
+        "edges",
+        "source_bindings",
+        "record_positions",
+        "vectors",
+        "projection_manifests",
+    ] {
+        assert_eq!(
+            db(&dir)
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "{t}"
+        );
+    }
+    let o = progress(&s, &d, Stage::Observer);
+    let r = progress(&s, &d, Stage::Reflector);
+    let page = s
+        .read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+        .unwrap();
+    MemoryStore::reset_locator(&dir.path().join("memory.sqlite"), &locator()).unwrap();
+    assert_eq!(progress(&s, &d, Stage::Observer), o);
+    assert_eq!(progress(&s, &d, Stage::Reflector), r);
+    assert_eq!(
+        s.read_historical_record_headers(&d, RecordKind::Observation, None, 64)
+            .unwrap(),
+        page
+    );
+    let mut old =
+        MemoryStore::open_managed(&dir.path().join("memory.sqlite"), s.scope().clone()).unwrap();
+    s.retire().unwrap();
+    assert_eq!(historical_counts(&dir), vec![0, 0, 0]);
+    assert_eq!(intake_counts(&dir), (0, 0));
+    assert_eq!(
+        old.read_historical_stage_progress(&d, Stage::Observer),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        old.prepare_historical_observer(&d, 16, MAX_HISTORICAL_PAGE_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        old.prepare_historical_reflector(&d, 64, MAX_REFLECTOR_INPUT_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        old.read_historical_record_body(&d, &page.cut, &page.headers[0]),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        old.commit_historical_observer("o", &p, &examined(&p), &[]),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        old.commit_historical_reflector("r", &rp, &[]),
+        Err(StoreError::RetiredScope)
+    );
+}
+
+#[test]
+fn missing_corrupt_progress_is_not_initialized_on_reopen_or_read() {
+    for defect in ["missing", "cursor", "result", "id", "digest", "accounting"] {
+        let (dir, mut s) = fixture();
+        let d = sealed(&mut s, "import", &entries());
+        let p = observer(&s, &d, 1);
+        s.commit_historical_observer("o", &p, &examined(&p), &[])
+            .unwrap();
+        let sql = match defect {
+            "missing" => "DELETE FROM historical_progress WHERE stage='reflector'",
+            "cursor" => "UPDATE historical_progress SET cursor='{}' WHERE stage='observer'",
+            "result" => "UPDATE historical_progress SET last_result='{}' WHERE stage='observer'",
+            "id" => "UPDATE historical_progress SET last_batch_id='' WHERE stage='observer'",
+            "digest" => {
+                "UPDATE historical_progress SET last_batch_digest='broken' WHERE stage='observer'"
+            }
+            _ => "DELETE FROM historical_dispositions",
+        };
+        db(&dir).execute_batch(sql).unwrap();
+        let counts = historical_counts(&dir);
+        let scope = s.scope().clone();
+        drop(s);
+        let mut s = MemoryStore::open_managed(&dir.path().join("memory.sqlite"), scope).unwrap();
+        assert!(
+            s.read_historical_stage_progress(&d, Stage::Observer)
+                .is_err(),
+            "{defect}"
+        );
+        assert!(s
+            .prepare_historical_observer(&d, 16, MAX_HISTORICAL_PAGE_BYTES)
+            .is_err());
+        assert!(s
+            .prepare_historical_reflector(&d, 64, MAX_REFLECTOR_INPUT_BYTES)
+            .is_err());
+        assert!(s.begin_historical_import(&d).is_err());
+        assert_eq!(historical_counts(&dir), counts);
+    }
 }

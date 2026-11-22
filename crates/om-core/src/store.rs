@@ -819,6 +819,37 @@ CREATE TABLE historical_entries (
     UNIQUE(scope,import_id,source_id),
     FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
 ) WITHOUT ROWID;
+CREATE TABLE historical_progress (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('observer','reflector')),
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0),
+    cursor TEXT NOT NULL,
+    last_batch_id TEXT, last_batch_digest TEXT, last_result TEXT,
+    CHECK((revision=0 AND last_batch_id IS NULL AND last_batch_digest IS NULL AND last_result IS NULL)
+       OR (revision>0 AND last_batch_id IS NOT NULL AND last_batch_digest IS NOT NULL AND last_result IS NOT NULL)),
+    PRIMARY KEY(scope,import_id,stage),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+CREATE TABLE historical_dispositions (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    observer_revision INTEGER NOT NULL CHECK(typeof(observer_revision)='integer' AND observer_revision>0),
+    disposition TEXT NOT NULL CHECK(disposition IN ('examined','generated_summary','runtime_bookkeeping')),
+    PRIMARY KEY(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_entries(scope,import_id,ordinal)
+) WITHOUT ROWID;
+CREATE TABLE historical_records (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL, id TEXT NOT NULL,
+    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+    stage_revision INTEGER NOT NULL CHECK(typeof(stage_revision)='integer' AND stage_revision>0),
+    append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal>=0 AND append_ordinal<64),
+    start_ordinal INTEGER NOT NULL CHECK(typeof(start_ordinal)='integer' AND start_ordinal>=0),
+    end_ordinal INTEGER NOT NULL CHECK(typeof(end_ordinal)='integer' AND end_ordinal>=start_ordinal),
+    payload TEXT NOT NULL, payload_digest TEXT NOT NULL,
+    PRIMARY KEY(scope,import_id,id),
+    UNIQUE(scope,import_id,kind,stage_revision,append_ordinal),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
 CREATE TABLE records (
     scope TEXT NOT NULL REFERENCES scopes(identity),
     id TEXT NOT NULL,

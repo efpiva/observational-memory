@@ -173,7 +173,7 @@ pub(super) fn checked_cut(cut: Option<u64>, current: u64) -> Result<u64> {
     }
     Ok(cut)
 }
-fn valid_digest(digest: &str) -> bool {
+pub(super) fn valid_record_payload_digest(digest: &str) -> bool {
     digest.strip_prefix(DIGEST_PREFIX).is_some_and(|hex| {
         hex.len() == 64
             && hex
@@ -187,7 +187,7 @@ pub(crate) fn validate_header(header: &RecordHeader) -> Result<()> {
         || header.created_revision == 0
         || header.created_revision > i64::MAX as u64
         || header.append_ordinal >= MAX_APPEND_RECORDS
-        || !valid_digest(&header.payload_digest)
+        || !valid_record_payload_digest(&header.payload_digest)
     {
         return Err(StoreError::InvalidStoredData);
     }

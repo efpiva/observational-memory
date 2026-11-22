@@ -100,6 +100,8 @@ protected_debug!(
     HistoricalImportStatus,
     HistoricalEntryPage
 );
+mod stages;
+pub use stages::*;
 
 impl MemoryStore {
     /// Begin one finite immutable descriptor. Never changes ordinary progress.
@@ -117,6 +119,7 @@ impl MemoryStore {
         if let Some(status) = read_status(&tx, &self.scope_key, &descriptor.import_id, &self.scope)?
         {
             match_descriptor(&status, descriptor)?;
+            stages::read_progress_pair(&tx, &self.scope_key, descriptor)?;
             tx.commit()?;
             return Ok(HistoricalIntakeOutcome::Duplicate);
         }
@@ -124,6 +127,7 @@ impl MemoryStore {
         if inserted != 1 {
             return Err(StoreError::InvalidStoredData);
         }
+        stages::initialize(&tx, &self.scope_key, descriptor)?;
         tx.commit()?;
         Ok(HistoricalIntakeOutcome::Stored)
     }
@@ -297,52 +301,74 @@ impl MemoryStore {
         page_limits(limit, max_bytes)?;
         let tx = self.connection.unchecked_transaction()?;
         check_scope(&tx, &self.scope, &self.scope_key)?;
-        let status = required_status(&tx, &self.scope_key, descriptor, &self.scope)?;
-        if !status.sealed {
-            return Err(invalid(ValidationError::InvalidSource));
-        }
-        if start_ordinal > status.stored_event_count {
-            return Err(StoreError::InvalidCursor);
-        }
-        let mut entries = Vec::with_capacity(limit);
-        let mut bytes = 0;
-        let mut next = start_ordinal;
-        let mut byte_limited = false;
-        {
-            let mut statement = tx.prepare(&format!("{ENTRY_SELECT} WHERE scope=?1 AND import_id=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4"))?;
-            let mut rows = statement.query(params![
-                self.scope_key,
-                descriptor.import_id,
-                start_ordinal as i64,
-                limit as i64
-            ])?;
-            while let Some(row) = rows.next()? {
-                let entry = entry_row(row, descriptor)?;
-                if entry.ordinal != next || next >= status.stored_event_count {
-                    return Err(StoreError::InvalidStoredData);
-                }
-                if bytes + entry.raw_json.len() > max_bytes {
-                    if entries.is_empty() {
-                        return Err(invalid(ValidationError::RequestTooLarge));
-                    }
-                    byte_limited = true;
-                    break;
-                }
-                bytes += entry.raw_json.len();
-                next += 1;
-                entries.push(entry);
-            }
-        }
-        if !byte_limited && next != (start_ordinal + limit as u64).min(status.stored_event_count) {
-            return Err(StoreError::InvalidStoredData);
-        }
+        let result = sealed_page(
+            &tx,
+            &self.scope_key,
+            descriptor,
+            &self.scope,
+            start_ordinal,
+            limit,
+            max_bytes,
+        )?;
         tx.commit()?;
-        Ok(HistoricalEntryPage {
-            descriptor: descriptor.clone(),
-            entries,
-            next_ordinal: next,
-        })
+        Ok(result)
     }
+}
+
+fn sealed_page(
+    c: &Connection,
+    key: &str,
+    descriptor: &HistoricalImportDescriptor,
+    scope: &ScopeIdentity,
+    start_ordinal: u64,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<HistoricalEntryPage> {
+    page_limits(limit, max_bytes)?;
+    let status = required_status(c, key, descriptor, scope)?;
+    if !status.sealed {
+        return Err(invalid(ValidationError::InvalidSource));
+    }
+    if start_ordinal > status.stored_event_count {
+        return Err(StoreError::InvalidCursor);
+    }
+    let mut entries = Vec::with_capacity(limit);
+    let mut bytes = 0;
+    let mut next = start_ordinal;
+    let mut byte_limited = false;
+    {
+        let mut statement = c.prepare(&format!("{ENTRY_SELECT} WHERE scope=?1 AND import_id=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4"))?;
+        let mut rows = statement.query(params![
+            key,
+            descriptor.import_id,
+            start_ordinal as i64,
+            limit as i64
+        ])?;
+        while let Some(row) = rows.next()? {
+            let entry = entry_row(row, descriptor)?;
+            if entry.ordinal != next || next >= status.stored_event_count {
+                return Err(StoreError::InvalidStoredData);
+            }
+            if bytes + entry.raw_json.len() > max_bytes {
+                if entries.is_empty() {
+                    return Err(invalid(ValidationError::RequestTooLarge));
+                }
+                byte_limited = true;
+                break;
+            }
+            bytes += entry.raw_json.len();
+            next += 1;
+            entries.push(entry);
+        }
+    }
+    if !byte_limited && next != (start_ordinal + limit as u64).min(status.stored_event_count) {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(HistoricalEntryPage {
+        descriptor: descriptor.clone(),
+        entries,
+        next_ordinal: next,
+    })
 }
 
 fn check_scope(c: &Connection, scope: &ScopeIdentity, key: &str) -> Result<()> {
