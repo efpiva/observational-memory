@@ -102,6 +102,8 @@ test("failed Reflector preserves saved Observer; explicit later wake and reopene
   try {
     assert.equal(await h.driver(h.context()), "failed");
     const saved = await h.progress("observer"); assert.equal(saved.revision, "1"); assert.equal((await h.progress("reflector")).revision, "0");
+    assert.deepEqual(h.diagnostics, ["OM_STAGE_WORKER_REFUSED"]);
+    assert.equal(h.details[0]?.stage, "reflector"); assert.equal(h.details[0]?.workerCode, "UNCLEAN_TERMINAL"); assert.equal(h.details[0]?.branch, "error_result");
     assert.deepEqual(h.finish("failed"), []); failed = false;
     await h.binding.dispose();
     const a = await createSessionAccess({ agentId: "main", sessionKey: "agent:main:main", sessionId: "old" }, {

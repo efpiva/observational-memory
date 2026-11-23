@@ -12,6 +12,7 @@ import type { SessionAccess, SessionScopeAccess } from "./host/session-access.ts
 import type { ServiceDriveContext } from "./service.ts";
 import { createStageDriver } from "./stage-driver.ts";
 import type { StageDriverDiagnostic } from "./stage-driver.ts";
+import type { StageWorkerRefusalDetail } from "./stage-publication.ts";
 import { inputHash } from "./worker-input.ts";
 import { createTelemetry } from "./telemetry.ts";
 import type { TelemetryObserver } from "./telemetry.ts";
@@ -30,6 +31,7 @@ function turn(f: Capture, key = "A", messages: unknown[] = [{ role: "user", cont
 }
 async function fixture(options: {
   messages?: unknown[]; emptyReflection?: boolean; telemetry?: TelemetryObserver;
+  diagnostic?: (code: StageDriverDiagnostic, detail?: StageWorkerRefusalDetail) => void;
   beforeModel?: (stage: Stage, f: Awaited<ReturnType<typeof fixture>>) => Promise<void>;
   store?: (store: RuntimeStore) => RuntimeStore;
   returned?: (result: NativeStageResult, stage: Stage, f: Awaited<ReturnType<typeof fixture>>) => NativeStageResult;
@@ -62,14 +64,17 @@ async function fixture(options: {
           : [{ text: `Synthetic ${stage} evidence.`, importance: "high", proposedClassification: { state: "not_configured" }, [stage === "observer" ? "sourceEntryIds" : "supportingObservationIds"]: ids }] });
         return clean(p, event, tools);
       } } });
-  const driver = createStageDriver({ binding: { ...native, runtimeStore: store }, diagnostic: code => diagnostics.push(code), telemetry: options.telemetry, workers: {
+  const details: (StageWorkerRefusalDetail | undefined)[] = [];
+  const driver = createStageDriver({ binding: { ...native, runtimeStore: store }, diagnostic: (code, detail) => {
+    diagnostics.push(code); details.push(detail); options.diagnostic?.(code, detail);
+  }, telemetry: options.telemetry, workers: {
     async runStage(request, policy, opts) {
       requests.push(request);
       const output = await workers.runStage(request, policy, opts);
       return options.returned?.(output, request.stage, result) ?? output;
     },
   } });
-  const result = { f, store, consumer, binding, access, scope, owner, workers, driver, requests, calls, prompts, diagnostics,
+  const result = { f, store, consumer, binding, access, scope, owner, workers, driver, requests, calls, prompts, diagnostics, details,
     context(override: Partial<SessionScopeAccess> = {}): ServiceDriveContext {
       return { dispatch, access: { ...access, ...override }, binding, signal: binding.signal, refresh() {
         const r = owner.refresh(dispatch.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch;
@@ -233,6 +238,8 @@ test("later-stage failure preserves Observer; unchanged failure does not self-re
   try {
     assert.equal(await h.driver(h.context()), "failed"); assert.equal((await h.memory()).length, 1);
     assert.equal((await h.progress("observer")).revision, "1"); assert.equal((await h.progress("reflector")).revision, "0");
+    assert.deepEqual(h.diagnostics, ["OM_STAGE_WORKER_REFUSED"]);
+    assert.equal(h.details[0]?.stage, "reflector"); assert.equal(h.details[0]?.workerCode, "UNCLEAN_TERMINAL"); assert.equal(h.details[0]?.branch, "error_result");
     assert.deepEqual(h.finish("failed"), []); reject = false; assert.equal(h.wake().length, 1);
     assert.equal(await h.driver(h.context()), "yield"); assert.deepEqual(h.calls, ["observer", "reflector", "reflector"]);
     assert.equal((await h.memory()).length, 2);

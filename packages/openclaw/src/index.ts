@@ -14,6 +14,8 @@ import { createTelemetry } from "./telemetry.ts";
 import { createInspectionController } from "./inspection.ts";
 import type { ServiceOptions, ServiceScheduler } from "./service.ts";
 import { createStageDriver } from "./stage-driver.ts";
+import { serializeWorkerRefusalDetail } from "./stage-worker-diagnostics.ts";
+import type { StageWorkerRefusalDetail } from "./stage-worker-diagnostics.ts";
 import { createMaintenancePass } from "./maintenance-pass.ts";
 import { createMemoryDriver } from "./memory-driver.ts";
 import { createNativeStageWorkers } from "./workers.ts";
@@ -47,7 +49,7 @@ export interface RegistrationDependencies {
     binding: NativeBinding;
     workers: ReturnType<typeof createNativeStageWorkers>;
     defaultDrive: ServiceOptions["drive"];
-    diagnostic: (code: string) => void;
+    diagnostic: (code: string, detail?: StageWorkerRefusalDetail) => void;
     telemetry: ReturnType<typeof createTelemetry>;
   }>) => ServiceOptions["drive"];
 }
@@ -72,7 +74,12 @@ export function registerCapturePlugin(apiValue: unknown, dependencies: Registrat
   const registerTool = api.registerTool.bind(api), on = api.on.bind(api);
   const registerLifecycle = lifecycle.registerRuntimeLifecycle.bind(lifecycle), onDispose = lifecycle.onDispose.bind(lifecycle);
   const warn = typeof api.logger?.warn === "function" ? api.logger.warn.bind(api.logger) : undefined;
-  const diagnostic = (code: string) => { try { warn?.(code); } catch { /* Diagnostics confer no authority. */ } };
+  const diagnostic = (code: string, detail?: StageWorkerRefusalDetail) => {
+    try {
+      const serialized = code === "OM_STAGE_WORKER_REFUSED" && detail ? serializeWorkerRefusalDetail(detail) : undefined;
+      warn?.(serialized ? `${code} ${serialized}` : code);
+    } catch { /* Diagnostics confer no authority. */ }
+  };
   const telemetry = (dependencies.createTelemetry ?? createTelemetry)(parsed.config.telemetry.enabled);
   const storeDiagnostic: DiagnosticSink = event => {
     diagnostic(`OM_STORE_DIAGNOSTIC ${JSON.stringify(event)}`);

@@ -10,7 +10,7 @@ import type { ServiceDriveContext } from "./service.ts";
 import type { TelemetryObserver } from "./telemetry.ts";
 import type { createNativeStageWorkers } from "./workers.ts";
 import { canonicalScope, equal, live, publishStage, refuse, reportStageFailure, sameScope } from "./stage-publication.ts";
-import type { StageDriverDiagnostic } from "./stage-publication.ts";
+import type { StageDriverDiagnostic, StageWorkerRefusalDetail } from "./stage-publication.ts";
 
 const provenance = Object.freeze({ kind: "historical_snapshot", acceptance: "acceptance_unknown" } as const);
 function confirmed(result: HistoricalCommitResult, input: HistoricalObserverInput | HistoricalFragmentInput | HistoricalReflectorInput, records: readonly MemoryRecord[]): boolean {
@@ -28,7 +28,7 @@ export function createHistoricalStageDriver(options: {
   readonly descriptor: HistoricalDescriptor;
   readonly binding: Pick<NativeBinding, "inspectJson" | "prepareSourceFields" | "planHistoricalFragments" | "renderHistoricalFragment" | "runtimeStore">;
   readonly workers: Pick<ReturnType<typeof createNativeStageWorkers>, "runStage">;
-  readonly diagnostic: (code: StageDriverDiagnostic) => void;
+  readonly diagnostic: (code: StageDriverDiagnostic, detail?: StageWorkerRefusalDetail) => void;
   readonly telemetry?: TelemetryObserver;
 }): (context: ServiceDriveContext) => Promise<WorkOutcome> {
   const value = plainData(options.descriptor, ["scope", "importId", "sourceFormat", "snapshotDigest", "expectedEventCount", "expectedEncodedBytes"]);

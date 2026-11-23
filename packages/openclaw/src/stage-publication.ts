@@ -9,6 +9,9 @@ import type { ServiceDriveContext } from "./service.ts";
 import type { CandidateInventory, StageCandidateRequest } from "@efpiva/observational-memory/stage-candidate";
 import { inputHash } from "./worker-input.ts";
 import type { createNativeStageWorkers } from "./workers.ts";
+import { workerRefusalDetail } from "./stage-worker-diagnostics.ts";
+import type { StageWorkerRefusalDetail } from "./stage-worker-diagnostics.ts";
+export type { StageWorkerRefusalDetail } from "./stage-worker-diagnostics.ts";
 
 export const STAGE_DRIVER_CODES = ["OM_STAGE_PREPARATION_REFUSED", "OM_STAGE_WORKER_REFUSED", "OM_STAGE_RECEIPT_REFUSED", "OM_STAGE_POLICY_REFUSED", "OM_STAGE_COMMIT_UNCONFIRMED", "OM_STAGE_CANCELLED", "OM_STAGE_DRIVER_FAILED"] as const;
 export type StageDriverDiagnostic = typeof STAGE_DRIVER_CODES[number];
@@ -19,7 +22,11 @@ export const canonicalScope = (s: RuntimeScope | PolicyScope): PolicyScope => po
 export const sameScope = (a: RuntimeScope | PolicyScope, b: RuntimeScope | PolicyScope): boolean => equal(canonicalScope(a), canonicalScope(b));
 export class StageRefusal extends Error {
   readonly code: StageDriverDiagnostic;
-  constructor(code: StageDriverDiagnostic) { super(code); this.code = code; }
+  readonly detail?: StageWorkerRefusalDetail;
+  constructor(code: StageDriverDiagnostic, detail?: StageWorkerRefusalDetail) {
+    super(code); this.code = code;
+    if (code === "OM_STAGE_WORKER_REFUSED" && detail) Object.defineProperty(this, "detail", { value: Object.freeze(detail), writable: false, configurable: false });
+  }
 }
 export function refuse(code: StageDriverDiagnostic): never { throw new StageRefusal(code); }
 export function live(signal: AbortSignal): void { if (signal.aborted) refuse("OM_STAGE_CANCELLED"); }
@@ -57,9 +64,14 @@ export async function publishStage<T>(options: {
     try {
       const result = await options.runStage(request, policy, { signal: context.signal });
       live(context.signal);
-      if (result.status !== "finished" || result.result.status !== "draft") refuse("OM_STAGE_WORKER_REFUSED");
+      const workerRefused = (branch: StageWorkerRefusalDetail["branch"]): never => {
+        throw new StageRefusal("OM_STAGE_WORKER_REFUSED", workerRefusalDetail(context, request.stage, branch, result));
+      };
+      if (result.status !== "finished") return workerRefused("error_result");
+      if (result.result.status !== "draft") return workerRefused("non_draft");
       const draft = result.result;
-      if (draft.stage !== request.stage || !sameScope(draft.scope, request.scope)) refuse("OM_STAGE_WORKER_REFUSED");
+      if (draft.stage !== request.stage) workerRefused("stage_mismatch");
+      if (!sameScope(draft.scope, request.scope)) workerRefused("scope_mismatch");
       if (result.inputAccounting !== "host_reported_prepared_input" || result.tokenFit !== "native_pre_prompt_estimate"
         || result.preparedInput?.manifestHash !== inputHash(JSON.stringify(candidateInventory))) refuse("OM_STAGE_RECEIPT_REFUSED");
       const records: MemoryRecord[] = [];
@@ -73,7 +85,7 @@ export async function publishStage<T>(options: {
         } else if (request.stage === "reflector" && "observations" in record) {
           derivation = { kind: "reflection", observationIds: record.observations.map(o => o.id) };
           times = record.observations.map(o => request.observations.find(v => v.id === o.id)?.sourceTime ?? unknownTime);
-        } else return refuse("OM_STAGE_WORKER_REFUSED");
+        } else return workerRefused("incompatible_derivation");
         records.push({ id: randomUUID(), text: record.text, derivation, metadata: {
           sourceTime: sharedTime(times), eventTime: unknownTime, importance: record.importance,
           proposedClassification: admitted.value.proposed, admittedClassification: admitted.value.admitted, policyRevision: null, explanation: null,
@@ -100,6 +112,10 @@ export async function publishStage<T>(options: {
     throw error;
   }
 }
-export function reportStageFailure(error: unknown, signal: AbortSignal, diagnostic: (code: StageDriverDiagnostic) => void): void {
-  try { diagnostic(error instanceof StageRefusal ? error.code : signal.aborted ? "OM_STAGE_CANCELLED" : "OM_STAGE_DRIVER_FAILED"); } catch { /* No diagnostic authority. */ }
+export function reportStageFailure(error: unknown, signal: AbortSignal, diagnostic: (code: StageDriverDiagnostic, detail?: StageWorkerRefusalDetail) => void): void {
+  try {
+    const code = error instanceof StageRefusal ? error.code : signal.aborted ? "OM_STAGE_CANCELLED" : "OM_STAGE_DRIVER_FAILED";
+    const detail = error instanceof StageRefusal && code === "OM_STAGE_WORKER_REFUSED" ? error.detail : undefined;
+    if (detail) diagnostic(code, detail); else diagnostic(code);
+  } catch { /* No diagnostic authority. */ }
 }

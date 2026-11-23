@@ -12,6 +12,9 @@ import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import { hostScheduler } from "./service-test-scheduler.ts";
 import { createSessionAccess } from "./host/session-access.ts";
 import { STAGE_TOOL_NAMES, MAINTENANCE_TOOL_NAMES } from "./workers.ts";
+import { createStageDriver } from "./stage-driver.ts";
+import type { RegistrationDependencies } from "./index.ts";
+import type { StageWorkerRefusalDetail } from "./stage-publication.ts";
 const actualBinding = () => loadNativeBinding(addonPath);
 
 test("manifest retains the existing complete default-off config schema", async () => {
@@ -258,6 +261,48 @@ test("registration forwards sanitized checkpoint and capture diagnostics through
       { version: 1, layer: "typescript", operation: "capture", site: "reply_refused", code: "STORAGE_FAILURE" },
     ]);
     assert.ok(warnings.every(line => !line.includes("private") && !line.includes("SQL/path/content")));
+  } finally { await f.registrations.dispose?.(); await f.clean(); }
+});
+
+for (const throwing of [false, true]) test(`registration createDrive forwards worker detail through captured ${throwing ? "throwing" : "receiving"} logger without publication`, async () => {
+  const f = await captureFixture(), transport = hostScheduler(false), warnings: string[] = [], outcomes: string[] = [];
+  let commits = 0, diagnostic: Parameters<NonNullable<RegistrationDependencies["createDrive"]>>[0]["diagnostic"] | undefined;
+  try {
+    const logger = { warn(line: string) { assert.equal(this, logger); warnings.push(line); if (throwing) throw Error("SECRET-LOGGER"); } };
+    (f.api as any).logger = logger;
+    const binding = actualBinding(), store = binding.runtimeStore;
+    registerCapturePlugin(f.api, { environment: target, loadSdk: async () => f.sdk,
+      loadBinding: () => ({ ...binding, runtimeStore: { ...store,
+        async commitObserver(request) { commits++; return store.commitObserver(request); },
+        async commitReflector(request) { commits++; return store.commitReflector(request); },
+      } }),
+      createDrive(context) {
+        diagnostic = context.diagnostic;
+        const drive = createStageDriver({ binding: context.binding, diagnostic: context.diagnostic,
+          workers: { async runStage() { return { status: "error", code: "UNCLEAN_TERMINAL" }; } } });
+        return async input => { const outcome = await drive(input); outcomes.push(outcome); return outcome; };
+      } });
+    await f.registrations.service.start({ scheduler: transport.scheduler });
+    await f.registrations.engine.factory().commitTurn({ ...f.turn(), messages: [{ role: "user", content: "synthetic supported source" }, { role: "assistant", content: [{ type: "text", text: "synthetic answer" }] }] });
+    await transport.jobs[0].run(); await transport.jobs[1].run();
+    assert.deepEqual(outcomes, ["failed"]); assert.equal(commits, 0);
+    assert.equal(warnings.length, 1); assert.ok(warnings[0].startsWith("OM_STAGE_WORKER_REFUSED "), warnings[0]);
+    const detail = JSON.parse(warnings[0].slice("OM_STAGE_WORKER_REFUSED ".length));
+    assert.equal(detail.workerCode, "UNCLEAN_TERMINAL"); assert.equal(detail.stage, "observer"); assert.equal(detail.branch, "error_result");
+    assert.match(detail.dispatchCorrelation, /^om-stage-dispatch-v1-sha256:[a-f0-9]{64}$/);
+    assert.ok(warnings[0].length < 512); assert.ok(!warnings[0].includes("\n"));
+    // Overrides cannot bypass the logging allowlist or stringify arbitrary objects.
+    diagnostic!("OM_STAGE_WORKER_REFUSED", { ...detail, workerCode: "SECRET-CODE", draftStatus: "SECRET-STATUS", payload: "SECRET-PAYLOAD",
+      toJSON() { throw Error("SECRET-SERIALIZER"); } } as unknown as StageWorkerRefusalDetail);
+    const sanitized = JSON.parse(warnings[1].slice("OM_STAGE_WORKER_REFUSED ".length));
+    assert.equal(sanitized.workerCode, "unrecognized"); assert.equal(sanitized.draftStatus, "unrecognized");
+    const malformed = { ...detail, get branch() { return assert.fail("logger invoked diagnostic getter"); } };
+    diagnostic!("OM_STAGE_WORKER_REFUSED", malformed);
+    diagnostic!("OM_STAGE_WORKER_REFUSED", { ...detail, dispatchCorrelation: "SECRET-CORRELATION" });
+    diagnostic!("OM_STAGE_WORKER_REFUSED", { ...detail, resultStatus: "SECRET-STATUS" });
+    diagnostic!("OM_STAGE_DRIVER_FAILED", detail);
+    assert.deepEqual(warnings.slice(2), ["OM_STAGE_WORKER_REFUSED", "OM_STAGE_WORKER_REFUSED", "OM_STAGE_WORKER_REFUSED", "OM_STAGE_DRIVER_FAILED"]);
+    assert.ok(warnings.every(line => !line.includes("SECRET"))); assert.equal(commits, 0);
   } finally { await f.registrations.dispose?.(); await f.clean(); }
 });
 

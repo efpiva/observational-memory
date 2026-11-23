@@ -10,6 +10,7 @@ import type { SessionScopeAccess } from "./host/session-access.ts";
 import { createHistoricalStageDriver } from "./historical-stage-driver.ts";
 import type { ServiceDriveContext } from "./service.ts";
 import type { StageDriverDiagnostic } from "./stage-driver.ts";
+import type { StageWorkerRefusalDetail } from "./stage-publication.ts";
 import { clean } from "./stage-worker-test-fixture.ts";
 import { createNativeStageWorkers } from "./workers.ts";
 import type { NativeStageResult } from "./workers.ts";
@@ -67,15 +68,16 @@ export async function historicalFixture(options: {
         const receipt = clean(p, event, tools);
         return options.unclean ? { ...receipt, meta: { ...receipt.meta, aborted: true } } : receipt;
       } } });
+  const details: (StageWorkerRefusalDetail | undefined)[] = [];
   const makeDriver = (supplied = descriptor) => createHistoricalStageDriver({ descriptor: supplied, binding: { ...native, runtimeStore: store },
-    diagnostic: code => diagnostics.push(code), telemetry: options.telemetry, workers: { async runStage(request, policy, opts) {
+    diagnostic: (code, detail) => { diagnostics.push(code); details.push(detail); }, telemetry: options.telemetry, workers: { async runStage(request, policy, opts) {
       requests.push(request); const r = await workers.runStage(request, policy, opts); return options.returned?.(r, request.stage) ?? r;
     } } });
   const driver = makeDriver();
   const made = native.createWorkCoordinator(1); assert.equal(made.status, "ok"); if (made.status !== "ok") assert.fail();
   const owner = made.coordinator; const woken = owner.wake(scope); assert.equal(woken.status, "ok"); if (woken.status !== "ok") assert.fail();
   let dispatch = woken.dispatches[0];
-  const result = { f, consumer, store, binding, access, scope, descriptor, request, entries, workers, calls, requests, prompts, diagnostics, driver, makeDriver,
+  const result = { f, consumer, store, binding, access, scope, descriptor, request, entries, workers, calls, requests, prompts, diagnostics, details, driver, makeDriver,
     context(override: Partial<SessionScopeAccess> = {}): ServiceDriveContext {
       return { dispatch, access: { ...access, ...override }, binding, signal: binding.signal, refresh() {
         const r = owner.refresh(dispatch.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch;

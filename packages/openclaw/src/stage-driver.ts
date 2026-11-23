@@ -9,7 +9,7 @@ import type { MemoryView, StageCandidateRequest } from "@efpiva/observational-me
 import type { WorkOutcome } from "@efpiva/observational-memory/work-coordinator";
 import type { createNativeStageWorkers } from "./workers.ts";
 import { canonicalScope, equal, live, notConfigured as nc, publishStage, refuse, reportStageFailure, sameScope } from "./stage-publication.ts";
-import type { StageDriverDiagnostic } from "./stage-publication.ts";
+import type { StageDriverDiagnostic, StageWorkerRefusalDetail } from "./stage-publication.ts";
 export { STAGE_DRIVER_CODES } from "./stage-publication.ts";
 export type { StageDriverDiagnostic } from "./stage-publication.ts";
 
@@ -31,7 +31,7 @@ function confirmed(result: StageCommitResult, input: ObserverInput | ReflectorIn
 export function createStageDriver(options: {
   readonly binding: Pick<NativeBinding, "inspectJson" | "prepareSourceFields" | "runtimeStore">;
   readonly workers: Pick<ReturnType<typeof createNativeStageWorkers>, "runStage">;
-  readonly diagnostic: (code: StageDriverDiagnostic) => void;
+  readonly diagnostic: (code: StageDriverDiagnostic, detail?: StageWorkerRefusalDetail) => void;
   readonly telemetry?: TelemetryObserver;
 }): (context: ServiceDriveContext) => Promise<WorkOutcome> {
   const selection = { inspectJson: options.binding.inspectJson.bind(options.binding), prepareSourceFields: options.binding.prepareSourceFields.bind(options.binding) };

@@ -60,7 +60,8 @@ export interface NativeStageTool {
     content: { type: "text"; text: string }[]; details: unknown;
   }>;
 }
-export type WorkerCode = "CONVERSATION_ACCESS_REQUIRED" | "INVALID_CONFIGURATION" | "INVALID_REQUEST" | "CANDIDATE_REFUSED" | "RECORDER_REFUSED" | "POLICY_REFUSED" | "CANCELLED" | "TIMEOUT" | "DISPOSED" | "TURN_LIMIT" | "TOOL_LIMIT" | "NATIVE_FAILURE" | "UNCLEAN_TERMINAL" | "UNSUPPORTED_INPUT" | "REJECTED_SUBMISSION";
+export const WORKER_CODES = Object.freeze(["CONVERSATION_ACCESS_REQUIRED", "INVALID_CONFIGURATION", "INVALID_REQUEST", "CANDIDATE_REFUSED", "RECORDER_REFUSED", "POLICY_REFUSED", "CANCELLED", "TIMEOUT", "DISPOSED", "TURN_LIMIT", "TOOL_LIMIT", "NATIVE_FAILURE", "UNCLEAN_TERMINAL", "UNSUPPORTED_INPUT", "REJECTED_SUBMISSION"] as const);
+export type WorkerCode = typeof WORKER_CODES[number];
 export type NativeStageResult = { readonly status: "error"; readonly code: WorkerCode } | {
   readonly status: "finished";
   readonly result: FinishResult;
