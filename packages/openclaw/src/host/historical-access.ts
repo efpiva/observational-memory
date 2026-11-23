@@ -5,6 +5,8 @@ import { captureRuntimeRequest, validateRuntimeReply } from "@efpiva/observation
 import type { HistoricalDescriptor, HistoricalEntryPage, HistoricalHeaderPage, HistoricalImportStatus, HistoricalObserverInput, HistoricalRecord, HistoricalReflectorInput, HistoricalSourceHeaderPage, HistoricalStageProgress, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { InputManifest, PolicyBoundary, PolicyScope } from "@efpiva/observational-memory/policy/types";
 
+import { supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
+
 const BYTES = 2 * 1024 * 1024;
 const nc = Object.freeze({ kind: "not_configured" } as const);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -31,7 +33,7 @@ export interface HistoricalAccessDependencies {
 export function createHistoricalScopeAccess(value: HistoricalDescriptor, deps: HistoricalAccessDependencies): HistoricalScopeAccess {
   deps.live();
   const descriptor = historicalDescriptor(value, deps.scope);
-  if (descriptor.sourceFormat !== "openclaw-2026.11.5/session-v3") return refuse();
+  if (!supportedHistoricalSourceFormat(descriptor.sourceFormat)) return refuse();
   const digest = createHash("sha256").update("om-historical-container-v1\0").update(JSON.stringify(descriptor)).digest("hex");
   const container = deps.manifest([{ kind: "read", id: `historical-import:${descriptor.importId}`, scope: deps.bound, contentDigest: digest, classification: nc }]);
   const request = Object.freeze({ databasePath: deps.databasePath, scope: deps.scope, descriptor });

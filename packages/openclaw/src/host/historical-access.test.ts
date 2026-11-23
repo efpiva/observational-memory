@@ -22,14 +22,14 @@ async function attach(f: Fixture, store = actualStore(), extra = {}): Promise<Se
     host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store, ...extra });
   assert.equal(a.status, "attached"); if (a.status !== "attached") assert.fail(); return a.binding;
 }
-async function fixture(count = 2, wrap: (store: RuntimeStore) => RuntimeStore = s => s) {
+async function fixture(count = 2, wrap: (store: RuntimeStore) => RuntimeStore = s => s, sourceFormat = "openclaw-2026.11.5/session-v3") {
   const f = await captureFixture(); const c = f.consumer(); await c.commitTurn(f.turn()); await c.dispose();
   const store = actualStore(), access = await attach(f, wrap(store)), scope = (await access.discoverScopes())[0];
   const entries: HistoricalInputEntry[] = Array.from({ length: count }, (_, i) => ({
     rawJson: JSON.stringify({ type: "message", id: `native-${i}`, parentId: null, message: { role: "user", content: `historical ${i}` } }),
     native: { entryId: `native-${i}`, parentEntryId: null, timestamp: { kind: "unknown" } },
   }));
-  const descriptor: HistoricalDescriptor = { scope, importId: "history", sourceFormat: "openclaw-2026.11.5/session-v3", snapshotDigest: hash(entries.map(e => e.rawJson + "\n").join("")), expectedEventCount: String(count), expectedEncodedBytes: String(entries.reduce((n, e) => n + Buffer.byteLength(e.rawJson) + 1, 0)) };
+  const descriptor: HistoricalDescriptor = { scope, importId: "history", sourceFormat, snapshotDigest: hash(entries.map(e => e.rawJson + "\n").join("")), expectedEventCount: String(count), expectedEncodedBytes: String(entries.reduce((n, e) => n + Buffer.byteLength(e.rawJson) + 1, 0)) };
   const request = { databasePath: access.identity.databasePath, scope, descriptor };
   ok(await store.beginHistoricalImport(request));
   for (let i = 0; i < entries.length; i += 16) ok(await store.appendHistoricalEntries({ ...request, startOrdinal: String(i), entries: entries.slice(i, i + 16) }));
@@ -82,8 +82,8 @@ test("descriptor is captured canonically; exact historical stage inventory is di
   } finally { await f.clean(); }
 });
 
-test("container then exact event and record permissions precede protected addon reads", async () => {
-  const f = await fixture();
+test("retained format keeps container then exact event and record permissions before protected addon reads", async () => {
+  const f = await fixture(2, s => s, "openclaw-2026.11.5/retained-events-v1");
   try {
     const bound = manifest((await f.historical.prepareObserver())!)[0].scope, permissions: string[] = [], bodies: string[] = [];
     const containerDigest = hash(`om-historical-container-v1\0${JSON.stringify(f.historical.descriptor)}`);
@@ -153,13 +153,14 @@ test("Observer retains authorized range and captured revision even if durable pr
 });
 
 test("descriptor, scope, sealed status and metadata/header/cut mismatches refuse before bodies", async () => {
-  for (const kind of ["unsealed", "status-descriptor", "status-scope", "event-header", "record-cut", "record-header"] as const) {
+  for (const sourceFormat of ["openclaw-2026.11.5/session-v3", "openclaw-2026.11.5/retained-events-v1"]) for (const kind of ["unsealed", "status-descriptor", "status-format", "status-scope", "event-header", "record-cut", "record-header"] as const) {
     let bodies = 0;
     const f = await fixture(2, store => ({ ...store,
       async readHistoricalImportStatus(r) {
         const result = await store.readHistoricalImportStatus(r); if (result.status !== "ok" || !result.result) return result;
         if (kind === "unsealed") return { ...result, result: { ...result.result, sealed: false } };
         if (kind === "status-descriptor") return { ...result, result: { ...result.result, descriptor: { ...result.result.descriptor, snapshotDigest: "b".repeat(64) } } };
+        if (kind === "status-format") return { ...result, result: { ...result.result, descriptor: { ...result.result.descriptor, sourceFormat: sourceFormat === "openclaw-2026.11.5/session-v3" ? "openclaw-2026.11.5/retained-events-v1" : "openclaw-2026.11.5/session-v3" } } };
         if (kind === "status-scope") return { ...result, scope: { ...result.scope, agentId: "foreign" } };
         return result;
       },
@@ -170,10 +171,10 @@ test("descriptor, scope, sealed status and metadata/header/cut mismatches refuse
         return result; },
       async readHistoricalEntriesBound(r) { bodies++; return store.readHistoricalEntriesBound(r); },
       async readHistoricalRecordBody(r) { bodies++; return store.readHistoricalRecordBody(r); },
-    }));
+    }), sourceFormat);
     try {
       for (const field of Object.keys(f.scope)) assert.throws(() => f.access.forScope(f.scope).forHistoricalImport({ ...f.descriptor, scope: { ...f.scope, [field]: "foreign" } }));
-      assert.throws(() => f.access.forScope(f.scope).forHistoricalImport({ ...f.descriptor, sourceFormat: "custom" }));
+      for (const format of ["custom", "openclaw-2026.11.5/session-v4", "openclaw-2026.11.5/retained-events-v2"]) assert.throws(() => f.access.forScope(f.scope).forHistoricalImport({ ...f.descriptor, sourceFormat: format }));
       if (kind.startsWith("record")) {
         const input = ok(await f.store.prepareHistoricalObserver({ ...f.request, limit: 16, maxBytes: BYTES })); assert.ok(input); await commit(f, input, [observed("o", input)]);
         await assert.rejects(() => f.historical.prepareReflector());

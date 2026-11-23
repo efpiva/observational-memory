@@ -10,6 +10,7 @@ import { HISTORICAL_SELECTION_PROFILE, selectHistoricalBatchFields, selectAccept
 import { ACCEPTED_MESSAGE_PROFILE } from "./source-content.ts";
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
 const binding = loadNativeBinding(fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url)));
+const RETAINED = "openclaw-2026.11.5/retained-events-v1";
 const MAX = 2 * 1024 * 1024;
 const scope: RuntimeScope = { hostNamespace: "synthetic", persistenceDomain: "local", agentId: "agent", nativeStoreId: "store", sessionKey: "key", sessionId: "session", lineageId: "lineage", nativeGeneration: null, pluginScopeEpoch: "epoch" };
 const hash = (domain: string, value: string) => createHash("sha256").update(`${domain}\0`).update(value).digest("hex");
@@ -17,8 +18,8 @@ const event = (id: string, message: unknown, extra = {}) => JSON.stringify({ typ
 const raw = '{ "n":9007199254740993,"n":1e400,"s":"\\u0061" }';
 const assistant = ` {"type":"message","id":"a","parentId":null,"timestamp":1e3,"message":{"role":"assistant","timestamp":1.20E+03,"stopReason":"error","providerReplay":"SECRET","content":[{"type":"toolCall","id":"call","name":"tool","arguments":${raw}}]}} `;
 // Synthetic immutable intake assertions, not a live import or acceptance witness.
-function input(captures = [assistant, event("b", { role: "user", content: " retained statement " })]): HistoricalObserverInput {
-  const descriptor = { scope: { ...scope }, importId: "synthetic-import", sourceFormat: SOURCE_EVENT_PROFILE, snapshotDigest: "a".repeat(64), expectedEventCount: String(captures.length), expectedEncodedBytes: String(captures.reduce((n, s) => n + Buffer.byteLength(s), 0)) };
+function input(captures = [assistant, event("b", { role: "user", content: " retained statement " })], sourceFormat: string = SOURCE_EVENT_PROFILE): HistoricalObserverInput {
+  const descriptor = { scope: { ...scope }, importId: "synthetic-import", sourceFormat, snapshotDigest: "a".repeat(64), expectedEventCount: String(captures.length), expectedEncodedBytes: String(captures.reduce((n, s) => n + Buffer.byteLength(s), 0)) };
   return { descriptor, expectedStageRevision: "0", startOrdinal: "0", endOrdinal: String(captures.length), limit: 16, maxBytes: MAX,
     entries: captures.map((rawJson, i) => {
       const contentDigest = hash("om-historical-event-json-v1", rawJson);
@@ -33,8 +34,8 @@ const select = (i = input(), s = scope, profile = HISTORICAL_SELECTION_PROFILE) 
 const message = (role: string, metadata: unknown) => ({ role, content: role === "user" ? "original" : [],
   ...(role === "toolResult" ? { toolCallId: "call", toolName: "tool", isError: false } : {}), __openclaw: metadata });
 async function metadataSelected(role: string, metadata: unknown) { return select(input([event("metadata", message(role, metadata))])); }
-async function preparedSources(captures: string[]) {
-  const selected = await select(input(captures)); assert.equal(selected.status, "selected_fields");
+async function preparedSources(captures: string[], sourceFormat: string = SOURCE_EVENT_PROFILE) {
+  const selected = await select(input(captures, sourceFormat)); assert.equal(selected.status, "selected_fields");
   if (selected.status !== "selected_fields") assert.fail();
   const prepared = await binding.prepareSourceFields({ sources: selected.sources, maxOutputBytes: MAX });
   assert.equal(prepared.status, "ok"); if (prepared.status !== "ok") assert.fail();
@@ -385,4 +386,115 @@ test("historical selector snapshots the complete input before await and refuses 
   assert.equal((await select(input(), bad)).status, "refused");
   const withGetter = { ...input(), get entries() { touched = true; return []; } };
   assert.equal((await select(withGetter)).status, "refused"); assert.equal(touched, false);
+});
+
+test("explicit retained format preserves header3/4 without changing legacy or ordinary profiles", async () => {
+  for (const version of [3, 4]) {
+    const rawJson = `{ "type":"session","version":${version}.0,"id":"h","timestamp":1e3,"cwd":" raw-\\u0063wd " }`;
+    const { selected, sources } = await preparedSources([rawJson], RETAINED);
+    assert.equal(sources[0].fields.find(f => f.path[0] === "version")?.valueJson, `${version}.0`);
+    assert.equal(sources[0].fields.find(f => f.path[0] === "cwd")?.valueJson, '" raw-\\u0063wd "');
+    assert.equal(selected.sources[0].capturedJson, rawJson);
+    assert.equal((await select(input([rawJson]))).status, version === 3 ? "selected_fields" : "refused");
+    assert.equal((await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, [rawJson])).status, "refused");
+    for (const mutate of [(i: any) => { i.entries[0].native.entryId = "wrong"; }, (i: any) => { i.entries[0].native.parentEntryId = "wrong"; }]) {
+      const i = input([rawJson], RETAINED); mutate(i); assert.equal((await select(i)).status, "refused");
+    }
+    assert.equal((await select(input([assistant, rawJson], RETAINED))).status, "refused");
+  }
+  for (const version of [2, 5, "4", null]) assert.equal((await select(input([JSON.stringify({ type: "session", version, id: "h", cwd: "cwd" })], RETAINED))).status, "refused");
+  for (const format of ["unknown", "openclaw-2026.11.5/session-v4", `${RETAINED}/future`]) assert.deepEqual(await select(input([assistant], format)), { status: "refused", code: "INVALID_REQUEST" });
+  assert.deepEqual(await select(input(['{"type":"session","version":4,"id":"h","cwd":"one","c\\u0077d":"two"}'], RETAINED)), { status: "refused", code: "AMBIGUOUS_OBJECT" });
+});
+
+test("five synthetic refusal families preserve exact outer metadata, separate content and source binding", async () => {
+  const raws = [
+    '{"type":"session","version":4,"id":"h","cwd":"cwd"}',
+    '{"type":"message","id":"f","parentId":null,"message":{"role":"assistant","content":[{"type":"text","text":"original-\\u0061"}],"stopReason":"error","__openclaw":{"turnTainted":false,"runTerminal":false},"openclawStreamFallback":{"source":"segment","itemId":" item-\\u0069d ","replacementText":" different-\\u0061 "}}}',
+    '{"type":"message","id":"a","parentId":null,"message":{"role":"assistant","content":[],"openclawAsyncDelivery":{"itemId":" async ","questions":[{"title":" title-\\u0061 ","options":[" option-\\u0062 ","two"]},{"title":"second"}]}}}',
+    event("d", { role: "assistant", content: [], openclawDelivery: { mediaUrls: [] } }),
+    '{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"original","provenance":{"kind":"internal_system","sourceTool":" tool-\\u0061 "}}}',
+  ];
+  const i = input(raws, RETAINED), { selected, sources } = await preparedSources(raws, RETAINED);
+  assert.deepEqual(selected.sources.map(s => s.sourceId), i.entries.map(e => e.source.entryId));
+  assert.deepEqual(selected.sources.map(s => s.capturedJson), raws);
+  assert.ok(selected.sources.every(s => s.excludedPaths.length === 0));
+  const field = (index: number, path: (string | number)[]) => sources[index].fields.find(f => JSON.stringify(f.path) === JSON.stringify(["message", ...path]))?.valueJson;
+  assert.equal(field(1, ["content", 0, "text"]), '"original-\\u0061"');
+  assert.equal(field(1, ["openclawStreamFallback", "replacementText"]), '" different-\\u0061 "');
+  assert.equal(field(1, ["openclawStreamFallback", "itemId"]), '" item-\\u0069d "');
+  assert.equal(field(1, ["openclawStreamFallback", "source"]), '"segment"');
+  assert.equal(field(1, ["stopReason"]), '"error"');
+  for (const key of ["turnTainted", "runTerminal"]) assert.equal(field(1, ["__openclaw", key]), "false");
+  assert.equal(field(2, ["content"]), "[]");
+  assert.equal(field(2, ["openclawAsyncDelivery", "itemId"]), '" async "');
+  assert.equal(field(2, ["openclawAsyncDelivery", "questions", 0, "title"]), '" title-\\u0061 "');
+  assert.equal(field(2, ["openclawAsyncDelivery", "questions", 0, "options", 0]), '" option-\\u0062 "');
+  assert.equal(field(2, ["openclawAsyncDelivery", "questions", 0, "options", 1]), '"two"');
+  assert.equal(field(2, ["openclawAsyncDelivery", "questions", 1, "title"]), '"second"');
+  assert.equal(field(3, ["openclawDelivery", "mediaUrls"]), "[]");
+  assert.equal(field(4, ["provenance", "kind"]), '"internal_system"');
+  assert.equal(field(4, ["provenance", "sourceTool"]), '" tool-\\u0061 "');
+  for (const key of ["acceptance", "coverage", "dispositions", "origin"]) assert.equal(key in selected, false);
+  for (const delivery of [{}, { mediaUrls: [] }]) assert.equal((await select(input([event("d", { role: "assistant", content: [], openclawDelivery: delivery })], RETAINED))).status, "selected_fields");
+  const empty = await preparedSources([event("d", { role: "assistant", content: [], openclawDelivery: {} })], RETAINED);
+  assert.equal(empty.sources[0].fields.find(f => f.path.at(-1) === "openclawDelivery")?.valueJson, "{}");
+  for (const kind of ["external_user", "inter_session", "internal_system"]) for (const sourceTool of [undefined, " tool "]) {
+    assert.equal((await select(input([event("u", { role: "user", content: "original", provenance: { kind, ...(sourceTool ? { sourceTool } : {}) } })], RETAINED))).status, "selected_fields");
+  }
+  // Legacy message-shape support remains available; only its file header is3-only.
+  assert.equal((await select(input(raws.slice(1)))).status, "selected_fields");
+  for (const rawJson of raws.slice(1)) {
+    assert.deepEqual(await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, [rawJson]), { status: "refused", code: "UNRESOLVED_SOURCE" });
+    assert.deepEqual(await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, [{ sourceId: `accepted:${"a".repeat(64)}`, rawJson: JSON.stringify(JSON.parse(rawJson).message) }]), { status: "refused", code: "UNRESOLVED_SOURCE" });
+  }
+});
+
+test("historical outer markers enforce consumer unit/byte bounds and closed shapes without partial selection", async () => {
+  const fallback = { source: "segment", itemId: "i", replacementText: "" };
+  const asyncMarker = { itemId: "i", questions: [{ title: "t", options: ["o"] }] };
+  const check = (key: string, value: unknown, role = "assistant") => select(input([assistant, event("bad", { role, content: role === "user" ? "content" : [], ...(role === "toolResult" ? { toolCallId: "call", toolName: "tool", isError: false } : {}), [key]: value })], RETAINED));
+  for (const value of ["x".repeat(1024), "é".repeat(512)]) {
+    assert.equal((await check("openclawStreamFallback", { ...fallback, itemId: value })).status, "selected_fields");
+    assert.equal((await check("provenance", { kind: "internal_system", sourceTool: value }, "user")).status, "selected_fields");
+  }
+  for (const value of ["x".repeat(256), "界".repeat(256), "😀".repeat(128)]) {
+    assert.equal((await check("openclawAsyncDelivery", { ...asyncMarker, itemId: value, questions: [{ title: "😀".repeat(2048), options: Array(4).fill(value) }] })).status, "selected_fields");
+  }
+  assert.equal((await check("openclawAsyncDelivery", { itemId: "i", questions: Array(12).fill({ title: "界".repeat(4096) }) })).status, "selected_fields");
+  const bad: [string, unknown][] = [];
+  for (const [key, valid] of [["openclawStreamFallback", fallback], ["openclawAsyncDelivery", asyncMarker], ["openclawDelivery", { mediaUrls: [] }], ["provenance", { kind: "internal_system", sourceTool: "tool" }]] as [string, any][]) {
+    for (const value of [null, [], false, "opaque", { ...valid, extra: true }]) bad.push([key, value]);
+    for (const role of key === "provenance" ? ["assistant", "toolResult"] : ["user", "toolResult"]) assert.equal((await check(key, valid, role)).status, "refused");
+  }
+  for (const key of ["source", "itemId", "replacementText"]) { const missing: any = { ...fallback }; delete missing[key]; bad.push(["openclawStreamFallback", missing]); }
+  for (const source of ["message", "other", null, 1]) bad.push(["openclawStreamFallback", { ...fallback, source }]);
+  for (const value of [null, false, 1, {}, [], "", " ", "x".repeat(1025), "é".repeat(513), "\ud800"]) {
+    bad.push(["openclawStreamFallback", { ...fallback, itemId: value }], ["provenance", { kind: "internal_system", sourceTool: value }]);
+  }
+  for (const value of [null, false, [], {}, "\ud800"]) bad.push(["openclawStreamFallback", { ...fallback, replacementText: value }]);
+  for (const itemId of [null, " ", "x".repeat(257), "😀".repeat(129)]) bad.push(["openclawAsyncDelivery", { ...asyncMarker, itemId }]);
+  for (const questions of [undefined, null, [], Array(13).fill({ title: "t" }), [null], [{}], [{ title: "t", extra: true }]]) bad.push(["openclawAsyncDelivery", { itemId: "i", ...(questions === undefined ? {} : { questions }) }]);
+  bad.push(["openclawAsyncDelivery", { questions: [{ title: "t" }] }]);
+  for (const title of [null, false, " ", "x".repeat(4097), "😀".repeat(2049), "\ud800"]) bad.push(["openclawAsyncDelivery", { itemId: "i", questions: [{ title }] }]);
+  for (const options of [null, [], Array(5).fill("o"), [" "], [false], ["x".repeat(257)], ["😀".repeat(129)], ["\ud800"]]) bad.push(["openclawAsyncDelivery", { itemId: "i", questions: [{ title: "t", options }] }]);
+  for (const value of [{ mediaUrls: ["https://not-fetched.invalid"] }, { mediaUrls: null }, { mediaUrls: "" }, { tts: true }, { replyTo: "id" }, { audio: "x" }]) bad.push(["openclawDelivery", value]);
+  for (const value of [{}, { kind: "other" }, { kind: null }]) bad.push(["provenance", value]);
+  for (const [key, value] of bad) assert.deepEqual(await check(key, value, key === "provenance" ? "user" : "assistant"), { status: "refused", code: "UNRESOLVED_SOURCE" });
+  assert.equal((await check("openclawStreamFallback", { ...fallback, replacementText: "  " })).status, "selected_fields");
+  assert.equal((await check("openclawStreamFallback", { ...fallback, replacementText: "x".repeat(MAX) })).status, "refused");
+});
+
+test("duplicate decoded keys in every traversed historical outer container refuse", async () => {
+  for (const [role, members] of [
+    ["assistant", '"openclawStreamFallback":{"source":"segment","itemId":"i","replacementText":"one","replacement\\u0054ext":"two"}'],
+    ["assistant", '"openclawAsyncDelivery":{"itemId":"i","item\\u0049d":"j","questions":[{"title":"t"}]}'],
+    ["assistant", '"openclawAsyncDelivery":{"itemId":"i","questions":[{"title":"one","ti\\u0074le":"two"}]}'],
+    ["assistant", '"openclawDelivery":{"mediaUrls":[],"media\\u0055rls":[]}'],
+    ["user", '"provenance":{"kind":"internal_system","sourceTool":"one","source\\u0054ool":"two"}'],
+    ["assistant", '"openclawDelivery":{},"openclaw\\u0044elivery":{}'],
+  ]) {
+    const rawJson = event("bad", { role, content: role === "user" ? "content" : [] }).replace('"role":', `${members},"role":`);
+    assert.deepEqual(await select(input([assistant, rawJson], RETAINED)), { status: "refused", code: "AMBIGUOUS_OBJECT" });
+  }
 });

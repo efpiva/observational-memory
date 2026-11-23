@@ -3,12 +3,13 @@ import type { HistoricalEntry } from "@efpiva/observational-memory/runtime-store
 import type { JsonPath } from "@efpiva/observational-memory/source-json";
 import type { SourceFields } from "@efpiva/observational-memory/source-prepare";
 import { decodeSourceEvent, SOURCE_EVENT_PROFILE } from "./source-event.ts";
+import { HISTORICAL_RETAINED_SOURCE_FORMAT } from "./historical-source-profile.ts";
 
 const MAX = 2 * 1024 * 1024;
 const TREE = ["type", "id", "parentId", "timestamp"] as const;
 /** Only pinned historical informational forms. No acceptance, replay, summary,
  * checkpoint or filesystem authority is inferred from their recorded fields. */
-export function historicalAuxiliary(capture: HistoricalEntry): SourceFields | null {
+export function historicalAuxiliary(capture: HistoricalEntry, sourceFormat: string): SourceFields | null {
   let parsed: unknown;
   try { parsed = JSON.parse(capture.rawJson); } catch { return null; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -33,9 +34,13 @@ export function historicalAuxiliary(capture: HistoricalEntry): SourceFields | nu
     };
     if (candidate.type === "session") {
       const header = closed(candidate, ["type", "version", "id", "timestamp", "cwd"], ["timestamp"]);
-      const decoded = decodeSourceEvent(SOURCE_EVENT_PROFILE, capture.rawJson);
-      if (decoded.status !== "decoded" || decoded.envelope.category !== "header" || capture.ordinal !== "0"
-        || capture.native.parentEntryId !== null || decoded.envelope.id !== capture.native.entryId) throw new Error();
+      if (sourceFormat === HISTORICAL_RETAINED_SOURCE_FORMAT) {
+        if (header.version !== 3 && header.version !== 4) throw new Error();
+      } else {
+        const decoded = decodeSourceEvent(SOURCE_EVENT_PROFILE, capture.rawJson);
+        if (decoded.status !== "decoded" || decoded.envelope.category !== "header") throw new Error();
+      }
+      if (capture.ordinal !== "0" || capture.native.parentEntryId !== null || header.id !== capture.native.entryId) throw new Error();
       identifier(header.id); timestamp(header); text(header.cwd, MAX, false);
       leaves(header, [], ["type", "version", "id", "timestamp", "cwd"]);
     } else {

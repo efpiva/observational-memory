@@ -8,6 +8,9 @@ import type { AcceptedMessageEnvelope, SourceContentResult } from "./source-cont
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
 import { historicalMetadata } from "./historical-metadata.ts";
 import { historicalAuxiliary } from "./historical-auxiliary.ts";
+import { HISTORICAL_ASSISTANT_CONTAINERS, historicalOuterMetadata } from "./historical-delivery.ts";
+import { supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
+export { HISTORICAL_RETAINED_SOURCE_FORMAT } from "./historical-source-profile.ts";
 import { historicalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
@@ -54,7 +57,7 @@ function messageFields(sourceId: string, capturedJson: string, role: AcceptedMes
     for (const key of exclude) if (Object.hasOwn(o, key)) excludedPaths.push([...path, key]);
   }
   if (entry) select(entry, [], ENTRY, [], ["message"]);
-  select(message, base, [...COMMON, ...(role === "user" ? USER : role === "assistant" ? ASSISTANT : TOOL)], role === "assistant" ? TRANSPORT : [], ["content", "__openclaw", ...(role === "user" ? ["provenance"] : [])]);
+  select(message, base, [...COMMON, ...(role === "user" ? USER : role === "assistant" ? ASSISTANT : TOOL)], role === "assistant" ? TRANSPORT : [], ["content", "__openclaw", ...(role === "user" ? ["provenance"] : []), ...(historical && role === "assistant" ? HISTORICAL_ASSISTANT_CONTAINERS : [])]);
   // Pinned producer: user-turn-transcript.{types,message,metadata}.ts and
   // transcript-events.ts. These fields are evidence, never authority grants.
   const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -62,7 +65,8 @@ function messageFields(sourceId: string, capturedJson: string, role: AcceptedMes
   // session-tool-result-guard.ts tags runtime continuations on user messages.
   // Preserve these tags as source evidence, not trust or human-authorship proof.
   if (Object.hasOwn(message, "display") && typeof message.display !== "boolean") throw "UNRESOLVED_SOURCE";
-  if (Object.hasOwn(message, "provenance")) {
+  if (historical) historicalOuterMetadata(message, role, base, objectPaths, valuePaths);
+  else if (Object.hasOwn(message, "provenance")) {
     const provenance = message.provenance, path = [...base, "provenance"];
     if (!object(provenance) || provenance.kind !== "internal_system") throw "UNRESOLVED_SOURCE";
     objectPaths.push(path);
@@ -172,12 +176,12 @@ export async function selectHistoricalBatchFields(binding: PreparationBinding, r
     const r = plainData(request, ["profile", "scope", "input"]);
     if (r.profile !== HISTORICAL_SELECTION_PROFILE) return refuse("INVALID_REQUEST");
     input = historicalObserverInput(r.input, runtimeScope(r.scope));
-    if (input.descriptor.sourceFormat !== SOURCE_EVENT_PROFILE) return refuse("INVALID_REQUEST");
+    if (!supportedHistoricalSourceFormat(input.descriptor.sourceFormat)) return refuse("INVALID_REQUEST");
   } catch { return refuse("INVALID_REQUEST"); }
   try {
     const sources: SourceFields[] = [];
     for (const capture of input.entries) {
-      let source = historicalAuxiliary(capture);
+      let source = historicalAuxiliary(capture, input.descriptor.sourceFormat);
       if (!source) {
         const normalized = await normalizeSourceContent(binding, SOURCE_EVENT_PROFILE, capture.rawJson);
         if (normalized.status !== "normalized_subset") return normalized;
