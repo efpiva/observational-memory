@@ -12,7 +12,7 @@ import type { SessionActivation } from "./host/session-access.ts";
 import { MemoryService } from "./service.ts";
 import { createTelemetry } from "./telemetry.ts";
 import { createInspectionController } from "./inspection.ts";
-import type { ServiceScheduler } from "./service.ts";
+import type { ServiceOptions, ServiceScheduler } from "./service.ts";
 import { createStageDriver } from "./stage-driver.ts";
 import { createMaintenancePass } from "./maintenance-pass.ts";
 import { createMemoryDriver } from "./memory-driver.ts";
@@ -43,6 +43,13 @@ export interface RegistrationDependencies {
   readonly loadBinding?: (diagnosticSink?: DiagnosticSink) => NativeBinding;
   readonly loadProjectionSdk?: () => Promise<ProjectionSdk>;
   readonly loadMemoryPromptSdk?: () => Promise<MemoryPromptSdk>;
+  readonly createDrive?: (context: Readonly<{
+    binding: NativeBinding;
+    workers: ReturnType<typeof createNativeStageWorkers>;
+    defaultDrive: ServiceOptions["drive"];
+    diagnostic: (code: string) => void;
+    telemetry: ReturnType<typeof createTelemetry>;
+  }>) => ServiceOptions["drive"];
 }
 /** Testable registration composition; the shipped definition uses no overrides. */
 export function registerCapturePlugin(apiValue: unknown, dependencies: RegistrationDependencies = {}): void {
@@ -79,11 +86,13 @@ export function registerCapturePlugin(apiValue: unknown, dependencies: Registrat
   const workers = createNativeStageWorkers({ config: parsed.config, binding, signal: host.signal, environment: dependencies.environment,
     host: { profileApi: host.profileApi, currentConfig: host.currentConfig,
       resolveAgentWorkspaceDir: agent.resolveAgentWorkspaceDir.bind(agent), runEmbeddedAgent: agent.runEmbeddedAgent.bind(agent) } });
+  const defaultDrive = createMemoryDriver({ extraction: createStageDriver({ binding, workers, diagnostic, telemetry }),
+    maintenance: createMaintenancePass({ binding, workers, config: parsed.config, diagnostic, telemetry }), diagnostic });
+  const drive = dependencies.createDrive
+    ? dependencies.createDrive(Object.freeze({ binding, workers, defaultDrive, diagnostic, telemetry })) : defaultDrive;
   const memory = new MemoryService({ host, config: parsed.config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore, loadMemoryView: async () => binding,
-    createWorkCoordinator: binding.createWorkCoordinator.bind(binding),
-    drive: createMemoryDriver({ extraction: createStageDriver({ binding, workers, diagnostic, telemetry }),
-      maintenance: createMaintenancePass({ binding, workers, config: parsed.config, diagnostic, telemetry }), diagnostic }), diagnostic, telemetry });
+    createWorkCoordinator: binding.createWorkCoordinator.bind(binding), drive, diagnostic, telemetry });
   const recall = createActorRecall({ host, config: parsed.config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore });
   const projection = createProjectionEngineManager({ host, config: parsed.config, environment: dependencies.environment,
