@@ -677,7 +677,12 @@ fn reflector_input(
     }
 }
 
-pub(super) fn read_progress(c: &Connection, key: &str, window: u64, stage: Stage) -> Result<StageProgress> {
+pub(super) fn read_progress(
+    c: &Connection,
+    key: &str,
+    window: u64,
+    stage: Stage,
+) -> Result<StageProgress> {
     validate_admission_revision_input(window)?;
     let actual = revision(c, key)?;
     if window > actual {

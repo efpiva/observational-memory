@@ -1204,7 +1204,13 @@ impl MemoryStore {
             return Err(refusal());
         }
         validate_relations(
-            &tx, &self.scope_key, &p.snapshot, cut, &p.additions, &p.changes, &mut w,
+            &tx,
+            &self.scope_key,
+            &p.snapshot,
+            cut,
+            &p.additions,
+            &p.changes,
+            &mut w,
         )?;
         let next = progress::next_revision(cut)?;
         let empty = p.additions.is_empty() && p.changes.is_empty();

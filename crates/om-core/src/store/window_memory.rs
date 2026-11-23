@@ -40,15 +40,25 @@ impl MemoryStore {
         progress::validate_window(&tx, &self.scope_key, processing_start)?;
         let revision = admission_revision(&tx, &self.scope_key)?;
         let mut work = exact_read::Work::with_limit(
-            &self.scope_key, crate::membership::MAX_MEMBERSHIP_WORK_BYTES,
+            &self.scope_key,
+            crate::membership::MAX_MEMBERSHIP_WORK_BYTES,
         )?;
         let view = super::membership::snapshot(
-            &tx, &self.scope_key, &self.scope, processing_start, revision, &mut work,
+            &tx,
+            &self.scope_key,
+            &self.scope,
+            processing_start,
+            revision,
+            &mut work,
         )?;
         if view.active.len() > max_records {
             return Err(invalid(ValidationError::RequestTooLarge));
         }
-        let ids = view.active.into_iter().map(|r| r.header.id).collect::<Vec<_>>();
+        let ids = view
+            .active
+            .into_iter()
+            .map(|r| r.header.id)
+            .collect::<Vec<_>>();
         let mut result = WindowMemory {
             processing_start,
             revision,
