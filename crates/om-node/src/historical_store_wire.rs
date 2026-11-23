@@ -193,8 +193,11 @@ fn coordinate(c: &HistoricalCoordinate) -> Value {
 }
 fn cursor(c: &HistoricalCursor) -> Value {
     match c {
-        HistoricalCursor::Observer { next_ordinal } => {
-            json!({"stage":"observer","nextOrdinal":Decimal(*next_ordinal)})
+        HistoricalCursor::Observer {
+            next_ordinal,
+            fragment,
+        } => {
+            json!({"stage":"observer","nextOrdinal":Decimal(*next_ordinal),"fragment":fragment.as_ref().map(|f| json!({"manifestDigest":f.manifest_digest,"nextFragment":f.next_fragment.to_string()}))})
         }
         HistoricalCursor::Reflector { after } => {
             json!({"stage":"reflector","after":after.as_ref().map(coordinate)})
@@ -721,7 +724,7 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
             (
                 "read_historical_record_headers",
                 scope_value(s.scope()),
-                json!({"descriptor":self::descriptor(&v.descriptor),"cut":cut(&v.cut),"kind":self::kind(v.kind),"headers":v.headers.iter().map(header).collect::<Vec<_>>(),"next":v.next.as_ref().map(coordinate)}),
+                json!({"descriptor":self::descriptor(&v.descriptor),"cut":cut(&v.cut),"eligibleObserverRevision":Decimal(v.eligible_observer_revision),"kind":self::kind(v.kind),"headers":v.headers.iter().map(header).collect::<Vec<_>>(),"next":v.next.as_ref().map(coordinate)}),
             )
         }
         Command::ReadHistoricalRecordBody {

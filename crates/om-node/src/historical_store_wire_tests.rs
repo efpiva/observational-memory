@@ -127,7 +127,7 @@ fn historical_wire_routes_all_operations_and_roundtrips_protected_payloads() {
     let committed = f.run(commit.clone()).unwrap();
     assert_eq!(
         committed,
-        json!({"stageRevision":"1","cursor":{"stage":"observer","nextOrdinal":"1"},"recordIds":["observation"]})
+        json!({"stageRevision":"1","cursor":{"stage":"observer","nextOrdinal":"1","fragment":null},"recordIds":["observation"]})
     );
     assert_eq!(f.run(commit.clone()).unwrap(), committed);
     let mut conflict = commit;
@@ -291,7 +291,7 @@ fn historical_wire_clean_empty_progress_and_retirement_remain_isolated() {
     let result = f.run(json!({"operation":"commit_historical_observer","batchId":"empty","input":input,"dispositions":[{"ordinal":"0","disposition":{"kind":"excluded","reason":"runtime_bookkeeping"}}],"records":[]})).unwrap();
     assert_eq!(
         result,
-        json!({"stageRevision":"1","cursor":{"stage":"observer","nextOrdinal":"1"},"recordIds":[]})
+        json!({"stageRevision":"1","cursor":{"stage":"observer","nextOrdinal":"1","fragment":null},"recordIds":[]})
     );
     assert_eq!(f.run(json!({"operation":"prepare_historical_observer","descriptor":d,"limit":16,"maxBytes":2097152})).unwrap(), Value::Null);
     assert_eq!(f.run(json!({"operation":"prepare_historical_reflector","descriptor":d,"limit":64,"maxBytes":2097152})).unwrap(), Value::Null);

@@ -134,7 +134,7 @@ fn require_sealed(
     }
     Ok(())
 }
-fn source_header(entry: &HistoricalEntry) -> HistoricalSourceHeader {
+pub(super) fn source_header(entry: &HistoricalEntry) -> HistoricalSourceHeader {
     HistoricalSourceHeader {
         ordinal: entry.ordinal,
         native: entry.native.clone(),
@@ -144,8 +144,8 @@ fn source_header(entry: &HistoricalEntry) -> HistoricalSourceHeader {
     }
 }
 // No raw_json result column: byte length and type are metadata, not body integrity.
-const HEADER_SELECT: &str = "SELECT ordinal, CASE WHEN typeof(raw_json)='text' THEN length(CAST(raw_json AS BLOB)) END, CASE WHEN typeof(native_metadata)='text' AND length(CAST(native_metadata AS BLOB))<=16384 THEN native_metadata END, CASE WHEN typeof(native_entry_id)='text' AND length(CAST(native_entry_id AS BLOB))<=1024 THEN native_entry_id END, CASE WHEN typeof(event_digest)='text' AND length(CAST(event_digest AS BLOB))=64 THEN event_digest END, CASE WHEN typeof(source_id)='text' AND length(CAST(source_id AS BLOB))=75 THEN source_id END FROM historical_entries";
-fn header_row(
+pub(super) const HEADER_SELECT: &str = "SELECT ordinal, CASE WHEN typeof(raw_json)='text' THEN length(CAST(raw_json AS BLOB)) END, CASE WHEN typeof(native_metadata)='text' AND length(CAST(native_metadata AS BLOB))<=16384 THEN native_metadata END, CASE WHEN typeof(native_entry_id)='text' AND length(CAST(native_entry_id AS BLOB))<=1024 THEN native_entry_id END, CASE WHEN typeof(event_digest)='text' AND length(CAST(event_digest AS BLOB))=64 THEN event_digest END, CASE WHEN typeof(source_id)='text' AND length(CAST(source_id AS BLOB))=75 THEN source_id END FROM historical_entries";
+pub(super) fn header_row(
     row: &rusqlite::Row<'_>,
     d: &HistoricalImportDescriptor,
 ) -> Result<HistoricalSourceHeader> {

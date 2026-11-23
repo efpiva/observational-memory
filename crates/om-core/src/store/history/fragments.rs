@@ -10,9 +10,9 @@ use std::io::{self, Write};
 pub const HISTORICAL_FRAGMENT_SELECTION_PROFILE: &str = "openclaw-2026.11.5/historical-event-v1";
 pub const MAX_HISTORICAL_FRAGMENT_BODY_BYTES: usize = 65_536;
 const MAX_CONTEXT_BYTES: usize = 8192;
-const MAX_PARTS: usize = 4096;
-const MAX_FRAGMENTS: usize = 1024;
-const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_PARTS: usize = 4096;
+pub(super) const MAX_FRAGMENTS: usize = 1024;
+pub(super) const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const GUIDANCE: &str = "These are portions of one historical event, not proof the entire event was examined. Adjacent portions may carry qualifications. Repeated context is not additional coverage; string slices are not original complete values.";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +103,7 @@ fn json_error(error: JsonError) -> StoreError {
 fn too_large() -> StoreError {
     invalid(ValidationError::RequestTooLarge)
 }
-fn digest(domain: &[u8], bytes: &[u8]) -> String {
+pub(super) fn digest(domain: &[u8], bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(domain);
     hash.update(bytes);
@@ -125,7 +125,7 @@ impl Write for BoundedWriter {
         Ok(())
     }
 }
-fn bounded_json<T: Serialize>(value: &T, limit: usize) -> Result<String> {
+pub(super) fn bounded_json<T: Serialize>(value: &T, limit: usize) -> Result<String> {
     let mut writer = BoundedWriter {
         bytes: Vec::new(),
         limit,

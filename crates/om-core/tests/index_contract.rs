@@ -1076,8 +1076,8 @@ fn maximum_bounded_batches_pages_and_candidate_union_preserve_scores() {
 
 #[test]
 fn old_schemas_are_refused_without_mutation_including_schema_nine() {
-    assert_eq!(SCHEMA_VERSION, 14);
-    assert_eq!(om_core::BINDING_API_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(om_core::BINDING_API_VERSION, 28);
     for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();
         let scope = s.scope().clone();

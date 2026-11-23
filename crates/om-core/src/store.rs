@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 mod history;
 pub use history::*;
 mod inspection;
@@ -837,6 +837,24 @@ CREATE TABLE historical_dispositions (
     disposition TEXT NOT NULL CHECK(disposition IN ('examined','generated_summary','runtime_bookkeeping')),
     PRIMARY KEY(scope,import_id,ordinal),
     FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_entries(scope,import_id,ordinal)
+) WITHOUT ROWID;
+CREATE TABLE historical_fragment_plans (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    payload TEXT NOT NULL CHECK(typeof(payload)='text' AND length(CAST(payload AS BLOB))<=2359296),
+    manifest_digest TEXT NOT NULL CHECK(length(manifest_digest)=64),
+    fragment_count INTEGER NOT NULL CHECK(typeof(fragment_count)='integer' AND fragment_count>0 AND fragment_count<=1024),
+    PRIMARY KEY(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_entries(scope,import_id,ordinal)
+) WITHOUT ROWID;
+CREATE TABLE historical_fragments (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    fragment_index INTEGER NOT NULL CHECK(typeof(fragment_index)='integer' AND fragment_index>=0 AND fragment_index<1024),
+    source_id TEXT NOT NULL, body_digest TEXT NOT NULL,
+    body_bytes INTEGER NOT NULL CHECK(typeof(body_bytes)='integer' AND body_bytes>0 AND body_bytes<=65536),
+    observer_revision INTEGER CHECK(observer_revision IS NULL OR (typeof(observer_revision)='integer' AND observer_revision>0)),
+    PRIMARY KEY(scope,import_id,ordinal,fragment_index),
+    UNIQUE(scope,import_id,source_id),
+    FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_fragment_plans(scope,import_id,ordinal)
 ) WITHOUT ROWID;
 CREATE TABLE historical_records (
     scope TEXT NOT NULL, import_id TEXT NOT NULL, id TEXT NOT NULL,

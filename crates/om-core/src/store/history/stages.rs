@@ -1,5 +1,21 @@
 //! Import-only stage persistence. These checkpoints confer no worker authority.
 use super::*;
+#[path = "fragment_stages.rs"]
+mod fragment_stages;
+pub use fragment_stages::HistoricalFragmentObserverInput;
+
+fn eligible_observer_revision(
+    c: &Connection,
+    key: &str,
+    d: &HistoricalImportDescriptor,
+    upper: u64,
+) -> Result<u64> {
+    let revision: i64 = c.query_row("SELECT coalesce(max(observer_revision),0) FROM historical_dispositions WHERE scope=?1 AND import_id=?2 AND observer_revision<=?3", params![key,d.import_id,upper as i64], |r| r.get(0))?;
+    if revision < 0 {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(revision as u64)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,8 +33,19 @@ pub struct HistoricalSpan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoricalCursor {
-    Observer { next_ordinal: u64 },
-    Reflector { after: Option<HistoricalCoordinate> },
+    Observer {
+        next_ordinal: u64,
+        fragment: Option<HistoricalFragmentCursor>,
+    },
+    Reflector {
+        after: Option<HistoricalCoordinate>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalFragmentCursor {
+    pub manifest_digest: String,
+    pub next_fragment: usize,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +135,8 @@ pub struct HistoricalReflectorInput {
 pub struct HistoricalRecordPage {
     pub descriptor: HistoricalImportDescriptor,
     pub cut: HistoricalRecordCut,
+    /// Completion-derived E(cut.observer_revision), not durable record inventory.
+    pub eligible_observer_revision: u64,
     pub kind: RecordKind,
     pub headers: Vec<HistoricalRecordHeader>,
     pub next: Option<HistoricalCoordinate>,
@@ -157,7 +186,10 @@ pub(super) fn initialize(c: &Connection, key: &str, d: &HistoricalImportDescript
     for (stage, cursor) in [
         (
             Stage::Observer,
-            HistoricalCursor::Observer { next_ordinal: 0 },
+            HistoricalCursor::Observer {
+                next_ordinal: 0,
+                fragment: None,
+            },
         ),
         (
             Stage::Reflector,
@@ -218,31 +250,21 @@ fn read_progress(
         }
     }
     match (&cursor, stage) {
-        (HistoricalCursor::Observer { next_ordinal }, Stage::Observer) => {
-            if *next_ordinal > d.expected_event_count
-                || (rev == 0) != (*next_ordinal == 0)
-                || rev as u64 > *next_ordinal
-            {
-                return Err(StoreError::InvalidStoredData);
-            }
-            // Complete ordinal coverage and contiguous commit groups, without source hydration.
-            let (count, min, max, groups, min_rev, max_rev, bad): (i64,Option<i64>,Option<i64>,i64,Option<i64>,Option<i64>,i64) = c.query_row(
-                "SELECT count(*),min(ordinal),max(ordinal),count(DISTINCT observer_revision),min(observer_revision),max(observer_revision),coalesce(sum(CASE WHEN disposition NOT IN ('examined','generated_summary','runtime_bookkeeping') THEN 1 ELSE 0 END),0) FROM historical_dispositions WHERE scope=?1 AND import_id=?2", params![key,d.import_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
-            if count as u64 != *next_ordinal
-                || bad != 0
-                || groups != rev
-                || (count > 0
-                    && (min != Some(0)
-                        || max != Some(count - 1)
-                        || min_rev != Some(1)
-                        || max_rev != Some(rev)))
-            {
-                return Err(StoreError::InvalidStoredData);
-            }
-            let disorder: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM historical_dispositions a JOIN historical_dispositions b ON a.scope=b.scope AND a.import_id=b.import_id AND b.ordinal=a.ordinal+1 WHERE a.scope=?1 AND a.import_id=?2 AND b.observer_revision<a.observer_revision)",params![key,d.import_id],|r|r.get(0))?;
-            if disorder {
-                return Err(StoreError::InvalidStoredData);
-            }
+        (
+            HistoricalCursor::Observer {
+                next_ordinal,
+                fragment,
+            },
+            Stage::Observer,
+        ) => {
+            fragment_stages::validate_continuity(
+                c,
+                key,
+                d,
+                rev as u64,
+                *next_ordinal,
+                fragment.as_ref(),
+            )?;
         }
         (HistoricalCursor::Reflector { after }, Stage::Reflector) => {
             if (rev == 0) != after.is_none() {
@@ -289,7 +311,7 @@ pub(super) fn read_progress_pair(
     let o = read_progress(c, key, d, Stage::Observer)?;
     let r = read_progress(c, key, d, Stage::Reflector)?;
     if let HistoricalCursor::Reflector { after: Some(p) } = r.cursor {
-        if p.stage_revision > o.revision {
+        if p.stage_revision > eligible_observer_revision(c, key, d, o.revision)? {
             return Err(StoreError::InvalidStoredData);
         }
     }
@@ -361,7 +383,9 @@ fn validate_cut(
         return Err(StoreError::ReadBindingMismatch);
     }
     if let Some(p) = cut.reflected_after {
-        if !coordinate_valid(p) || p.stage_revision > cut.observer_revision {
+        if !coordinate_valid(p)
+            || p.stage_revision > eligible_observer_revision(c, key, d, cut.observer_revision)?
+        {
             return Err(StoreError::ReadBindingMismatch);
         }
         let present: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=0 AND stage_revision=?3 AND append_ordinal=?4)",params![key,d.import_id,p.stage_revision as i64,p.append_ordinal as i64],|r|r.get(0))?;
@@ -379,9 +403,16 @@ fn observer_input(
     limit: usize,
     max_bytes: usize,
 ) -> Result<Option<HistoricalObserverInput>> {
-    let HistoricalCursor::Observer { next_ordinal } = o.cursor else {
+    let HistoricalCursor::Observer {
+        next_ordinal,
+        ref fragment,
+    } = o.cursor
+    else {
         return Err(StoreError::InvalidStoredData);
     };
+    if fragment.is_some() {
+        return Err(StoreError::InvalidCursor);
+    }
     let page = sealed_page(c, key, d, &d.scope, next_ordinal, limit, max_bytes)?;
     if page.entries.is_empty() {
         return Ok(None);
@@ -539,6 +570,9 @@ fn citation_ordinal(
     observer_revision: u64,
     source: &SourceReference,
 ) -> Result<u64> {
+    if source.entry_id.starts_with("historical-fragment:") {
+        return fragment_stages::citation_ordinal(c, key, d, observer_revision, source);
+    }
     let row: Option<(i64, Option<String>, Option<String>, Option<String>, Option<String>)> = c.query_row(
         "SELECT e.ordinal, CASE WHEN typeof(e.native_metadata)='text' AND length(CAST(e.native_metadata AS BLOB))<=16384 THEN e.native_metadata END, CASE WHEN typeof(e.native_entry_id)='text' AND length(CAST(e.native_entry_id AS BLOB))<=1024 THEN e.native_entry_id END, CASE WHEN typeof(e.event_digest)='text' AND length(CAST(e.event_digest AS BLOB))=64 THEN e.event_digest END, CASE WHEN typeof(e.source_id)='text' AND length(CAST(e.source_id AS BLOB))=75 THEN e.source_id END FROM historical_entries e JOIN historical_dispositions a ON a.scope=e.scope AND a.import_id=e.import_id AND a.ordinal=e.ordinal WHERE e.scope=?1 AND e.import_id=?2 AND e.source_id=?3 AND a.disposition='examined' AND a.observer_revision=?4",
         params![key,d.import_id,source.entry_id,observer_revision as i64],
@@ -639,7 +673,22 @@ fn reflector_input(
         max_bytes,
         observations: Vec::new(),
     };
-    for h in headers(c, key, d, &cut, RecordKind::Observation, after, limit)? {
+    let eligible_cut = HistoricalRecordCut {
+        observer_revision: eligible_observer_revision(c, key, d, upper)?,
+        ..cut.clone()
+    };
+    if after.is_some_and(|p| p.stage_revision > eligible_cut.observer_revision) {
+        return Err(StoreError::InvalidCursor);
+    }
+    for h in headers(
+        c,
+        key,
+        d,
+        &eligible_cut,
+        RecordKind::Observation,
+        after,
+        limit,
+    )? {
         let value = body(c, key, d, &cut, &h)?;
         input.observations.push(value);
         if encode(&input)?.len() > max_bytes {
@@ -878,6 +927,7 @@ impl MemoryStore {
             &digest,
             HistoricalCursor::Observer {
                 next_ordinal: input.end_ordinal,
+                fragment: None,
             },
             records,
         )?;
@@ -1038,10 +1088,13 @@ impl MemoryStore {
         }
         let headers = headers(&tx, &self.scope_key, d, &cut, kind, after, limit)?;
         let next = headers.last().map(|h| h.coordinate);
+        let eligible_observer_revision =
+            eligible_observer_revision(&tx, &self.scope_key, d, cut.observer_revision)?;
         tx.commit()?;
         Ok(HistoricalRecordPage {
             descriptor: d.clone(),
             cut,
+            eligible_observer_revision,
             kind,
             headers,
             next,
@@ -1075,7 +1128,7 @@ impl MemoryStore {
         page_limits(limit, MAX_HISTORICAL_PAGE_BYTES)?;
         let tx = self.connection.unchecked_transaction()?;
         let (o, _) = checked(&tx, &self.scope_key, d, &self.scope)?;
-        let HistoricalCursor::Observer { next_ordinal } = o.cursor else {
+        let HistoricalCursor::Observer { next_ordinal, .. } = o.cursor else {
             unreachable!()
         };
         if start > next_ordinal {

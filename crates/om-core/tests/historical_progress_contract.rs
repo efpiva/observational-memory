@@ -926,7 +926,7 @@ fn schema_twelve_is_refused_without_mutating_existing_state() {
     drop(c);
     let path = dir.path().join("memory.sqlite");
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     assert!(matches!(
         MemoryStore::acquire(&path, &locator(), None),
         Err(StoreError::UnsupportedSchema { version: 12 })
@@ -1086,7 +1086,10 @@ fn independent_clean_empty_and_all_excluded_progress_survives_reopen() {
         .unwrap();
     assert_eq!(
         result.cursor,
-        HistoricalCursor::Observer { next_ordinal: 1 }
+        HistoricalCursor::Observer {
+            next_ordinal: 1,
+            fragment: None
+        }
     );
     assert_eq!(progress(&s, &d, Stage::Reflector).revision, 0);
     let p = observer(&s, &d, 1);
@@ -1854,33 +1857,33 @@ fn header_continuations_and_restarts_keep_the_saved_cut() {
 }
 
 #[test]
-fn schema_thirteen_is_refused_without_mutation_and_fourteen_reopens() {
+fn schema_fourteen_is_refused_without_mutation_and_fifteen_reopens() {
     let (dir, s) = fixture();
     let scope = s.scope().clone();
     let path = dir.path().join("memory.sqlite");
     drop(s);
     let s = MemoryStore::open_managed(&path, scope.clone()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     assert_eq!(
         db(&dir)
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        14
+        15
     );
     drop(s);
-    db(&dir).pragma_update(None, "user_version", 13).unwrap();
+    db(&dir).pragma_update(None, "user_version", 14).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     assert!(matches!(
         MemoryStore::acquire(&path, &locator(), None),
-        Err(StoreError::UnsupportedSchema { version: 13 })
+        Err(StoreError::UnsupportedSchema { version: 14 })
     ));
     assert!(matches!(
         MemoryStore::open_managed(&path, scope.clone()),
-        Err(StoreError::UnsupportedSchema { version: 13 })
+        Err(StoreError::UnsupportedSchema { version: 14 })
     ));
     assert!(matches!(
         MemoryStore::open_managed_read_only(&path, scope),
-        Err(StoreError::UnsupportedSchema { version: 13 })
+        Err(StoreError::UnsupportedSchema { version: 14 })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
