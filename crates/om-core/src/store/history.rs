@@ -118,6 +118,8 @@ protected_debug!(
     HistoricalSourceHeader,
     HistoricalSourceHeaderPage
 );
+mod fragments;
+pub use fragments::*;
 mod source_reads;
 mod stages;
 pub use stages::*;
