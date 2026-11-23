@@ -4,6 +4,7 @@ use napi_derive::napi;
 // removing reachability roots in these private modules. Production warnings stay unchanged.
 #[cfg_attr(test, allow(dead_code))]
 mod admission_read;
+mod historical_fragment_wire;
 mod historical_store_wire;
 mod maintenance_recording_wire;
 mod membership_store_wire;
@@ -39,6 +40,7 @@ pub struct BindingInfo {
     pub runtime_store_wire_version: u32,
     pub work_wire_version: u32,
     pub memory_view_wire_version: u32,
+    pub historical_fragment_wire_version: u32,
 }
 
 #[napi]
@@ -55,5 +57,6 @@ pub fn get_binding_info() -> BindingInfo {
         runtime_store_wire_version: 2,
         work_wire_version: 1,
         memory_view_wire_version: 1,
+        historical_fragment_wire_version: 1,
     }
 }

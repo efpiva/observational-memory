@@ -70,7 +70,7 @@ pub(crate) struct DescriptorIn {
     expected_encoded_bytes: Decimal,
 }
 impl DescriptorIn {
-    fn core(self, outer: &ScopeIdentity) -> Result<HistoricalImportDescriptor> {
+    pub(crate) fn core(self, outer: &ScopeIdentity) -> Result<HistoricalImportDescriptor> {
         let scope: ScopeIdentity = self.scope.into();
         if scope != *outer {
             return Err("INVALID_REQUEST");
@@ -85,7 +85,7 @@ impl DescriptorIn {
         })
     }
 }
-fn descriptor(d: &HistoricalImportDescriptor) -> Value {
+pub(crate) fn descriptor(d: &HistoricalImportDescriptor) -> Value {
     json!({"scope":scope_value(&d.scope),"importId":d.import_id,"sourceFormat":d.source_format,"snapshotDigest":d.snapshot_digest,"expectedEventCount":Decimal(d.expected_event_count),"expectedEncodedBytes":Decimal(d.expected_encoded_bytes)})
 }
 #[derive(Deserialize)]
@@ -129,7 +129,7 @@ impl InputEntryIn {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EntryIn {
+pub(crate) struct EntryIn {
     ordinal: Decimal,
     #[serde(deserialize_with = "raw")]
     raw_json: String,
@@ -138,7 +138,7 @@ struct EntryIn {
     origin: HistoricalOrigin,
 }
 impl EntryIn {
-    fn core(self) -> Result<HistoricalEntry> {
+    pub(crate) fn core(self) -> Result<HistoricalEntry> {
         Ok(HistoricalEntry {
             ordinal: self.ordinal.0,
             raw_json: self.raw_json,
@@ -161,7 +161,7 @@ pub(crate) struct SourceHeaderIn {
     encoded_bytes: Decimal,
 }
 impl SourceHeaderIn {
-    fn core(self) -> Result<HistoricalSourceHeader> {
+    pub(crate) fn core(self) -> Result<HistoricalSourceHeader> {
         Ok(HistoricalSourceHeader {
             ordinal: self.ordinal.0,
             native: self.native.core()?,
@@ -171,7 +171,7 @@ impl SourceHeaderIn {
         })
     }
 }
-fn source_header(h: &HistoricalSourceHeader) -> Value {
+pub(crate) fn source_header(h: &HistoricalSourceHeader) -> Value {
     json!({"ordinal":Decimal(h.ordinal),"native":native(&h.native),"source":source_out(&h.source),"origin":h.origin,"encodedBytes":h.encoded_bytes.to_string()})
 }
 #[derive(Deserialize)]
@@ -467,6 +467,18 @@ pub(crate) enum Command {
         cut: CutIn,
         header: HeaderIn,
     },
+    ReadHistoricalFragmentPlan {
+        scope: ScopeWire,
+        descriptor: DescriptorIn,
+        ordinal: Decimal,
+    },
+    CommitHistoricalObserverFragment {
+        scope: ScopeWire,
+        #[serde(rename = "batchId")]
+        batch_id: String,
+        input: crate::historical_fragment_wire::ObserverIn,
+        records: Bounded<RecordIn, 64>,
+    },
     ReadHistoricalDispositions {
         scope: ScopeWire,
         descriptor: DescriptorIn,
@@ -745,6 +757,47 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
                 "read_historical_record_body",
                 scope_value(s.scope()),
                 historical_record(&v),
+            )
+        }
+        Command::ReadHistoricalFragmentPlan {
+            scope,
+            descriptor,
+            ordinal,
+        } => {
+            let ordinal = i64::try_from(ordinal.0).map_err(|_| "INVALID_REQUEST")? as u64;
+            let (s, d) = open!(scope, descriptor, open_managed_read_only);
+            let v = s
+                .read_historical_fragment_plan(&d, ordinal)
+                .map_err(stage_code)?;
+            (
+                "read_historical_fragment_plan",
+                scope_value(s.scope()),
+                v.as_ref()
+                    .map(crate::historical_fragment_wire::plan)
+                    .unwrap_or(Value::Null),
+            )
+        }
+        Command::CommitHistoricalObserverFragment {
+            scope,
+            batch_id,
+            input,
+            records,
+        } => {
+            let scope: ScopeIdentity = scope.into();
+            let input = input.core(&scope)?;
+            let records = records
+                .0
+                .into_iter()
+                .map(RecordIn::core)
+                .collect::<Result<Vec<_>>>()?;
+            let mut s = MemoryStore::open_managed(path, scope).map_err(stage_code)?;
+            let v = s
+                .commit_historical_observer_fragment(&batch_id, &input, &records)
+                .map_err(stage_code)?;
+            (
+                "commit_historical_observer_fragment",
+                scope_value(s.scope()),
+                result(&v),
             )
         }
         Command::ReadHistoricalDispositions {

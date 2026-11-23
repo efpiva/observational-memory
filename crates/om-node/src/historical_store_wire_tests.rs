@@ -66,6 +66,228 @@ impl Drop for Fixture {
 fn metadata() -> Value {
     json!({"sourceTime":{"kind":"unknown"},"eventTime":{"kind":"unknown"},"importance":"medium","proposedClassification":{"kind":"not_configured"},"admittedClassification":{"kind":"not_configured"},"policyRevision":null,"explanation":null})
 }
+fn fragment_request(f: &Fixture, raw: &str) -> Value {
+    let d = f.descriptor(raw);
+    f.run(json!({"operation":"begin_historical_import","descriptor":d}))
+        .unwrap();
+    f.run(json!({"operation":"append_historical_entries","descriptor":d,"startOrdinal":"0","entries":[{"rawJson":raw,"native":{"entryId":"native-entry","parentEntryId":null,"timestamp":{"kind":"unix_millis","value":i64::MIN.to_string()}}}]})).unwrap();
+    f.run(json!({"operation":"seal_historical_import","descriptor":d}))
+        .unwrap();
+    let page = f.run(json!({"operation":"read_sealed_historical_entries","descriptor":d,"startOrdinal":"0","limit":1,"maxBytes":2097152})).unwrap();
+    json!({"wireVersion":1,"operation":"plan_historical_fragments","scope":f.scope,"descriptor":d,"entry":page["entries"][0],"selection":{"sourceId":page["entries"][0]["source"]["entryId"],"capturedJson":raw,"objectPaths":[[]],"valuePaths":[["text"]],"excludedPaths":[]},"selectionProfile":om_core::store::HISTORICAL_FRAGMENT_SELECTION_PROFILE,"contextPaths":[]})
+}
+fn pure(request: &Value) -> std::result::Result<Value, &'static str> {
+    let result = crate::historical_fragment_wire::execute(&request.to_string())?;
+    Ok(serde_json::from_str(&result).unwrap())
+}
+#[test]
+fn fragment_wire_pure_plan_render_and_stored_partial_progress_share_lossless_plan() {
+    let f = Fixture::new();
+    let raw = format!(
+        " {{\"text\":\"{}\\u00e9\\uD83D\\uDE00\"}} ",
+        "x".repeat(100_000)
+    );
+    let request = fragment_request(&f, &raw);
+    let planned = pure(&request).unwrap();
+    assert_eq!(planned["operation"], "plan_historical_fragments");
+    assert_eq!(planned["scope"], f.scope);
+    let p = &planned["result"];
+    assert!(p["fragments"].as_array().unwrap().len() > 1);
+    assert_eq!(
+        p["manifest"]["parent"]["source"]["timestamp"]["value"],
+        i64::MIN.to_string()
+    );
+    assert_eq!(p["manifest"]["bodyLimit"], "65536");
+    assert_eq!(p["manifest"]["fragmentRanges"][0]["start"], "0");
+    let decoded: crate::historical_fragment_wire::PlanIn =
+        serde_json::from_value(p.clone()).unwrap();
+    let scope: ScopeWire = serde_json::from_value(f.scope.clone()).unwrap();
+    let core = decoded.core(&scope.into()).unwrap();
+    assert_eq!(crate::historical_fragment_wire::plan(&core), *p);
+    assert_eq!(pure(&request).unwrap(), planned);
+    let d = request["descriptor"].clone();
+    assert_eq!(
+        f.run(json!({"operation":"read_historical_fragment_plan","descriptor":d,"ordinal":"0"}))
+            .unwrap(),
+        Value::Null
+    );
+    let count = p["fragments"].as_array().unwrap().len();
+    for index in 0..count {
+        let mut render = request.clone();
+        render["operation"] = json!("render_historical_fragment");
+        render["plan"] = p.clone();
+        render["fragmentIndex"] = json!(index.to_string());
+        let rendered = pure(&render).unwrap();
+        assert_eq!(rendered["operation"], "render_historical_fragment");
+        assert_eq!(rendered["scope"], f.scope);
+        let r = &rendered["result"];
+        assert_eq!(
+            r["bodyBytes"],
+            r["body"].as_str().unwrap().len().to_string()
+        );
+        assert_eq!(r["bodyDigest"], p["fragments"][index]["bodyDigest"]);
+        assert_eq!(r["bodyBytes"], p["fragments"][index]["bodyBytes"]);
+        if index == count - 1 {
+            assert!(r["body"]
+                .as_str()
+                .unwrap()
+                .contains("\\\\u00e9\\\\uD83D\\\\uDE00"));
+        }
+        let citation = json!({"entryId":p["fragments"][index]["fragmentId"],"contentDigest":r["bodyDigest"],"parentEntryId":null,"sequence":null,"timestamp":request["entry"]["source"]["timestamp"]});
+        let record = json!({"id":format!("fragment-record-{index}"),"text":"bounded observation","metadata":metadata(),"derivation":{"kind":"observation","sources":[citation]}});
+        let commit = json!({"operation":"commit_historical_observer_fragment","batchId":format!("fragment-batch-{index}"),"input":{"descriptor":d,"expectedStageRevision":index.to_string(),"entry":request["entry"],"plan":p,"fragmentIndex":index.to_string()},"records":[record]});
+        let mut wrong = commit.clone();
+        wrong["records"][0]["derivation"]["sources"][0] = request["entry"]["source"].clone();
+        assert_eq!(f.run(wrong), Err("INVALID_REQUEST"));
+        let committed = f.run(commit.clone()).unwrap();
+        assert_eq!(committed["stageRevision"], (index + 1).to_string());
+        assert_eq!(f.run(commit.clone()).unwrap(), committed);
+        let mut conflict = commit;
+        conflict["records"][0]["text"] = json!("changed");
+        assert_eq!(f.run(conflict), Err("BATCH_CONFLICT"));
+        // Each run reacquires the store; the typed saved plan survives reopening.
+        assert_eq!(
+            f.run(
+                json!({"operation":"read_historical_fragment_plan","descriptor":d,"ordinal":"0"})
+            )
+            .unwrap(),
+            *p
+        );
+        let progress = f.run(json!({"operation":"read_historical_stage_progress","descriptor":d,"stage":"observer"})).unwrap();
+        assert_eq!(progress["lastResult"], committed);
+        let headers = f.run(json!({"operation":"read_historical_record_headers","descriptor":d,"kind":"observation","cut":null,"after":null,"limit":64})).unwrap();
+        if index + 1 < count {
+            assert_eq!(progress["cursor"]["nextOrdinal"], "0");
+            assert_eq!(
+                progress["cursor"]["fragment"],
+                json!({"manifestDigest":p["manifestDigest"],"nextFragment":(index+1).to_string()})
+            );
+            assert_eq!(headers["eligibleObserverRevision"], "0");
+        } else {
+            assert_eq!(progress["cursor"]["nextOrdinal"], "1");
+            assert_eq!(progress["cursor"]["fragment"], Value::Null);
+            assert_eq!(headers["eligibleObserverRevision"], (index + 1).to_string());
+        }
+    }
+}
+#[test]
+fn fragment_wire_rejects_strict_fields_scope_bindings_and_decimal_limits() {
+    let f = Fixture::new();
+    let request = fragment_request(&f, "{\"text\":\"exact\\u00e9\"}");
+    let p = pure(&request).unwrap()["result"].clone();
+    let mut render = request.clone();
+    render["operation"] = json!("render_historical_fragment");
+    render["plan"] = p;
+    render["fragmentIndex"] = json!("0");
+    assert!(pure(&render).is_ok());
+    // Codec fidelity is distinct from core eligibility. Exercise representable
+    // counters above JS's safe integer range without manufacturing a valid import.
+    let mut lossless = render["plan"].clone();
+    lossless["manifest"]["descriptor"]["expectedEventCount"] = json!(i64::MAX.to_string());
+    lossless["manifest"]["descriptor"]["expectedEncodedBytes"] = json!(i64::MAX.to_string());
+    lossless["manifest"]["parent"]["ordinal"] = json!("9007199254740993");
+    lossless["manifest"]["parent"]["native"]["timestamp"]["value"] = json!(i64::MAX.to_string());
+    lossless["manifest"]["parent"]["source"]["timestamp"]["value"] = json!(i64::MAX.to_string());
+    let decoded: crate::historical_fragment_wire::PlanIn =
+        serde_json::from_value(lossless.clone()).unwrap();
+    let scope: ScopeWire = serde_json::from_value(f.scope.clone()).unwrap();
+    assert_eq!(
+        crate::historical_fragment_wire::plan(&decoded.core(&scope.into()).unwrap()),
+        lossless
+    );
+    let input = json!({"descriptor":render["descriptor"],"expectedStageRevision":i64::MAX.to_string(),"entry":render["entry"],"plan":render["plan"],"fragmentIndex":"0"});
+    let decoded: crate::historical_fragment_wire::ObserverIn =
+        serde_json::from_value(input).unwrap();
+    let scope: ScopeWire = serde_json::from_value(f.scope.clone()).unwrap();
+    assert_eq!(
+        decoded.core(&scope.into()).unwrap().expected_stage_revision,
+        i64::MAX as u64
+    );
+    let valid = render.to_string();
+    for malformed in [
+        valid.replacen(
+            "\"wireVersion\":1",
+            "\"wireVersion\":1,\"wireVersion\":1",
+            1,
+        ),
+        valid.replacen(
+            "\"operation\":\"render_historical_fragment\"",
+            "\"operation\":\"render_historical_fragment\",\"operation\":\"render_historical_fragment\"",
+            1,
+        ),
+        valid.replacen(
+            "\"fragmentIndex\":\"0\"",
+            "\"fragmentIndex\":\"0\",\"fragmentIndex\":\"0\"",
+            1,
+        ),
+        valid.replacen(
+            "\"manifestDigest\":",
+            "\"unexpected\":null,\"manifestDigest\":",
+            1,
+        ),
+        valid.replacen("\"bodyLimit\":\"65536\"", "\"bodyLimit\":65536", 1),
+        valid.replacen("\"bodyLimit\":\"65536\"", "\"bodyLimit\":\"065536\"", 1),
+        valid.replacen(
+            "\"bodyLimit\":\"65536\"",
+            "\"bodyLimit\":\"18446744073709551616\"",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            crate::historical_fragment_wire::execute(&malformed),
+            Err("INVALID_REQUEST")
+        );
+    }
+    for (pointer, value) in [
+        ("/fragmentIndex", json!("1024")),
+        ("/fragmentIndex", json!("18446744073709551615")),
+        ("/plan/manifest/bodyLimit", json!("65537")),
+        ("/plan/manifest/fields/0/rawValueBytes", json!("2097153")),
+        ("/plan/manifest/coverageParts/0/fieldIndex", json!("512")),
+        ("/plan/manifest/fragmentRanges/0/end", json!("4097")),
+        (
+            "/plan/manifest/parent/ordinal",
+            json!("9223372036854775808"),
+        ),
+        (
+            "/plan/manifest/descriptor/expectedEncodedBytes",
+            json!("9223372036854775808"),
+        ),
+        (
+            "/entry/native/timestamp/value",
+            json!("-9223372036854775809"),
+        ),
+    ] {
+        let mut invalid = render.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(pure(&invalid), Err("INVALID_REQUEST"), "{pointer}");
+    }
+    for key in f.scope.as_object().unwrap().keys() {
+        let mut invalid = render.clone();
+        invalid["descriptor"]["scope"][key] = json!("changed");
+        assert_eq!(pure(&invalid), Err("INVALID_REQUEST"));
+        let mut invalid = render.clone();
+        invalid["plan"]["manifest"]["descriptor"]["scope"][key] = json!("changed");
+        assert_eq!(pure(&invalid), Err("INVALID_REQUEST"));
+    }
+    let mut changed_selection = render.clone();
+    changed_selection["selection"]["capturedJson"] = json!("{\"text\":\"changed\"}");
+    assert_eq!(pure(&changed_selection), Err("INVALID_REQUEST"));
+    let mut changed = render.clone();
+    changed["plan"]["manifestDigest"] = json!("0".repeat(64));
+    assert_eq!(pure(&changed), Err("READ_BINDING_MISMATCH"));
+    let mut invalid_index = render.clone();
+    invalid_index["fragmentIndex"] = json!("1");
+    assert_eq!(pure(&invalid_index), Err("INVALID_CURSOR"));
+    let mut version = request.clone();
+    version["wireVersion"] = json!(2);
+    assert_eq!(pure(&version), Err("INCOMPATIBLE_WIRE"));
+    let mut database = request;
+    database["databasePath"] = json!(f.directory.join("pure-not-created.sqlite"));
+    assert_eq!(pure(&database), Err("INVALID_REQUEST"));
+    assert!(!f.directory.join("pure-not-created.sqlite").exists());
+    assert_eq!(f.run(json!({"operation":"read_historical_fragment_plan","descriptor":render["descriptor"],"ordinal":"9223372036854775808"})), Err("INVALID_REQUEST"));
+}
 #[test]
 fn historical_wire_routes_all_operations_and_roundtrips_protected_payloads() {
     let f = Fixture::new();
