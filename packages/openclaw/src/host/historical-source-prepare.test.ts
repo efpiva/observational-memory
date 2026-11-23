@@ -276,6 +276,105 @@ test("historical-only metadata remains refused by ordinary accepted and native s
     assert.equal((await metadataSelected(role, metadata)).status, "selected_fields");
   }
 });
+test("historical header and exact notice forms retain all original fields in mixed event order", async () => {
+  const raws = [
+    '{ "type":"session","version":3,"id":"header","timestamp":1.20E+03,"cwd":" recorded-\\u0063wd " }',
+    event("s", { role: "custom", customType: "openclaw.system-note", content: " literal note ", display: false, timestamp: "recorded", idempotencyKey: "key", excludeFromContext: true }),
+    event("c", { role: "custom", customType: "openclaw.context-compaction", content: " notice-not-summary ", display: true,
+      details: { backend: "backend", itemId: "item", kind: "kind", runId: "run", threadId: "thread", turnId: "turn" }, __openclaw: { runId: "run", itemId: "item" } }),
+    '{"type":"custom_message","id":"y","parentId":"c","timestamp":1e3,"customType":"openclaw.sessions_yield","content":" content-\\u0061 ","display":false,"excludeFromContext":true,"details":{"source":"source","message":"different detail"}}',
+    JSON.stringify({ type: "custom_message", id: "f", parentId: null, customType: "run-failed-before-reply", content: "failure notice", display: true, excludeFromContext: false, details: { runId: "run", error: " recorded error ", errorKind: "kind" } }),
+    event("u", { role: "user", content: "ordinary" }),
+  ];
+  const i = input(raws), { selected, sources } = await preparedSources(raws);
+  assert.deepEqual(selected.sources.map(s => s.sourceId), i.entries.map(e => e.source.entryId));
+  assert.deepEqual(selected.sources.map(s => s.capturedJson), raws);
+  assert.ok(selected.sources.every(s => s.excludedPaths.length === 0));
+  assert.equal(selected.selectionProfile, HISTORICAL_SELECTION_PROFILE);
+  const fields = (index: number) => sources[index].fields;
+  assert.deepEqual(fields(0).map(f => f.path), [["type"], ["version"], ["id"], ["timestamp"], ["cwd"]]);
+  assert.deepEqual(fields(0).map(f => f.valueJson), ['"session"', "3", '"header"', "1.20E+03", '" recorded-\\u0063wd "']);
+  assert.deepEqual(fields(1).map(f => f.path), [["type"], ["id"], ["parentId"], ["timestamp"], ...["role", "customType", "content", "display", "timestamp", "idempotencyKey", "excludeFromContext"].map(k => ["message", k])]);
+  assert.deepEqual(fields(1).slice(4).map(f => f.valueJson), ['"custom"', '"openclaw.system-note"', '" literal note "', "false", '"recorded"', '"key"', "true"]);
+  assert.deepEqual(fields(2).slice(-8).map(f => [f.path, f.valueJson]), [
+    ...Object.entries({ backend: "backend", itemId: "item", kind: "kind", runId: "run", threadId: "thread", turnId: "turn" }).map(([k, v]) => [["message", "details", k], JSON.stringify(v)]),
+    [["message", "__openclaw", "runId"], '"run"'], [["message", "__openclaw", "itemId"], '"item"'],
+  ]);
+  assert.deepEqual(fields(3).map(f => f.path), [["type"], ["id"], ["parentId"], ["timestamp"], ["customType"], ["content"], ["display"], ["excludeFromContext"], ["details", "source"], ["details", "message"]]);
+  assert.equal(fields(3).find(f => f.path[0] === "content")?.valueJson, '" content-\\u0061 "');
+  assert.equal(fields(3).at(-1)?.valueJson, '"different detail"');
+  assert.deepEqual(fields(4).slice(-5).map(f => f.valueJson), ["true", "false", '"run"', '" recorded error "', '"kind"']);
+  for (const key of ["acceptance", "coverage", "dispositions", "origin"]) assert.equal(key in selected, false);
+  for (const metadata of [undefined, {}]) {
+    const { sources } = await preparedSources([event("c", { role: "custom", customType: "openclaw.context-compaction", content: "", display: false, ...(metadata ? { __openclaw: metadata } : {}) })]);
+    assert.equal(sources[0].fields.find(f => f.path.at(-1) === "__openclaw")?.valueJson, metadata ? "{}" : undefined);
+  }
+  for (const customType of ["openclaw.sessions_yield", "run-failed-before-reply"]) {
+    assert.equal((await select(input([JSON.stringify({ type: "custom_message", id: "minimal", parentId: null, customType, content: "", display: false })]))).status, "selected_fields");
+  }
+  // Ordinary paths do not gain historical notice support.
+  for (const rawJson of raws.slice(0, -1)) {
+    assert.equal((await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, [rawJson])).status, "refused");
+    assert.equal((await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, [{ sourceId: `accepted:${"a".repeat(64)}`, rawJson: JSON.stringify(JSON.parse(rawJson).message ?? JSON.parse(rawJson)) }])).status, "refused");
+  }
+});
+test("historical auxiliary malformed/unknown/wrong-container inputs refuse the whole page", async () => {
+  const header = { type: "session", version: 3, id: "h", cwd: "cwd" };
+  const nested = { type: "message", id: "n", parentId: null, message: { role: "custom", customType: "openclaw.context-compaction", content: "notice", display: false } };
+  const top = { type: "custom_message", id: "t", parentId: null, customType: "openclaw.sessions_yield", content: "yield", display: false };
+  const bad: unknown[] = [];
+  for (const root of [header, nested, top]) {
+    for (const key of Object.keys(root)) { const missing: any = { ...root }; delete missing[key]; bad.push(missing); }
+    for (const extra of [{ extra: true }, { appendMode: "side" }, { supersedesEntryId: "prior" }]) bad.push({ ...root, ...extra });
+    for (const id of ["", " ", false, null, "x".repeat(1025), "é".repeat(513)]) bad.push({ ...root, id });
+    for (const timestamp of [null, false, {}, [], 1.5, 9007199254740992]) bad.push({ ...root, timestamp });
+  }
+  bad.push({ ...header, version: 2 }, { ...header, cwd: null }, { ...header, parentId: null });
+  for (const parentId of [false, "", " ", 1, "x".repeat(1025)]) { bad.push({ ...nested, parentId }, { ...top, parentId }); }
+  for (const key of Object.keys(nested.message)) { const missing: any = { ...nested.message }; delete missing[key]; bad.push({ ...nested, message: missing }); }
+  for (const notice of [nested.message, { ...nested.message, customType: "openclaw.system-note" }]) {
+    for (const extra of [{ extra: true }, { summary: "generated" }]) bad.push({ ...nested, message: { ...notice, ...extra } });
+    for (const content of [[], [{ type: "image", data: "media" }], {}, null, false]) bad.push({ ...nested, message: { ...notice, content } });
+    for (const key of ["display", "excludeFromContext"]) for (const value of [null, 1, "false", {}]) bad.push({ ...nested, message: { ...notice, [key]: value } });
+    for (const timestamp of [null, 1.5, false, []]) bad.push({ ...nested, message: { ...notice, timestamp } });
+    for (const idempotencyKey of [null, " ", 1, "x".repeat(1025)]) bad.push({ ...nested, message: { ...notice, idempotencyKey } });
+  }
+  for (const extension of [{ details: {} }, { __openclaw: {} }]) bad.push({ ...nested, message: { ...nested.message, customType: "openclaw.system-note", ...extension } });
+  const detail = { backend: "b", itemId: "i", kind: "k", runId: "r", threadId: "t", turnId: "u" };
+  for (const key of Object.keys(detail)) { const missing: any = { ...detail }; delete missing[key]; bad.push({ ...nested, message: { ...nested.message, details: missing } }); }
+  for (const details of [null, [], { ...detail, extra: true }, { ...detail, runId: " " }]) bad.push({ ...nested, message: { ...nested.message, details } });
+  for (const metadata of [null, [], { extra: true }, { runId: false }, { itemId: " " }]) bad.push({ ...nested, message: { ...nested.message, __openclaw: metadata } });
+  for (const customType of ["unknown", "openclaw.system-note", "openclaw.context-compaction"]) bad.push({ ...top, customType });
+  for (const customType of ["unknown", "openclaw.sessions_yield", "run-failed-before-reply"]) bad.push({ ...nested, message: { ...nested.message, customType } });
+  bad.push({ ...nested, message: { ...nested.message, role: "other" } }, { ...top, type: "custom" }, { ...top, type: "reset" });
+  for (const customType of ["openclaw.sessions_yield", "run-failed-before-reply"]) {
+    for (const content of [[], [{ type: "image" }], null, false]) bad.push({ ...top, customType, content });
+    for (const key of ["display", "excludeFromContext"]) for (const value of [null, 0, "false"]) bad.push({ ...top, customType, [key]: value });
+    const detail = customType === "openclaw.sessions_yield" ? { source: "source", message: "detail" } : { runId: "run", error: "error" };
+    for (const key of Object.keys(detail)) { const missing: any = { ...detail }; delete missing[key]; bad.push({ ...top, customType, details: missing }); }
+    for (const details of [null, [], { ...detail, extra: true }, { ...detail, ...(customType === "openclaw.sessions_yield" ? { source: " " } : { errorKind: false }) }]) bad.push({ ...top, customType, details });
+  }
+  for (const value of bad) {
+    const rawJson = JSON.stringify(value), r = await select(input((value as any).type === "session" ? [rawJson, assistant] : [assistant, rawJson]));
+    assert.equal(r.status, "refused", rawJson); assert.equal("sources" in r, false);
+  }
+  assert.deepEqual(await select(input([assistant, JSON.stringify(header)])), { status: "refused", code: "UNRESOLVED_SOURCE" });
+  for (const captures of [[JSON.stringify(header)], [JSON.stringify(top)], [JSON.stringify(nested)]]) for (const key of ["entryId", "parentEntryId"]) {
+    const i = input(captures); (i.entries[0].native as any)[key] = "mismatch";
+    assert.deepEqual(await select(i), { status: "refused", code: "UNRESOLVED_SOURCE" });
+  }
+});
+test("historical auxiliary duplicate decoded containers refuse via original-byte inspection", async () => {
+  const raws = [
+    '{"type":"session","version":3,"id":"h","cwd":"one","c\\u0077d":"two"}',
+    '{"type":"message","id":"n","parentId":null,"message":{"role":"custom","customType":"openclaw.system-note","content":"one","con\\u0074ent":"two","display":false}}',
+    '{"type":"message","id":"n","parentId":null,"message":{"role":"custom","customType":"openclaw.context-compaction","content":"notice","display":false,"__openclaw":{"runId":"one","run\\u0049d":"two"}}}',
+    '{"type":"message","id":"n","parentId":null,"message":{"role":"custom","customType":"openclaw.context-compaction","content":"notice","display":false,"details":{"backend":"b","itemId":"i","kind":"k","runId":"r","threadId":"t","turnId":"u","turn\\u0049d":"v"}}}',
+    '{"type":"custom_message","id":"t","parentId":null,"customType":"openclaw.sessions_yield","content":"yield","display":false,"details":{"source":"s","message":"one","messag\\u0065":"two"}}',
+    '{"type":"custom_message","id":"t","parentId":null,"customType":"run-failed-before-reply","content":"failed","display":false,"details":{"runId":"r","error":"one","erro\\u0072":"two"}}',
+  ];
+  for (const rawJson of raws) assert.deepEqual(await select(input([rawJson])), { status: "refused", code: "AMBIGUOUS_OBJECT" });
+});
 test("historical selector snapshots the complete input before await and refuses accessor authority without invoking it", async () => {
   const i = structuredClone(input()); const pending = select(i);
   (i.descriptor as any).importId = "changed"; (i.entries[1] as any).rawJson = "{";

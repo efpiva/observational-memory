@@ -7,6 +7,7 @@ import { ACCEPTED_MESSAGE_PROFILE, normalizeAcceptedMessage, normalizeSourceCont
 import type { AcceptedMessageEnvelope, SourceContentResult } from "./source-content.ts";
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
 import { historicalMetadata } from "./historical-metadata.ts";
+import { historicalAuxiliary } from "./historical-auxiliary.ts";
 import { historicalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
@@ -176,18 +177,21 @@ export async function selectHistoricalBatchFields(binding: PreparationBinding, r
   try {
     const sources: SourceFields[] = [];
     for (const capture of input.entries) {
-      const normalized = await normalizeSourceContent(binding, SOURCE_EVENT_PROFILE, capture.rawJson);
-      if (normalized.status !== "normalized_subset") return normalized;
-      const envelope = normalized.envelope;
-      if (envelope.category !== "message") return refuse("NON_MESSAGE");
-      if (envelope.id !== capture.native.entryId || envelope.parentId !== capture.native.parentEntryId
-        || envelope.appendMode !== undefined || envelope.supersedesEntryId !== undefined) return refuse("UNRESOLVED_SOURCE");
-      const entry = JSON.parse(capture.rawJson) as Record<string, unknown>;
-      // Refuse explicit undefined-like/unknown navigation fields as well; only
-      // absence qualifies this initial historical profile.
-      if (Object.hasOwn(entry, "appendMode") || Object.hasOwn(entry, "supersedesEntryId")) return refuse("UNRESOLVED_SOURCE");
-      const source = messageFields(capture.source.entryId, capture.rawJson, envelope.role,
-        entry.message as Record<string, unknown>, ["message"], entry, true);
+      let source = historicalAuxiliary(capture);
+      if (!source) {
+        const normalized = await normalizeSourceContent(binding, SOURCE_EVENT_PROFILE, capture.rawJson);
+        if (normalized.status !== "normalized_subset") return normalized;
+        const envelope = normalized.envelope;
+        if (envelope.category !== "message") return refuse("NON_MESSAGE");
+        if (envelope.id !== capture.native.entryId || envelope.parentId !== capture.native.parentEntryId
+          || envelope.appendMode !== undefined || envelope.supersedesEntryId !== undefined) return refuse("UNRESOLVED_SOURCE");
+        const entry = JSON.parse(capture.rawJson) as Record<string, unknown>;
+        // Refuse explicit undefined-like/unknown navigation fields as well; only
+        // absence qualifies this initial historical profile.
+        if (Object.hasOwn(entry, "appendMode") || Object.hasOwn(entry, "supersedesEntryId")) return refuse("UNRESOLVED_SOURCE");
+        source = messageFields(capture.source.entryId, capture.rawJson, envelope.role,
+          entry.message as Record<string, unknown>, ["message"], entry, true);
+      }
       // Inspect every selected container in the original bytes before returning
       // paths. JSON.parse must not erase duplicate decoded metadata keys.
       const checked = await binding.inspectJson({ capturedJson: capture.rawJson, objectPaths: source.objectPaths, valuePaths: [] });

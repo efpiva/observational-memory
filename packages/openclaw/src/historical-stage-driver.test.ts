@@ -51,6 +51,37 @@ test("historical source -> production workers/recorder -> independent checkpoint
   } finally { await h.close(); }
 });
 
+test("historical header and notices use normal clean-empty examination over the complete mixed input", async () => {
+  const raws = [
+    JSON.stringify({ type: "session", version: 3, id: "header", cwd: "/recorded/not-current", timestamp: "original" }),
+    JSON.stringify({ type: "message", id: "notice", parentId: "header", message: { role: "custom", customType: "openclaw.system-note", content: "recorded informational notice", display: false, excludeFromContext: true } }),
+    JSON.stringify({ type: "custom_message", id: "yield", parentId: "notice", customType: "openclaw.sessions_yield", content: "recorded pause", display: false, excludeFromContext: true, details: { source: "recorded", message: "different original detail" } }),
+    JSON.stringify({ type: "message", id: "ordinary", parentId: "yield", message: { role: "user", content: "ordinary historical message" } }),
+  ];
+  const t = telemetry(), h = await historicalFixture({ empty: "both", telemetry: t.observer,
+    entries: raws.map(rawJson => { const event = JSON.parse(rawJson); return { rawJson, native: { entryId: event.id, parentEntryId: event.parentId ?? null, timestamp: { kind: "unknown" as const } } }; }) });
+  try {
+    const before = await h.ordinary();
+    const input = await h.access.forHistoricalImport(h.descriptor).prepareObserver(); assert.ok(input);
+    assert.equal(await h.driver(h.context()), "yield", JSON.stringify(h.diagnostics));
+    assert.deepEqual(h.calls, ["observer"]); assert.deepEqual(h.diagnostics, []);
+    assert.deepEqual(h.prompts[0].provenance, { kind: "historical_snapshot", acceptance: "acceptance_unknown" });
+    const request = h.requests[0]; assert.equal(request.stage, "observer"); if (request.stage !== "observer") assert.fail();
+    assert.deepEqual(request.sources.map(s => s.fields.capturedJson), raws);
+    assert.deepEqual(request.sources.map(s => s.source), input.entries.map(e => e.source));
+    assert.ok(request.sources.every(s => s.fields.excludedPaths.length === 0));
+    assert.deepEqual((await h.progress("observer")).cursor, { stage: "observer", nextOrdinal: "4" });
+    assert.equal((await h.progress("observer")).revision, "1");
+    assert.deepEqual((await h.progress("observer")).lastResult?.recordIds, []);
+    assert.deepEqual(await h.dispositions(), input.entries.map(e => ({ ordinal: e.ordinal, disposition: { kind: "examined" } })));
+    assert.deepEqual(await h.records("observation"), []); assert.deepEqual(await h.records("reflection"), []);
+    assert.equal((await h.progress("reflector")).revision, "0");
+    assert.deepEqual(t.outcomes, [["observer", { outcome: "clean_empty", records: 0 }]]);
+    assert.deepEqual(await h.ordinary(), before);
+    h.finish("yield"); assert.equal(await h.driver(h.context()), "caught_up"); assert.deepEqual(h.calls, ["observer"]);
+  } finally { await h.close(); }
+});
+
 for (const empty of ["observer", "reflector", "both"] as const) test(`clean-empty ${empty} commits examined progress without fabricated records`, async () => {
   const t = telemetry(), h = await historicalFixture({ empty, telemetry: t.observer });
   try {
