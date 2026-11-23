@@ -56,6 +56,64 @@ test("accepted messages preserve root payloads and plugin identity without nativ
   assert.ok(!result.body.includes("TRANSPORT_ONLY"));
   assert.deepEqual(result.excluded[1], { sourceId: id(2), paths: [["providerReplay"]] });
 });
+test("idempotency keys retain exact spelling at accepted and native roots without changing no-key fields", async () => {
+  const raws = [
+    '{"role":"user","content":"original","timestamp":1,"synthetic":false,"operatorMessage":null,"display":false}',
+    '{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"lookup","arguments":{}}],"stopReason":"toolUse"}',
+    '{"role":"toolResult","toolCallId":"call","toolName":"lookup","isError":false,"content":[{"type":"text","text":"reported result"}]}',
+  ];
+  for (const valueJson of ['" native-\\u006bey "', JSON.stringify("é".repeat(512))]) {
+    const keyed = raws.map(raw => `${raw.slice(0, -1)},"idempotency\\u004bey":${valueJson}}`);
+    for (const nativeRoot of [false, true]) {
+      const wrap = (raw: string, i: number) => nativeRoot ? `{"type":"message","id":"native-${i}","parentId":null,"message":${raw}}` : raw;
+      const captures = keyed.map(wrap);
+      const selected = nativeRoot ? await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, captures)
+        : await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, captures.map((raw, i) => capture(i, raw)));
+      assert.equal(selected.status, "selected_fields"); if (selected.status !== "selected_fields") assert.fail();
+      assert.deepEqual(selected.sources.map(s => s.capturedJson), captures);
+      const path = nativeRoot ? ["message", "idempotencyKey"] : ["idempotencyKey"];
+      assert.ok(selected.sources.every(s => s.valuePaths.some(p => JSON.stringify(p) === JSON.stringify(path))));
+      assert.ok(selected.sources.every(s => s.excludedPaths.length === 0));
+      const prepared = nativeRoot ? await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, captures, MAX)
+        : await prepare(captures.map((raw, i) => capture(i, raw)));
+      const noKeyCaptures = raws.map(wrap);
+      const noKey = nativeRoot ? await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, noKeyCaptures, MAX)
+        : await prepare(noKeyCaptures.map((raw, i) => capture(i, raw)));
+      assert.equal(prepared.status, "prepared_candidate"); assert.equal(noKey.status, "prepared_candidate");
+      if (prepared.status !== "prepared_candidate" || noKey.status !== "prepared_candidate") assert.fail();
+      assert.equal(prepared.selectionProfile, nativeRoot ? SOURCE_SELECTION_PROFILE : ACCEPTED_SELECTION_PROFILE);
+      assert.equal(prepared.completeness, "unassessed");
+      const baseline = sources(noKey.body);
+      for (const [i, source] of sources(prepared.body).entries()) {
+        assert.equal(field(source, path), valueJson);
+        assert.deepEqual(source.fields.filter(f => f.path.at(-1) !== "idempotencyKey"), baseline[i].fields);
+      }
+      assert.deepEqual(sources(prepared.body)[0].fields.filter(f => nativeRoot ? f.path.length === 2 && f.path[0] === "message" : f.path.length === 1).map(f => f.path.at(-1)),
+        ["role", "timestamp", "synthetic", "operatorMessage", "idempotencyKey", "display", "content"]);
+    }
+  }
+});
+test("malformed and duplicate decoded idempotency keys refuse whole accepted and native batches", async () => {
+  for (const role of ["user", "assistant", "toolResult"]) {
+    const raw = JSON.stringify({ role, content: role === "user" ? "original" : [], ...(role === "toolResult" ? { toolCallId: "call", toolName: "lookup", isError: false } : {}) });
+    const invalid = [null, false, 1, {}, [], "", " ", "x".repeat(1025), "é".repeat(513)].map(value =>
+      ({ raw: `${raw.slice(0, -1)},"idempotencyKey":${JSON.stringify(value)}}`, code: "UNRESOLVED_SOURCE" }));
+    invalid.push(...[
+      '"idempotencyKey":"first","idempotencyKey":"second"',
+      '"idempotencyKey":"first","idempotency\\u004bey":"second"',
+    ].map(members => ({ raw: `${raw.slice(0, -1)},${members}}`, code: "AMBIGUOUS_OBJECT" })));
+    for (const bad of invalid) {
+      const accepted = [capture(1, '{"role":"user","content":"complete prefix"}'), capture(2, bad.raw)];
+      const events = ['{"type":"message","id":"good","parentId":null,"message":{"role":"user","content":"complete prefix"}}',
+        `{"type":"message","id":"bad","parentId":null,"message":${bad.raw}}`];
+      const expected = { status: "refused", code: bad.code };
+      assert.deepEqual(await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, accepted), expected);
+      assert.deepEqual(await prepare(accepted), expected);
+      assert.deepEqual(await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, events), expected);
+      assert.deepEqual(await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, events, MAX), expected);
+    }
+  }
+});
 test("reasoning replay metadata is excluded at accepted and native roots without changing captures or readable content", async () => {
   const minimal = { v: 1, source: "openai-responses", provider: "REPLAY_ONLY_PROVIDER", api: "REPLAY_ONLY_API", model: "REPLAY_ONLY_MODEL" };
   for (const metadata of [minimal, { ...minimal, provider: "p".repeat(1024), api: "a".repeat(1024), model: "é".repeat(512),
@@ -259,7 +317,7 @@ test("observed native delivery metadata is preserved without replacing authored 
   assert.ok(selected.sources[0].objectPaths.some(p => JSON.stringify(p) === '["__openclaw","modelPromptProjection"]'));
   for (const raw of [
     '{"role":"user","content":"x","idempotencyKey":null}',
-    '{"role":"assistant","content":[],"idempotencyKey":"wrong-container"}',
+    '{"role":"assistant","content":[],"__openclaw":{"idempotencyKey":"wrong-container"}}',
     '{"role":"user","content":"x","__openclaw":{"runId":"wrong-container"}}',
     '{"role":"assistant","content":[],"__openclaw":{"senderIsOwner":true}}',
     '{"role":"user","content":"x","__openclaw":{"senderIsOwner":"true"}}',

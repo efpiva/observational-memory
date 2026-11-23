@@ -46,6 +46,50 @@ test("historical selector retains exact raw bytes, derived IDs, selected timesta
   assert.ok(!prepared.body.includes("SECRET")); assert.ok(!prepared.body.includes("accepted:"));
   assert.equal("acceptance" in selected, false); assert.equal("dispositions" in selected, false);
 });
+test("descriptor-bound historical idempotency keys preserve raw spelling and no-key evidence for every message role", async () => {
+  const raws = [
+    event("u", { role: "user", content: "statement" }),
+    assistant,
+    event("t", { role: "toolResult", toolCallId: "call", toolName: "tool", isError: true, content: [{ type: "text", text: "reported failure" }] }),
+  ];
+  for (const valueJson of ['" historical-\\u006bey "', JSON.stringify("é".repeat(512))]) {
+    const keyed = raws.map(rawJson => rawJson.replace('"role":', `"idempotency\\u004bey":${valueJson},"role":`));
+    const i = input(keyed), selected = await select(i), noKey = await select(input(raws));
+    assert.equal(selected.status, "selected_fields"); assert.equal(noKey.status, "selected_fields");
+    if (selected.status !== "selected_fields" || noKey.status !== "selected_fields") assert.fail();
+    assert.equal(selected.selectionProfile, HISTORICAL_SELECTION_PROFILE);
+    assert.deepEqual(selected.sources.map(s => s.sourceId), i.entries.map(e => e.source.entryId));
+    assert.deepEqual(selected.sources.map(s => s.capturedJson), keyed);
+    for (const [index, source] of selected.sources.entries()) {
+      assert.ok(source.valuePaths.some(p => JSON.stringify(p) === '["message","idempotencyKey"]'));
+      assert.deepEqual(source.valuePaths.filter(p => p.at(-1) !== "idempotencyKey"), noKey.sources[index].valuePaths);
+      assert.deepEqual(source.excludedPaths, noKey.sources[index].excludedPaths);
+    }
+    const prepared = await binding.prepareSourceFields({ sources: selected.sources, maxOutputBytes: MAX });
+    const baseline = await binding.prepareSourceFields({ sources: noKey.sources, maxOutputBytes: MAX });
+    assert.equal(prepared.status, "ok"); assert.equal(baseline.status, "ok");
+    if (prepared.status !== "ok" || baseline.status !== "ok") assert.fail();
+    const body = JSON.parse(prepared.body), before = JSON.parse(baseline.body);
+    for (const [index, source] of body.sources.entries()) {
+      assert.equal(source.fields.find((f: any) => JSON.stringify(f.path) === '["message","idempotencyKey"]').valueJson, valueJson);
+      assert.deepEqual(source.fields.filter((f: any) => f.path.at(-1) !== "idempotencyKey"), before.sources[index].fields);
+    }
+    assert.equal("acceptance" in selected, false); assert.equal("dispositions" in selected, false);
+  }
+});
+test("malformed, duplicate or misplaced historical idempotency keys refuse without partial selection", async () => {
+  for (const role of ["user", "assistant", "toolResult"]) {
+    const rawJson = event("bad", { role, content: role === "user" ? "statement" : [], ...(role === "toolResult" ? { toolCallId: "call", toolName: "tool", isError: false } : {}) });
+    const invalid = [null, false, 1, {}, [], "", " ", "x".repeat(1025), "é".repeat(513)].map(value =>
+      ({ rawJson: rawJson.replace('"role":', `"idempotencyKey":${JSON.stringify(value)},"role":`), code: "UNRESOLVED_SOURCE" }));
+    invalid.push(...[
+      '"idempotencyKey":"first","idempotencyKey":"second"',
+      '"idempotencyKey":"first","idempotency\\u004bey":"second"',
+    ].map(members => ({ rawJson: rawJson.replace('"role":', `${members},"role":`), code: "AMBIGUOUS_OBJECT" })));
+    invalid.push({ rawJson: rawJson.replace('"type":"message"', '"type":"message","idempotencyKey":"wrong-container"'), code: "UNRESOLVED_SOURCE" });
+    for (const bad of invalid) assert.deepEqual(await select(input([assistant, bad.rawJson])), { status: "refused", code: bad.code });
+  }
+});
 test("historical descriptor, scope, ordinal, native timestamp, raw digest and derived identity mismatches refuse before native parsing", async () => {
   let calls = 0;
   const counted = { ...binding, inspectJson: async (...args: Parameters<typeof binding.inspectJson>) => { calls++; return binding.inspectJson(...args); } };
