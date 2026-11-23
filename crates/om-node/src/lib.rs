@@ -1,18 +1,29 @@
 //! Node-API-only binding foundation. This is not an OM runtime.
 use napi_derive::napi;
+// napi-derive-backend 1.0.75 omits registration constructors in test mode,
+// removing reachability roots in these private modules. Production warnings stay unchanged.
+#[cfg_attr(test, allow(dead_code))]
 mod admission_read;
 mod historical_store_wire;
 mod maintenance_recording_wire;
 mod membership_store_wire;
+#[cfg_attr(test, allow(dead_code))]
 mod memory_view;
+#[cfg_attr(test, allow(dead_code))]
 mod projection_cost_wire;
 mod projection_store_wire;
+#[cfg_attr(test, allow(dead_code))]
 mod recording_bridge;
+#[cfg_attr(test, allow(dead_code))]
 mod recording_wire;
+#[cfg_attr(test, allow(dead_code))]
 mod runtime_store;
+#[cfg_attr(test, allow(dead_code))]
 mod source_json;
+#[cfg_attr(test, allow(dead_code))]
 mod stage_candidate;
 mod stage_store_wire;
+#[cfg_attr(test, allow(dead_code))]
 mod work_coordinator;
 
 #[napi(object)]
