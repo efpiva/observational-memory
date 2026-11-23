@@ -148,7 +148,7 @@ export async function prepareStageCandidate(native: (wire: string) => unknown, i
       return failure(marker.code as StageCode);
     }
     const r = plainData(parsed, ["wireVersion", "status", "completeness", "inputAccounting", "tokenFit", "stage", "promptVersion", "systemPrompt", "body", "requestBytes", "tools", "recorderRequest", "inputInventory", "excluded"]);
-    if (r.status !== "candidate" || r.completeness !== "unassessed" || r.inputAccounting !== "constructed_candidate_only" || r.tokenFit !== "unassessed" || r.stage !== captured.stage || r.promptVersion !== (captured.provenance ? `om-${captured.stage}-historical-v1` : `om-${captured.stage}-v3`) || captured.classificationMode !== "not_configured") invalid();
+    if (r.status !== "candidate" || r.completeness !== "unassessed" || r.inputAccounting !== "constructed_candidate_only" || r.tokenFit !== "unassessed" || r.stage !== captured.stage || r.promptVersion !== (captured.provenance ? `om-${captured.stage}-historical-v2` : `om-${captured.stage}-v4`) || captured.classificationMode !== "not_configured") invalid();
     const systemPrompt = text(r.systemPrompt, MAX_BYTES); const body = text(r.body, MAX_BYTES);
     const tools = validateTools(r.tools, captured.stage);
     const requestBytes = Buffer.byteLength(systemPrompt) + Buffer.byteLength(body) + Buffer.byteLength(JSON.stringify(r.tools));

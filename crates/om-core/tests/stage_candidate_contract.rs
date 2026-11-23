@@ -81,9 +81,9 @@ fn historical_candidates_have_exact_provenance_prompt_and_unchanged_tools() {
         assert_eq!(
             candidate.prompt_version,
             if observer {
-                "om-observer-historical-v1"
+                "om-observer-historical-v2"
             } else {
-                "om-reflector-historical-v1"
+                "om-reflector-historical-v2"
             }
         );
         assert_eq!(
@@ -106,6 +106,107 @@ fn historical_candidates_have_exact_provenance_prompt_and_unchanged_tools() {
         });
         refused(bad, CandidateError::InvalidRequest);
     }
+}
+// Structural checks only. Expected/forbidden meanings are a human-review rubric,
+// never model evidence or an automated semantic acceptance judge.
+#[test]
+fn fidelity_cases_preserve_exact_evidence_and_citations_without_review_rubric() {
+    let cases: Value = serde_json::from_str(include_str!("fixtures/stage-fidelity.json")).unwrap();
+    assert_eq!(cases.as_array().unwrap().len(), 6);
+    for case in cases.as_array().unwrap() {
+        for observer in [true, false] {
+            let stage = if observer { "observer" } else { "reflector" };
+            let texts = case[stage]["texts"].as_array().unwrap();
+            assert!(!case[stage]["expected"].as_array().unwrap().is_empty());
+            assert!(!case[stage]["forbidden"].as_array().unwrap().is_empty());
+            for historical in [false, true] {
+                let mut r = request(observer);
+                r.orientation.clear();
+                if historical {
+                    r.provenance = Some(CandidateProvenance::HistoricalSnapshot {
+                        acceptance: HistoricalAcceptance::AcceptanceUnknown,
+                    });
+                }
+                let ids: Vec<_> = (0..texts.len()).map(|i| format!("evidence-{i}")).collect();
+                r.evidence = if observer {
+                    Evidence::Observer(
+                        texts
+                            .iter()
+                            .zip(&ids)
+                            .map(|(text, id)| {
+                                let mut s = source(id);
+                                s.fields.captured_json = json!({"text": text}).to_string();
+                                s.fields.value_paths = vec![path("text")];
+                                s.fields.excluded_paths.clear();
+                                s.source.timestamp = EvidenceTime::Unknown;
+                                s
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Evidence::Reflector(
+                        texts
+                            .iter()
+                            .zip(&ids)
+                            .map(|(text, id)| {
+                                let mut v = view(id);
+                                v.text = text.as_str().unwrap().into();
+                                v.event_time = EvidenceTime::Unknown;
+                                v
+                            })
+                            .collect(),
+                    )
+                };
+                let c = prepare_stage_candidate(r).unwrap();
+                assert_eq!(
+                    c.prompt_version,
+                    format!(
+                        "om-{stage}-{}",
+                        if historical { "historical-v2" } else { "v4" }
+                    )
+                );
+                let b: Value = serde_json::from_str(&c.body).unwrap();
+                assert_eq!(b["orientation"], json!([]));
+                for (i, text) in texts.iter().enumerate() {
+                    if observer {
+                        assert_eq!(
+                            b["sourceFields"]["sources"][i]["fields"],
+                            json!([{"path":["text"],"valueJson":text.to_string()}])
+                        );
+                        assert_eq!(b["sourceFields"]["sources"][i]["sourceId"], ids[i]);
+                        assert_eq!(
+                            c.recorder_request["references"][i]["source"]["entryId"],
+                            ids[i]
+                        );
+                    } else {
+                        assert_eq!(b["observations"][i]["text"], *text);
+                        assert_eq!(b["observations"][i]["id"], ids[i]);
+                        assert_eq!(c.recorder_request["references"][i]["id"], ids[i]);
+                    }
+                    assert_eq!(c.input_inventory[i]["id"], ids[i]);
+                }
+                assert_eq!(
+                    c.recorder_request["references"].as_array().unwrap().len(),
+                    texts.len()
+                );
+                assert!(!c.body.contains("expected"));
+                assert!(!c.body.contains("forbidden"));
+            }
+        }
+    }
+}
+#[test]
+fn fidelity_instructions_are_in_both_base_prompts() {
+    for prompt in [OBSERVER_PROMPT, REFLECTOR_PROMPT] {
+        assert!(prompt.contains("specific later exception or revocation"));
+        assert!(prompt.contains("not repetition or position alone"));
+        assert!(prompt.contains("Permission or a request does not prove"));
+        assert!(prompt.contains("with the number or claim they constrain"));
+        assert!(prompt.contains("Do not recover absent facts from uncitable orientation"));
+    }
+    assert!(
+        REFLECTOR_PROMPT.contains("Do not invent an exception missing from supplied observations")
+    );
 }
 #[test]
 fn exact_source_envelope_exclusions_claims_and_deterministic_accounting() {

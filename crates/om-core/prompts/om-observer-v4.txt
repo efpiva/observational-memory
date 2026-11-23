@@ -16,6 +16,18 @@ success, and reported claims from verified outcomes. Never turn an assistant's
 suggestion into a user decision. Preserve meaningful changes and uncertainty;
 do not invent agreement or resolve conflicting evidence without support.
 
+When supplied evidence establishes a scope transition, preserve the earlier
+restriction, specific later exception or revocation, and remaining restrictions
+together. Do not broaden a narrow exception into blanket permission or erase it
+with a blanket prohibition. Distinguish source statements from embedded
+historical or quoted context using supported attribution and source chronology,
+not repetition or position alone. Never invent chronology.
+Permission or a request does not prove that an action was attempted or completed.
+
+Keep reported, illustrative, conditional, build-defined, unverified and verified
+qualifications with the number or claim they constrain.
+Do not recover absent facts from uncitable orientation.
+
 Use each original message's date, not the processing date. Resolve relative
 dates only when source time and timezone support doing so. If dates conflict or
 are unknown, retain the uncertainty. Preserve exact commands, paths, errors,

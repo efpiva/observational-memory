@@ -15,14 +15,14 @@ use std::{
 
 pub const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
-pub const OBSERVER_PROMPT: &str = include_str!("../prompts/om-observer-v3.txt");
-pub const REFLECTOR_PROMPT: &str = include_str!("../prompts/om-reflector-v3.txt");
+pub const OBSERVER_PROMPT: &str = include_str!("../prompts/om-observer-v4.txt");
+pub const REFLECTOR_PROMPT: &str = include_str!("../prompts/om-reflector-v4.txt");
 pub const OBSERVER_HISTORICAL_PROMPT: &str = concat!(
-    include_str!("../prompts/om-observer-v3.txt"),
+    include_str!("../prompts/om-observer-v4.txt"),
     include_str!("../prompts/om-historical-v1.txt")
 );
 pub const REFLECTOR_HISTORICAL_PROMPT: &str = concat!(
-    include_str!("../prompts/om-reflector-v3.txt"),
+    include_str!("../prompts/om-reflector-v4.txt"),
     include_str!("../prompts/om-historical-v1.txt")
 );
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,10 +268,10 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
         }
     };
     let (prompt_version, prompt) = match (stage, input.provenance.is_some()) {
-        (Stage::Observer, true) => ("om-observer-historical-v1", OBSERVER_HISTORICAL_PROMPT),
-        (Stage::Reflector, true) => ("om-reflector-historical-v1", REFLECTOR_HISTORICAL_PROMPT),
-        (Stage::Observer, false) => ("om-observer-v3", prompt),
-        (Stage::Reflector, false) => ("om-reflector-v3", prompt),
+        (Stage::Observer, true) => ("om-observer-historical-v2", OBSERVER_HISTORICAL_PROMPT),
+        (Stage::Reflector, true) => ("om-reflector-historical-v2", REFLECTOR_HISTORICAL_PROMPT),
+        (Stage::Observer, false) => ("om-observer-v4", prompt),
+        (Stage::Reflector, false) => ("om-reflector-v4", prompt),
     };
     for v in &input.orientation {
         check_view(v, &input.scope, &mut ids, &mut memory_bytes)?;
