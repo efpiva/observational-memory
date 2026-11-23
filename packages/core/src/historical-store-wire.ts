@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { historicalFragmentInput, historicalFragmentPlan } from "./historical-fragment-wire.ts";
+import type { HistoricalFragmentInput, HistoricalFragmentPlan } from "./historical-fragment-wire.ts";
 import { counter, id, optionalId, plainData, scopeKeys, text } from "./admission-wire.ts";
 import { array, invalid, same, source, timestamp } from "./recording-wire.ts";
 import type { EvidenceTimestamp, RecorderSource, RecorderStage } from "./recording-wire.ts";
@@ -22,7 +24,7 @@ export interface HistoricalSourceHeaderPage { readonly descriptor: HistoricalDes
 export interface HistoricalEntriesBoundRequest extends HistoricalDescriptorRequest { headers: readonly HistoricalSourceHeader[]; maxBytes: number }
 export interface HistoricalCoordinate { readonly stageRevision: string; readonly appendOrdinal: string }
 export interface HistoricalSpan { readonly startOrdinal: string; readonly endOrdinal: string }
-export type HistoricalCursor = { readonly stage: "observer"; readonly nextOrdinal: string } | { readonly stage: "reflector"; readonly after: HistoricalCoordinate | null };
+export type HistoricalCursor = { readonly stage: "observer"; readonly nextOrdinal: string; readonly fragment: { readonly manifestDigest: string; readonly nextFragment: string } | null } | { readonly stage: "reflector"; readonly after: HistoricalCoordinate | null };
 export interface HistoricalCommitResult { readonly stageRevision: string; readonly cursor: HistoricalCursor; readonly recordIds: readonly string[] }
 export interface HistoricalStageProgress { readonly stage: RecorderStage; readonly revision: string; readonly cursor: HistoricalCursor; readonly lastBatchId: string | null; readonly lastBatchDigest: string | null; readonly lastResult: HistoricalCommitResult | null }
 export interface HistoricalCut { readonly observerRevision: string; readonly reflectorRevision: string; readonly reflectedAfter: HistoricalCoordinate | null }
@@ -34,8 +36,10 @@ export interface HistoricalEntryDisposition { readonly ordinal: string; readonly
 export interface HistoricalIntakeResult { readonly outcome: "stored" | "duplicate" }
 export interface HistoricalImportStatus { readonly descriptor: HistoricalDescriptor; readonly origin: HistoricalOrigin; readonly storedEventCount: string; readonly storedEncodedBytes: string; readonly sealed: boolean }
 export interface HistoricalEntryPage { readonly descriptor: HistoricalDescriptor; readonly entries: readonly HistoricalEntry[]; readonly nextOrdinal: string }
-export interface HistoricalHeaderPage { readonly descriptor: HistoricalDescriptor; readonly cut: HistoricalCut; readonly kind: "observation" | "reflection"; readonly headers: readonly HistoricalHeader[]; readonly next: HistoricalCoordinate | null }
+export interface HistoricalHeaderPage { readonly descriptor: HistoricalDescriptor; readonly cut: HistoricalCut; readonly eligibleObserverRevision: string; readonly kind: "observation" | "reflection"; readonly headers: readonly HistoricalHeader[]; readonly next: HistoricalCoordinate | null }
 export interface HistoricalDescriptorRequest extends ScopedStoreRequest { descriptor: HistoricalDescriptor }
+export interface HistoricalFragmentPlanRequest extends HistoricalDescriptorRequest { ordinal: string }
+export interface CommitHistoricalObserverFragmentRequest extends ScopedStoreRequest { batchId: string; input: HistoricalFragmentInput; records: readonly MemoryRecord[] }
 export interface HistoricalStatusRequest extends ScopedStoreRequest { importId: string }
 export interface AppendHistoricalEntriesRequest extends HistoricalDescriptorRequest { startOrdinal: string; entries: readonly HistoricalInputEntry[] }
 export interface HistoricalEntriesRequest extends HistoricalDescriptorRequest { startOrdinal: string; limit: number; maxBytes: number }
@@ -46,9 +50,9 @@ export interface CommitHistoricalReflectorRequest extends ScopedStoreRequest { b
 export interface HistoricalHeadersRequest extends HistoricalDescriptorRequest { kind: "observation" | "reflection"; cut: HistoricalCut | null; after: HistoricalCoordinate | null; limit: number }
 export interface HistoricalBodyRequest extends HistoricalDescriptorRequest { cut: HistoricalCut; header: HistoricalHeader }
 export interface HistoricalDispositionsRequest extends HistoricalDescriptorRequest { startOrdinal: string; limit: number }
-export const HISTORICAL_OPERATIONS = ["begin_historical_import", "read_historical_import_status", "append_historical_entries", "seal_historical_import", "read_sealed_historical_entries", "read_historical_source_headers", "read_historical_entries_bound", "read_historical_stage_progress", "prepare_historical_observer", "prepare_historical_reflector", "commit_historical_observer", "commit_historical_reflector", "read_historical_record_headers", "read_historical_record_body", "read_historical_dispositions"] as const;
+export const HISTORICAL_OPERATIONS = ["read_historical_fragment_plan", "commit_historical_observer_fragment", "begin_historical_import", "read_historical_import_status", "append_historical_entries", "seal_historical_import", "read_sealed_historical_entries", "read_historical_source_headers", "read_historical_entries_bound", "read_historical_stage_progress", "prepare_historical_observer", "prepare_historical_reflector", "commit_historical_observer", "commit_historical_reflector", "read_historical_record_headers", "read_historical_record_body", "read_historical_dispositions"] as const;
 export type HistoricalOperation = typeof HISTORICAL_OPERATIONS[number];
-export type HistoricalReply = HistoricalIntakeResult | HistoricalImportStatus | HistoricalEntryPage | HistoricalSourceHeaderPage | HistoricalStageProgress | HistoricalObserverInput | HistoricalReflectorInput | HistoricalCommitResult | HistoricalHeaderPage | HistoricalRecord | readonly HistoricalEntryDisposition[] | null;
+export type HistoricalReply = HistoricalFragmentPlan | HistoricalIntakeResult | HistoricalImportStatus | HistoricalEntryPage | HistoricalSourceHeaderPage | HistoricalStageProgress | HistoricalObserverInput | HistoricalReflectorInput | HistoricalCommitResult | HistoricalHeaderPage | HistoricalRecord | readonly HistoricalEntryDisposition[] | null;
 type Data = Record<string, unknown>;
 const PAGE = 2 * 1024 * 1024, OUTPUT = 512 * 1024, I64 = "9223372036854775807";
 const ORIGIN: HistoricalOrigin = Object.freeze({ kind: "historical_snapshot", acceptance: "acceptance_unknown" });
@@ -60,13 +64,14 @@ function equal(a: unknown, b: unknown): void { if (!same(a, b)) invalid(); }
 function origin(v: unknown): HistoricalOrigin { const o = plainData(v, ["kind", "acceptance"]); equal(o, ORIGIN); return ORIGIN; }
 function kind(v: unknown): "observation" | "reflection" { if (v !== "observation" && v !== "reflection") invalid(); return v; }
 // Fixed core projections only. Lossless raw numeric tokens are never applied to rawJson or other opaque strings.
-function numeric(v: string): unknown { return (JSON as typeof JSON & { rawJSON(value: string): unknown }).rawJSON(v); }
-function coreDescriptor(d: HistoricalDescriptor) { return { scope: coreScope(d.scope), import_id: d.importId, source_format: d.sourceFormat, snapshot_digest: d.snapshotDigest, expected_event_count: numeric(d.expectedEventCount), expected_encoded_bytes: numeric(d.expectedEncodedBytes) }; }
-function coreNative(n: HistoricalNativeMetadata) { return { entry_id: n.entryId, parent_entry_id: n.parentEntryId, timestamp: n.timestamp.kind === "unknown" ? "Unknown" : { UnixMillis: numeric(n.timestamp.value) } }; }
+export function numeric(v: string): unknown { return (JSON as typeof JSON & { rawJSON(value: string): unknown }).rawJSON(v); }
+export function coreDescriptor(d: HistoricalDescriptor) { return { scope: coreScope(d.scope), import_id: d.importId, source_format: d.sourceFormat, snapshot_digest: d.snapshotDigest, expected_event_count: numeric(d.expectedEventCount), expected_encoded_bytes: numeric(d.expectedEncodedBytes) }; }
+export function coreNative(n: HistoricalNativeMetadata) { return { entry_id: n.entryId, parent_entry_id: n.parentEntryId, timestamp: n.timestamp.kind === "unknown" ? "Unknown" : { UnixMillis: numeric(n.timestamp.value) } }; }
 function coreCoordinate(c: HistoricalCoordinate | null): unknown { return c === null ? null : { stage_revision: numeric(c.stageRevision), append_ordinal: numeric(c.appendOrdinal) }; }
 function coreHeader(h: HistoricalHeader) { return { id: h.id, kind: h.kind === "observation" ? "Observation" : "Reflection", coordinate: coreCoordinate(h.coordinate), span: { start_ordinal: numeric(h.span.startOrdinal), end_ordinal: numeric(h.span.endOrdinal) }, payload_digest: h.payloadDigest, encoded_bytes: numeric(h.encodedBytes), origin: h.origin, reflected: h.reflected }; }
-function coreSourceHeader(h: HistoricalSourceHeader) { return { ordinal: numeric(h.ordinal), native: coreNative(h.native), source: coreSource(h.source), origin: h.origin, encoded_bytes: numeric(h.encodedBytes) }; }
-function coreEntry(e: HistoricalEntry) { return { ordinal: numeric(e.ordinal), raw_json: e.rawJson, native: coreNative(e.native), source: coreSource(e.source), origin: e.origin }; }
+export function coreSourceHeader(h: HistoricalSourceHeader) { return { ordinal: numeric(h.ordinal), native: coreNative(h.native), source: coreSource(h.source), origin: h.origin, encoded_bytes: numeric(h.encodedBytes) }; }
+export function coreEntry(e: HistoricalEntry) { return { ordinal: numeric(e.ordinal), raw_json: e.rawJson, native: coreNative(e.native), source: coreSource(e.source), origin: e.origin }; }
+export { coreJson as historicalCoreJson };
 function coreJson(v: unknown): string { return JSON.stringify(v, (key, value) => (key === "sequence" || key === "UnixMillis") && typeof value === "string" ? numeric(value) : value); }
 function bytes(v: unknown): number { return Buffer.byteLength(coreJson(v)); }
 export function historicalDescriptor(v: unknown, s: RuntimeScope): HistoricalDescriptor {
@@ -83,15 +88,20 @@ function intake(v: unknown): HistoricalInputEntry { const e = plainData(v, ["raw
 export function historicalSource(v: unknown): RecorderSource {
   const s = source(v); if (!/^historical:[a-f0-9]{64}$/.test(s.entryId) || s.parentEntryId !== null || s.sequence !== null) invalid(); digest(s.contentDigest); return s;
 }
-function derivedSourceId(d: HistoricalDescriptor, ordinal: string, contentDigest: string): string {
+export function derivedSourceId(d: HistoricalDescriptor, ordinal: string, contentDigest: string): string {
   const tuple = coreJson([coreScope(d.scope), d.importId, d.snapshotDigest, numeric(ordinal), contentDigest]);
   return `historical:${createHash("sha256").update("om-historical-source-id-v1\0").update(tuple).digest("hex")}`;
 }
-function sourceHeader(v: unknown, d: HistoricalDescriptor): HistoricalSourceHeader {
+export function sourceHeader(v: unknown, d: HistoricalDescriptor): HistoricalSourceHeader {
   const h = plainData(v, ["ordinal", "native", "source", "origin", "encodedBytes"]);
   const r = Object.freeze({ ordinal: ordinal(h.ordinal), native: native(h.native), source: historicalSource(h.source), origin: origin(h.origin), encodedBytes: counter(h.encodedBytes, String(PAGE), true) });
   if (!le(r.ordinal, d.expectedEventCount) || r.ordinal === d.expectedEventCount || BigInt(r.encodedBytes) < 2n || r.source.entryId !== derivedSourceId(d, r.ordinal, r.source.contentDigest)) invalid();
   equal(r.source.timestamp, r.native.timestamp); return r;
+}
+export function historicalRecordSource(v: unknown): RecorderSource {
+  const s = source(v);
+  if (!/^historical(?:-fragment)?:[a-f0-9]{64}$/.test(s.entryId) || s.parentEntryId !== null || s.sequence !== null) invalid();
+  digest(s.contentDigest); return s;
 }
 function sourceHeaders(v: unknown, d: HistoricalDescriptor, start: string | null, limit: number, maxBytes: number): readonly HistoricalSourceHeader[] {
   const hs = array(v, limit).map((v, i) => {
@@ -104,8 +114,8 @@ function sourceHeaders(v: unknown, d: HistoricalDescriptor, start: string | null
   if (hs.reduce((n, h) => n + BigInt(h.encodedBytes), 0n) > BigInt(maxBytes) || new Set(hs.map(h => h.native.entryId)).size !== hs.length || bytes(hs.map(coreSourceHeader)) > OUTPUT) invalid();
   return Object.freeze(hs);
 }
-function entryHeader(e: HistoricalEntry): HistoricalSourceHeader { return { ordinal: e.ordinal, native: e.native, source: e.source, origin: e.origin, encodedBytes: String(Buffer.byteLength(e.rawJson)) }; }
-function entry(v: unknown, d: HistoricalDescriptor): HistoricalEntry {
+export function entryHeader(e: HistoricalEntry): HistoricalSourceHeader { return { ordinal: e.ordinal, native: e.native, source: e.source, origin: e.origin, encodedBytes: String(Buffer.byteLength(e.rawJson)) }; }
+export function entry(v: unknown, d: HistoricalDescriptor): HistoricalEntry {
   const e = plainData(v, ["ordinal", "rawJson", "native", "source", "origin"]);
   const r = Object.freeze({ ordinal: ordinal(e.ordinal), rawJson: text(e.rawJson, PAGE), native: native(e.native), source: historicalSource(e.source), origin: origin(e.origin) });
   if (!le(r.ordinal, d.expectedEventCount) || r.ordinal === d.expectedEventCount) invalid();
@@ -137,7 +147,7 @@ function header(v: unknown, d: HistoricalDescriptor, c?: HistoricalCut): Histori
 function historicalRecord(v: unknown, d: HistoricalDescriptor, c: HistoricalCut): HistoricalRecord {
   const r = plainData(v, ["header", "record"]), h = header(r.header, d, c), record = memoryRecord(r.record);
   if (record.id !== h.id || record.derivation.kind !== h.kind) invalid();
-  if (record.derivation.kind === "observation") for (const s of record.derivation.sources) historicalSource(s);
+  if (record.derivation.kind === "observation") for (const s of record.derivation.sources) historicalRecordSource(s);
   const payload = coreRecordPayload(record), payloadDigest = `om-record-payload-v1-sha256:${createHash("sha256").update("om-record-payload-v1\0").update(payload).digest("hex")}`;
   if (String(Buffer.byteLength(payload)) !== h.encodedBytes || payloadDigest !== h.payloadDigest) invalid();
   return Object.freeze({ header: h, record });
@@ -146,7 +156,7 @@ export function historicalObserverInput(v: unknown, s: RuntimeScope): Historical
   const i = plainData(v, ["descriptor", "expectedStageRevision", "startOrdinal", "endOrdinal", "entries", "limit", "maxBytes"]), descriptor = historicalDescriptor(i.descriptor, s);
   const startOrdinal = ordinal(i.startOrdinal), endOrdinal = ordinal(i.endOrdinal), expectedStageRevision = rev(i.expectedStageRevision), limit = bounded(i.limit, 16), maxBytes = bounded(i.maxBytes, PAGE);
   const es = entries(i.entries, descriptor, startOrdinal, limit, maxBytes);
-  if (!es.length || endOrdinal !== (BigInt(startOrdinal) + BigInt(es.length)).toString() || !le(endOrdinal, descriptor.expectedEventCount) || (expectedStageRevision === "0") !== (startOrdinal === "0") || !le(expectedStageRevision, startOrdinal)) invalid();
+  if (!es.length || endOrdinal !== (BigInt(startOrdinal) + BigInt(es.length)).toString() || !le(endOrdinal, descriptor.expectedEventCount) || (expectedStageRevision === "0") !== (startOrdinal === "0")) invalid();
   const r = Object.freeze({ descriptor, expectedStageRevision, startOrdinal, endOrdinal, entries: es, limit, maxBytes });
   if (bytes({ descriptor: coreDescriptor(descriptor), expected_stage_revision: numeric(expectedStageRevision), start_ordinal: numeric(startOrdinal), end_ordinal: numeric(endOrdinal), entries: es.map(coreEntry), limit, max_bytes: maxBytes }) > 8 * 1024 * 1024) invalid(); return r;
 }
@@ -167,18 +177,26 @@ function disposition(v: unknown): HistoricalEntryDisposition {
   return Object.freeze({ ordinal: ordinal(e.ordinal), disposition: Object.freeze({ kind: "excluded", reason: d.reason }) });
 }
 function cursor(v: unknown, stage: RecorderStage, d: HistoricalDescriptor): HistoricalCursor {
-  const c = plainData(v, ["stage", stage === "observer" ? "nextOrdinal" : "after"]); if (c.stage !== stage) invalid();
-  if (stage === "observer") { const nextOrdinal = ordinal(c.nextOrdinal); if (!le(nextOrdinal, d.expectedEventCount)) invalid(); return Object.freeze({ stage, nextOrdinal }); }
+  const c = plainData(v, stage === "observer" ? ["stage", "nextOrdinal", "fragment"] : ["stage", "after"]); if (c.stage !== stage) invalid();
+  if (stage === "observer") {
+    const nextOrdinal = ordinal(c.nextOrdinal);
+    const f = c.fragment === null ? null : plainData(c.fragment, ["manifestDigest", "nextFragment"]);
+    const fragment = f === null ? null : Object.freeze({ manifestDigest: digest(f.manifestDigest), nextFragment: counter(f.nextFragment, "1023", true) });
+    if (!le(nextOrdinal, d.expectedEventCount) || (fragment !== null && nextOrdinal === d.expectedEventCount)) invalid();
+    return Object.freeze({ stage, nextOrdinal, fragment });
+  }
   return Object.freeze({ stage, after: c.after === null ? null : coordinate(c.after) });
 }
 function result(v: unknown, stage: RecorderStage, d: HistoricalDescriptor): HistoricalCommitResult {
   const r = plainData(v, ["stageRevision", "cursor", "recordIds"]), recordIds = array(r.recordIds, 64).map(id), cur = cursor(r.cursor, stage, d), stageRevision = rev(r.stageRevision, true);
-  if (new Set(recordIds).size !== recordIds.length || (cur.stage === "observer" && (cur.nextOrdinal === "0" || !le(stageRevision, cur.nextOrdinal))) || (cur.stage === "reflector" && cur.after === null)) invalid();
+  if (new Set(recordIds).size !== recordIds.length || (cur.stage === "observer" && cur.nextOrdinal === "0" && cur.fragment === null) || (cur.stage === "reflector" && cur.after === null)) invalid();
   return Object.freeze({ stageRevision, cursor: cur, recordIds: Object.freeze(recordIds) });
 }
 export function historicalRequestFields(op: HistoricalOperation): readonly string[] {
   switch (op) {
     case "read_historical_import_status": return ["importId"];
+    case "read_historical_fragment_plan": return ["descriptor", "ordinal"];
+    case "commit_historical_observer_fragment": return ["batchId", "input", "records"];
     case "append_historical_entries": return ["descriptor", "startOrdinal", "entries"];
     case "read_sealed_historical_entries": case "read_historical_source_headers": return ["descriptor", "startOrdinal", "limit", "maxBytes"];
     case "read_historical_entries_bound": return ["descriptor", "headers", "maxBytes"];
@@ -194,6 +212,16 @@ export function historicalRequestFields(op: HistoricalOperation): readonly strin
 }
 export function captureHistoricalCommand(op: HistoricalOperation, r: Data, s: RuntimeScope): Data {
   if (op === "read_historical_import_status") return { importId: id(r.importId) };
+  if (op === "commit_historical_observer_fragment") {
+    const input = historicalFragmentInput(r.input, s), records = memoryRecords(r.records);
+    const f = input.plan.fragments[Number(input.fragmentIndex)];
+    const expected = historicalRecordSource({ entryId: f.fragmentId, parentEntryId: null, sequence: null, contentDigest: f.bodyDigest, timestamp: input.entry.source.timestamp });
+    for (const record of records) {
+      if (record.derivation.kind !== "observation") invalid();
+      for (const src of record.derivation.sources) equal(historicalRecordSource(src), expected);
+    }
+    return { batchId: id(r.batchId), input, records };
+  }
   if (op === "commit_historical_observer") {
     const input = historicalObserverInput(r.input, s), dispositions = Object.freeze(array(r.dispositions, 16).map(disposition)), records = memoryRecords(r.records);
     if (dispositions.length !== input.entries.length) invalid();
@@ -211,6 +239,7 @@ export function captureHistoricalCommand(op: HistoricalOperation, r: Data, s: Ru
   }
   const descriptor = historicalDescriptor(r.descriptor, s);
   switch (op) {
+    case "read_historical_fragment_plan": { const n = ordinal(r.ordinal); if (!le(n, descriptor.expectedEventCount) || n === descriptor.expectedEventCount) invalid(); return { descriptor, ordinal: n }; }
     case "append_historical_entries": {
       const startOrdinal = ordinal(r.startOrdinal), es = Object.freeze(array(r.entries, 16).map(intake));
       if (!es.length || BigInt(startOrdinal) + BigInt(es.length) > BigInt(descriptor.expectedEventCount) || es.reduce((n, e) => n + Buffer.byteLength(e.rawJson), 0) > PAGE || new Set(es.map(e => e.native.entryId)).size !== es.length) invalid();
@@ -238,12 +267,23 @@ export function validateHistoricalReply(op: HistoricalOperation, v: unknown, c: 
     if (descriptor.importId !== c.importId || !le(storedEventCount, descriptor.expectedEventCount) || typeof r.sealed !== "boolean" || BigInt(storedEncodedBytes) < BigInt(storedEventCount) * 3n || (storedEventCount === "0" && storedEncodedBytes !== "0") || (r.sealed && (storedEventCount !== descriptor.expectedEventCount || storedEncodedBytes !== descriptor.expectedEncodedBytes))) invalid();
     return Object.freeze({ descriptor, origin: origin(r.origin), storedEventCount, storedEncodedBytes, sealed: r.sealed });
   }
+  if (op === "commit_historical_observer_fragment") {
+    const i = c.input as HistoricalFragmentInput, r = result(v, "observer", i.descriptor), next = BigInt(i.fragmentIndex) + 1n;
+    const expected = next === BigInt(i.plan.fragments.length)
+      ? { stage: "observer", nextOrdinal: (BigInt(i.entry.ordinal) + 1n).toString(), fragment: null }
+      : { stage: "observer", nextOrdinal: i.entry.ordinal, fragment: { manifestDigest: i.plan.manifestDigest, nextFragment: next.toString() } };
+    if (r.stageRevision !== (BigInt(i.expectedStageRevision) + 1n).toString()) invalid(); equal(r.cursor, expected); equal(r.recordIds, (c.records as readonly MemoryRecord[]).map(r => r.id)); return r;
+  }
   if (op === "commit_historical_observer" || op === "commit_historical_reflector") {
     const i = c.input as HistoricalObserverInput | HistoricalReflectorInput, stage = op === "commit_historical_observer" ? "observer" : "reflector", r = result(v, stage, i.descriptor);
-    const expected = "entries" in i ? { stage: "observer", nextOrdinal: i.endOrdinal } : { stage: "reflector", after: i.observations[i.observations.length - 1].header.coordinate };
+    const expected = "entries" in i ? { stage: "observer", nextOrdinal: i.endOrdinal, fragment: null } : { stage: "reflector", after: i.observations[i.observations.length - 1].header.coordinate };
     if (r.stageRevision !== (BigInt(i.expectedStageRevision) + 1n).toString()) invalid(); equal(r.cursor, expected); equal(r.recordIds, (c.records as readonly MemoryRecord[]).map(r => r.id)); return r;
   }
   const d = c.descriptor as HistoricalDescriptor;
+  if (op === "read_historical_fragment_plan") {
+    if (v === null) return null;
+    const p = historicalFragmentPlan(v, s); equal(p.manifest.descriptor, d); equal(p.manifest.parent.ordinal, c.ordinal); return p;
+  }
   if (op === "prepare_historical_observer" || op === "prepare_historical_reflector") { if (v === null) return null; const i = op === "prepare_historical_observer" ? historicalObserverInput(v, s) : historicalReflectorInput(v, s); equal(i.descriptor, d); if (i.limit !== c.limit || i.maxBytes !== c.maxBytes) invalid(); return i; }
   if (op === "read_historical_source_headers") {
     const r = plainData(v, ["descriptor", "headers", "nextOrdinal"]); equal(historicalDescriptor(r.descriptor, s), d);
@@ -261,15 +301,17 @@ export function validateHistoricalReply(op: HistoricalOperation, v: unknown, c: 
     return Object.freeze({ descriptor: d, entries: es, nextOrdinal });
   }
   if (op === "read_historical_record_headers") {
-    const r = plainData(v, ["descriptor", "cut", "kind", "headers", "next"]); equal(historicalDescriptor(r.descriptor, s), d); if (r.kind !== c.kind) invalid(); const ct = cut(r.cut); if (c.cut !== null) equal(ct, c.cut);
+    const r = plainData(v, ["descriptor", "cut", "eligibleObserverRevision", "kind", "headers", "next"]); equal(historicalDescriptor(r.descriptor, s), d); if (r.kind !== c.kind) invalid(); const ct = cut(r.cut); if (c.cut !== null) equal(ct, c.cut);
+    const eligibleObserverRevision = rev(r.eligibleObserverRevision);
+    if (!le(eligibleObserverRevision, ct.observerRevision) || (ct.reflectedAfter !== null && !le(ct.reflectedAfter.stageRevision, eligibleObserverRevision))) invalid();
     let previous = c.after as HistoricalCoordinate | null; const ids = new Set<string>();
     const hs = array(r.headers, c.limit as number).map(v => { const h = header(v, d, ct); if (h.kind !== c.kind || ids.has(h.id) || (previous !== null && compare(h.coordinate, previous) <= 0)) invalid(); previous = h.coordinate; ids.add(h.id); return h; });
-    const next = r.next === null ? null : coordinate(r.next); equal(next, hs.length ? hs[hs.length - 1].coordinate : null); return Object.freeze({ descriptor: d, cut: ct, kind: kind(r.kind), headers: Object.freeze(hs), next });
+    const next = r.next === null ? null : coordinate(r.next); equal(next, hs.length ? hs[hs.length - 1].coordinate : null); return Object.freeze({ descriptor: d, cut: ct, eligibleObserverRevision, kind: kind(r.kind), headers: Object.freeze(hs), next });
   }
   if (op === "read_historical_record_body") { const r = historicalRecord(v, d, c.cut as HistoricalCut); equal(r.header, c.header); return r; }
   if (op === "read_historical_dispositions") { return Object.freeze(array(v, c.limit as number).map((v, i) => { const d0 = disposition(v); if (d0.ordinal !== (BigInt(c.startOrdinal as string) + BigInt(i)).toString() || !le(d0.ordinal, d.expectedEventCount) || d0.ordinal === d.expectedEventCount) invalid(); return d0; })); }
   const p = plainData(v, ["stage", "revision", "cursor", "lastBatchId", "lastBatchDigest", "lastResult"]); if (p.stage !== c.stage) invalid(); const stage = c.stage as RecorderStage, revision = rev(p.revision), cur = cursor(p.cursor, stage, d), lastBatchId = optionalId(p.lastBatchId), lastBatchDigest = p.lastBatchDigest === null ? null : digest(p.lastBatchDigest), lastResult = p.lastResult === null ? null : result(p.lastResult, stage, d);
   if (revision === "0" ? lastBatchId !== null || lastBatchDigest !== null || lastResult !== null : lastBatchId === null || lastBatchDigest === null || lastResult === null || lastResult.stageRevision !== revision || !same(lastResult.cursor, cur)) invalid();
-  if ((cur.stage === "observer" && ((revision === "0") !== (cur.nextOrdinal === "0") || !le(revision, cur.nextOrdinal))) || (cur.stage === "reflector" && (revision === "0") !== (cur.after === null))) invalid();
+  if ((cur.stage === "observer" && (revision === "0" ? cur.nextOrdinal !== "0" || cur.fragment !== null : cur.nextOrdinal === "0" && cur.fragment === null)) || (cur.stage === "reflector" && (revision === "0") !== (cur.after === null))) invalid();
   return Object.freeze({ stage, revision, cursor: cur, lastBatchId, lastBatchDigest, lastResult });
 }

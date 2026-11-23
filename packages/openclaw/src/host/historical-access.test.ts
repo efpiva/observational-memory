@@ -9,6 +9,8 @@ import { createPolicyBoundary } from "../policy/boundary.ts";
 import { prepareEmbedding } from "./embeddings.ts";
 import { actualStore, captureFixture, gate, target } from "./capture-test-fixture.ts";
 import { createHistoricalScopeAccess } from "./historical-access.ts";
+import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
+import { fileURLToPath } from "node:url";
 import { createSessionAccess } from "./session-access.ts";
 import type { SessionAccess } from "./session-access.ts";
 import { DatabaseSync } from "../../../core/src/test-fixtures/sqlite-subprocess.ts";
@@ -22,11 +24,11 @@ async function attach(f: Fixture, store = actualStore(), extra = {}): Promise<Se
     host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store, ...extra });
   assert.equal(a.status, "attached"); if (a.status !== "attached") assert.fail(); return a.binding;
 }
-async function fixture(count = 2, wrap: (store: RuntimeStore) => RuntimeStore = s => s, sourceFormat = "openclaw-2026.11.5/session-v3") {
+async function fixture(count = 2, wrap: (store: RuntimeStore) => RuntimeStore = s => s, sourceFormat = "openclaw-2026.11.5/session-v3", lastContent?: string) {
   const f = await captureFixture(); const c = f.consumer(); await c.commitTurn(f.turn()); await c.dispose();
   const store = actualStore(), access = await attach(f, wrap(store)), scope = (await access.discoverScopes())[0];
   const entries: HistoricalInputEntry[] = Array.from({ length: count }, (_, i) => ({
-    rawJson: JSON.stringify({ type: "message", id: `native-${i}`, parentId: null, message: { role: "user", content: `historical ${i}` } }),
+    rawJson: JSON.stringify({ type: "message", id: `native-${i}`, parentId: null, message: { role: "user", content: i === count - 1 && lastContent !== undefined ? lastContent : `historical ${i}` } }),
     native: { entryId: `native-${i}`, parentEntryId: null, timestamp: { kind: "unknown" } },
   }));
   const descriptor: HistoricalDescriptor = { scope, importId: "history", sourceFormat, snapshotDigest: hash(entries.map(e => e.rawJson + "\n").join("")), expectedEventCount: String(count), expectedEncodedBytes: String(entries.reduce((n, e) => n + Buffer.byteLength(e.rawJson) + 1, 0)) };
@@ -50,6 +52,70 @@ async function commit(f: Awaited<ReturnType<typeof fixture>>, input: HistoricalO
   return ok(await f.store.commitHistoricalObserver({ databasePath: f.request.databasePath, scope: f.scope, batchId: `batch-${input.expectedStageRevision}`, input,
     dispositions: input.entries.map(e => ({ ordinal: e.ordinal, disposition: { kind: "examined" } })), records }));
 }
+
+async function partial(f: Awaited<ReturnType<typeof fixture>>) {
+  for (let i = 0; i < 4; i++) {
+    const input = ok(await f.store.prepareHistoricalObserver({ ...f.request, limit: 1, maxBytes: BYTES })); assert.ok(input);
+    await commit(f, input, [observed(`whole-${i}`, input)]);
+  }
+  const entry = ok(await f.store.readSealedHistoricalEntries({ ...f.request, startOrdinal: "4", limit: 1, maxBytes: BYTES })).entries[0];
+  const binding = loadNativeBinding(fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url)));
+  const pure = { scope: f.scope, descriptor: f.descriptor, entry, selection: { sourceId: entry.source.entryId, capturedJson: entry.rawJson, objectPaths: [[], ["message"]], valuePaths: [["message", "content"]], excludedPaths: [["type"], ["id"], ["parentId"], ["message", "role"]] }, selectionProfile: "openclaw-2026.11.5/historical-event-v1" as const, contextPaths: [] };
+  const result = await binding.planHistoricalFragments(pure); assert.equal(result.status, "ok", JSON.stringify(result)); if (result.status !== "ok") assert.fail();
+  const plan = result.result; assert.equal(plan.fragments.length, 3);
+  async function save(i: number) {
+    const reference = { ...entry.source, entryId: plan.fragments[i].fragmentId, contentDigest: plan.fragments[i].bodyDigest };
+    const record: MemoryRecord = { id: `fragment-${i}`, text: "partial statement", metadata: { sourceTime: { kind: "unknown" }, eventTime: { kind: "unknown" }, importance: "high", proposedClassification: nc, admittedClassification: nc, policyRevision: null, explanation: null }, derivation: { kind: "observation", sources: [reference] } };
+    ok(await f.store.commitHistoricalObserverFragment({ databasePath: f.request.databasePath, scope: f.scope, batchId: `fragment-${i}`, input: { descriptor: f.descriptor, expectedStageRevision: String(4 + i), entry, plan, fragmentIndex: String(i) }, records: [record] }));
+  }
+  await save(0); await save(1); return () => save(2);
+}
+
+test("partial Observer refuses before any source metadata/body read, and Reflector excludes incomplete records before hydration", async () => {
+  const bodies: string[] = []; let sourceReads = 0;
+  const f = await fixture(5, store => ({ ...store,
+    async readHistoricalSourceHeaders() { sourceReads++; assert.fail("partial Observer source headers"); },
+    async readHistoricalEntriesBound() { sourceReads++; assert.fail("partial Observer source body"); },
+    async readHistoricalRecordBody(r) { bodies.push(r.header.id); assert.ok(!r.header.id.startsWith("fragment")); return store.readHistoricalRecordBody(r); },
+  }), "openclaw-2026.11.5/session-v3", "x".repeat(135000));
+  try {
+    const complete = await partial(f);
+    await assert.rejects(() => f.historical.prepareObserver()); assert.equal(sourceReads, 0);
+    const reflected = await f.historical.prepareReflector(); assert.ok(reflected); assert.equal(reflected.upperObserverRevision, "6"); assert.equal(reflected.limit, 4); assert.deepEqual(bodies, ["whole-0", "whole-1", "whole-2", "whole-3"]);
+    const cut = ok(await f.store.readHistoricalRecordHeaders({ ...f.request, kind: "observation", cut: null, after: null, limit: 1 })).cut;
+    const commitResult = ok(await f.store.commitHistoricalReflector({ databasePath: f.request.databasePath, scope: f.scope, batchId: "reflect-prefix", input: reflected, records: [] })); assert.equal(commitResult.cursor.stage, "reflector");
+    bodies.length = 0; assert.equal(await f.historical.prepareReflector(), null); assert.deepEqual(bodies, [], "only ineligible headers means no body hydration");
+    await complete();
+    assert.equal(ok(await f.store.readHistoricalRecordHeaders({ ...f.request, kind: "observation", cut, after: null, limit: 64 })).eligibleObserverRevision, "4");
+  } finally { await f.clean(); }
+});
+
+test("old C6 retains E4 after completion7; captured preparation stays finite while fresh preparation admits completed fragments", async () => {
+  const bodies: string[] = []; let move: (() => Promise<void>) | undefined;
+  const f = await fixture(5, store => ({ ...store,
+    async readHistoricalRecordHeaders(r) { const result = await store.readHistoricalRecordHeaders(r); if (r.cut === null && move) { const complete = move; move = undefined; await complete(); } return result; },
+    async readHistoricalRecordBody(r) { bodies.push(r.header.id); return store.readHistoricalRecordBody(r); },
+  }), "openclaw-2026.11.5/session-v3", "x".repeat(135000));
+  try {
+    move = await partial(f);
+    const old = await f.historical.prepareReflector(); assert.ok(old); assert.equal(old.upperObserverRevision, "6"); assert.equal(old.limit, 4); assert.ok(bodies.every(id => id.startsWith("whole")));
+    bodies.length = 0;
+    const fresh = await f.historical.prepareReflector(); assert.ok(fresh); assert.equal(fresh.upperObserverRevision, "7"); assert.equal(fresh.limit, 7); assert.deepEqual(bodies.slice(4), ["fragment-0", "fragment-1", "fragment-2"]);
+    assert.equal(old.limit, 4); assert.equal(old.upperObserverRevision, "6");
+  } finally { await f.clean(); }
+});
+
+test("same-cut eligibility mismatch refuses before every body read", async () => {
+  let bodies = 0;
+  const f = await fixture(1, store => ({ ...store,
+    async readHistoricalRecordHeaders(r) { const result = await store.readHistoricalRecordHeaders(r); return r.cut !== null && result.status === "ok" ? { ...result, result: { ...result.result, eligibleObserverRevision: "0" } } : result; },
+    async readHistoricalRecordBody(r) { bodies++; return store.readHistoricalRecordBody(r); },
+  }));
+  try {
+    const input = ok(await f.store.prepareHistoricalObserver({ ...f.request, limit: 1, maxBytes: BYTES })); assert.ok(input); await commit(f, input, [observed("eligible", input)]);
+    await assert.rejects(() => f.historical.prepareReflector()); assert.equal(bodies, 0);
+  } finally { await f.clean(); }
+});
 
 test("descriptor is captured canonically; exact historical stage inventory is distinct from container/body grants", async () => {
   const f = await fixture();
@@ -217,9 +283,9 @@ test("closure during a body read withholds the late prepared result and disposal
   } finally { release.release(); await f.clean(); }
 });
 
-test("Reflector uses a stable finite cut and incrementally bounded selected pages without source hydration", async () => {
+test("Reflector uses a stable finite cut and a nonempty 64KiB text prefix without skipping the next observation", async () => {
   const cuts: unknown[] = [], bodies: string[] = []; let move: (() => Promise<void>) | undefined;
-  const f = await fixture(43, store => ({ ...store,
+  const f = await fixture(3, store => ({ ...store,
     async readHistoricalSourceHeaders(r) { assert.fail("Reflector must not hydrate source headers"); },
     async readHistoricalEntriesBound(r) { assert.fail("Reflector must not hydrate source bodies"); },
     async prepareHistoricalReflector() { assert.fail("body-lookahead prepare"); },
@@ -228,23 +294,23 @@ test("Reflector uses a stable finite cut and incrementally bounded selected page
   }));
   try {
     const baseline = ok(await f.store.readProjectionState({ databasePath: f.request.databasePath, scope: f.scope }));
-    // Respect the existing 64KiB aggregate text limit per commit while accumulating a >2MiB cut.
-    for (let i = 0; i < 42; i++) {
+    // Each commit fits, but the header page's aggregate text exceeds the stage candidate limit.
+    for (let i = 0; i < 2; i++) {
       const input = ok(await f.store.prepareHistoricalObserver({ ...f.request, limit: 1, maxBytes: BYTES })); assert.ok(input);
       await commit(f, input, [observed(`o-${i}`, input, "x".repeat(60000))]);
     }
     const next = ok(await f.store.prepareHistoricalObserver({ ...f.request, limit: 1, maxBytes: BYTES })); assert.ok(next);
     move = async () => { await commit(f, next, [observed("later", next)]); };
     const first = await f.historical.prepareReflector(); assert.ok(first);
-    assert.equal(first.upperObserverRevision, "42"); assert.equal(first.expectedStageRevision, "0"); assert.equal(first.after, null);
-    assert.ok(first.observations.length < 42); assert.equal(first.limit, first.observations.length);
+    assert.equal(first.upperObserverRevision, "2"); assert.equal(first.expectedStageRevision, "0"); assert.equal(first.after, null);
+    assert.equal(first.observations.length, 1); assert.ok(first.observations.reduce((sum, o) => sum + Buffer.byteLength(o.record.text), 0) <= 65536); assert.equal(first.limit, first.observations.length);
     assert.equal(bodies.length, first.limit + 1, "only the individually authorized nonfitting record is read, then stop");
-    assert.ok(!bodies.includes("later")); assert.deepEqual(cuts.slice(0, 2), [null, { observerRevision: "42", reflectorRevision: "0", reflectedAfter: null }]);
+    assert.ok(!bodies.includes("later")); assert.deepEqual(cuts.slice(0, 2), [null, { observerRevision: "2", reflectorRevision: "0", reflectedAfter: null }]);
     ok(await f.store.commitHistoricalReflector({ databasePath: f.request.databasePath, scope: f.scope, batchId: "reflect-first", input: first, records: [] }));
     bodies.length = 0;
-    const second = await f.historical.prepareReflector(); assert.ok(second); assert.equal(second.expectedStageRevision, "1"); assert.equal(second.upperObserverRevision, "43");
+    const second = await f.historical.prepareReflector(); assert.ok(second); assert.equal(second.expectedStageRevision, "1"); assert.equal(second.upperObserverRevision, "3");
     assert.deepEqual(second.after, first.observations.at(-1)!.header.coordinate); assert.equal(second.observations.at(-1)!.header.id, "later");
-    assert.equal(first.limit + second.limit, 43); assert.equal(bodies.length, second.limit);
+    assert.equal(first.limit + second.limit, 3); assert.equal(second.observations[0].header.id, "o-1", "nonfitting record remains next, not skipped"); assert.equal(bodies.length, second.limit);
     const inventory = manifest(second), stage = f.historical.createStagePolicy(inventory);
     assert.equal((await stage.guard({ action: "model_request", manifest: inventory }, () => true)).status, "allowed"); stage.dispose();
     ok(await f.store.commitHistoricalReflector({ databasePath: f.request.databasePath, scope: f.scope, batchId: "reflect-second", input: second, records: [] }));

@@ -50,7 +50,7 @@ async function seal(f: Awaited<ReturnType<typeof fixture>>) {
 test("actual historical addon routes retain exact source bytes and confirmed commits across reopen/replay/cuts/reset/retirement", async () => {
   const f = await fixture();
   try {
-    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 27); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 14);
+    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 28); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 15);
     assert.equal(ok(await store.readHistoricalImportStatus({ ...f.scoped, importId: "history" })), null);
     // Seed independent accepted delivery and clean-empty ordinary progress, not a historical adoption.
     const s = f.scoped.scope, messagesJson = '[{"role":"user","content":"ordinary"}]';
@@ -77,7 +77,7 @@ test("actual historical addon routes retain exact source bytes and confirmed com
     const prep = { ...f.request, limit: 1, maxBytes: 2097152 };
     const first = nonnull(ok(await store.prepareHistoricalObserver(prep))), observation = observed("observation-0", first);
     const commit = { ...f.scoped, batchId: "observer-0", input: first, dispositions: [{ ordinal: "0", disposition: { kind: "examined" as const } }], records: [observation] };
-    const saved = ok(await store.commitHistoricalObserver(commit)); assert.deepEqual(saved, { stageRevision: "1", cursor: { stage: "observer", nextOrdinal: "1" }, recordIds: [observation.id] });
+    const saved = ok(await store.commitHistoricalObserver(commit)); assert.deepEqual(saved, { stageRevision: "1", cursor: { stage: "observer", nextOrdinal: "1", fragment: null }, recordIds: [observation.id] });
     assert.deepEqual(ok(await loadNativeBinding(addon).runtimeStore.commitHistoricalObserver(commit)), saved);
     assert.deepEqual(await store.commitHistoricalObserver({ ...commit, records: [{ ...observation, text: "changed" }] }), error("BATCH_CONFLICT"));
     const firstHeaders = ok(await store.readHistoricalRecordHeaders({ ...f.request, kind: "observation", cut: null, after: null, limit: 1 }));
@@ -85,7 +85,7 @@ test("actual historical addon routes retain exact source bytes and confirmed com
     assert.deepEqual(ok(await store.readHistoricalRecordBody({ ...f.request, cut: firstHeaders.cut, header: firstHeaders.headers[0] })).record, observation);
     const second = nonnull(ok(await store.prepareHistoricalObserver(prep)));
     const empty = ok(await store.commitHistoricalObserver({ ...f.scoped, batchId: "observer-empty", input: second, dispositions: [{ ordinal: "1", disposition: { kind: "excluded", reason: "generated_summary" } }], records: [] }));
-    assert.deepEqual(empty, { stageRevision: "2", cursor: { stage: "observer", nextOrdinal: "2" }, recordIds: [] });
+    assert.deepEqual(empty, { stageRevision: "2", cursor: { stage: "observer", nextOrdinal: "2", fragment: null }, recordIds: [] });
     const third = nonnull(ok(await store.prepareHistoricalObserver(prep)));
     ok(await store.commitHistoricalObserver({ ...f.scoped, batchId: "observer-2", input: third, dispositions: [{ ordinal: "2", disposition: { kind: "examined" } }], records: [observed("observation-2", third)] }));
     assert.equal(ok(await store.prepareHistoricalObserver(prep)), null);

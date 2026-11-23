@@ -5,6 +5,7 @@ import type { CapturedRequest, Operation, RetireLocatorResult, ResetLocatorResul
 export type { DiscoverScopesRequest, DiscoverScopesResult, DiscoveredScope, ScopeDiscovery, RuntimeStore, ResetLocatorRequest, ResetLocatorResult, ProcessingCheckpoint, ProjectionState, RuntimeScope, NativeSessionLocator, AcquireRequest, RetireLocatorRequest, RetireLocatorResult, RuntimeFailure, ScopedStoreRequest, CaptureRequest, CaptureReadRequest, CapturePageRequest, CapturedTurn, CaptureSaved, CaptureRead, CapturePage, RuntimeResult, RuntimeErrorCode } from "./runtime-store-wire.ts";
 
 export type * from "./historical-store-wire.ts";
+export type * from "./historical-fragment-wire.ts";
 export type * from "./inspection-wire.ts";
 export type * from "./projection-store-wire.ts";
 export { projectionRequestDigest } from "./projection-store-wire.ts";
@@ -46,6 +47,8 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     } catch { return runtimeFailure("INVALID_REPLY"); }
   }
   return {
+    readHistoricalFragmentPlan: input => invoke("read_historical_fragment_plan", input),
+    commitHistoricalObserverFragment: input => invoke("commit_historical_observer_fragment", input),
     beginHistoricalImport: input => invoke("begin_historical_import", input),
     readHistoricalImportStatus: input => invoke("read_historical_import_status", input),
     appendHistoricalEntries: input => invoke("append_historical_entries", input),

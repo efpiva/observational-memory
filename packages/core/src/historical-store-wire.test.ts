@@ -100,12 +100,12 @@ test("historical header/body and Reflector validate payload without inventing or
 
 test("stage commits bind revision, cursor, ordered IDs and examination independently of clean-empty output", () => {
   const commit = { ...scoped, batchId: "batch", input: observer, dispositions: [{ ordinal: "0", disposition: { kind: "examined" as const } }], records: [] };
-  const result = { stageRevision: "1", cursor: { stage: "observer", nextOrdinal: "1" }, recordIds: [] };
+  const result = { stageRevision: "1", cursor: { stage: "observer", nextOrdinal: "1", fragment: null }, recordIds: [] };
   assert.equal(parse("commit_historical_observer", commit, result).status, "ok");
-  for (const r of [{ ...result, stageRevision: "2" }, { ...result, cursor: { stage: "observer", nextOrdinal: "0" } }, { ...result, recordIds: ["invented"] }]) assert.throws(() => parse("commit_historical_observer", commit, r));
+  for (const r of [{ ...result, stageRevision: "2" }, { ...result, cursor: { stage: "observer", nextOrdinal: "0", fragment: null } }, { ...result, recordIds: ["invented"] }]) assert.throws(() => parse("commit_historical_observer", commit, r));
   assert.throws(() => captureRuntimeRequest("commit_historical_observer", { ...commit, dispositions: [{ ordinal: "0", disposition: { kind: "excluded", reason: "generated_summary" } }], records: [record] }));
   assert.equal(parse("commit_historical_reflector", { ...scoped, batchId: "reflect", input: reflector, records: [] }, { stageRevision: "1", cursor: { stage: "reflector", after: header.coordinate }, recordIds: [] }).status, "ok");
-  const zero = { stage: "observer", revision: "0", cursor: { stage: "observer", nextOrdinal: "0" }, lastBatchId: null, lastBatchDigest: null, lastResult: null };
+  const zero = { stage: "observer", revision: "0", cursor: { stage: "observer", nextOrdinal: "0", fragment: null }, lastBatchId: null, lastBatchDigest: null, lastResult: null };
   assert.equal(parse("read_historical_stage_progress", { ...scoped, descriptor, stage: "observer" }, zero).status, "ok");
   const missing = structuredClone(zero); delete (missing as any).lastResult; assert.throws(() => parse("read_historical_stage_progress", { ...scoped, descriptor, stage: "observer" }, missing));
 });
@@ -117,7 +117,7 @@ test("status, finite-cut headers, entry pages and dispositions refuse mismatched
   const pageRequest = { ...requested, startOrdinal: "0" }, page = { descriptor, entries: [entry], nextOrdinal: "1" };
   assert.equal(parse("read_sealed_historical_entries", pageRequest, page).status, "ok");
   for (const r of [{ ...page, nextOrdinal: "0" }, { ...page, entries: [] }, { ...page, descriptor: { ...descriptor, snapshotDigest: "0".repeat(64) } }]) assert.throws(() => parse("read_sealed_historical_entries", pageRequest, r));
-  const ct = { observerRevision: "1", reflectorRevision: "0", reflectedAfter: null }, hr = { ...scoped, descriptor, kind: "observation", cut: ct, after: null, limit: 64 }, hp = { descriptor, kind: "observation", cut: ct, headers: [header], next: header.coordinate };
+  const ct = { observerRevision: "1", reflectorRevision: "0", reflectedAfter: null }, hr = { ...scoped, descriptor, kind: "observation", cut: ct, after: null, limit: 64 }, hp = { descriptor, kind: "observation", cut: ct, eligibleObserverRevision: "1", headers: [header], next: header.coordinate };
   assert.equal(parse("read_historical_record_headers", hr, hp).status, "ok");
   for (const r of [{ ...hp, cut: { ...ct, observerRevision: "2" } }, { ...hp, kind: "reflection" }, { ...hp, next: null }, { ...hp, headers: [header, header] }]) assert.throws(() => parse("read_historical_record_headers", hr, r));
   assert.equal(parse("read_historical_dispositions", { ...scoped, descriptor, startOrdinal: "0", limit: 16 }, [{ ordinal: "0", disposition: { kind: "excluded", reason: "runtime_bookkeeping" } }]).status, "ok");
@@ -176,6 +176,22 @@ test("bound source request snapshots own headers before await and rejects swappe
   assert.doesNotThrow(() => captureRuntimeRequest("read_historical_entries_bound", bound));
   assert.throws(() => captureRuntimeRequest("read_historical_entries_bound", { ...bound, headers: [second, sourceHeader] }));
   assert.throws(() => captureRuntimeRequest("read_historical_entries_bound", { ...bound, headers: [sourceHeader, sourceHeader] }));
+});
+
+test("fragment cursors and eligible header cuts are explicit and lossless, not ordinal-based completion guesses", () => {
+  const req = { ...scoped, descriptor, stage: "observer" as const }, fragment = { manifestDigest: "a".repeat(64), nextFragment: "2" };
+  const cursor = { stage: "observer", nextOrdinal: "0", fragment }, result = { stageRevision: "9007199254740993", cursor, recordIds: [] };
+  const progress = { stage: "observer", revision: result.stageRevision, cursor, lastBatchId: "batch", lastBatchDigest: "b".repeat(64), lastResult: result };
+  assert.equal(parse("read_historical_stage_progress", req, progress).status, "ok");
+  for (const mutate of [(p: any) => { delete p.cursor.fragment; }, (p: any) => { p.cursor.fragment = null; }, (p: any) => { p.cursor.fragment.nextFragment = "0"; }, (p: any) => { p.cursor.fragment.nextFragment = "1024"; }, (p: any) => { p.cursor.nextOrdinal = "1"; }, (p: any) => { p.lastResult.recordIds = ["duplicate", "duplicate"]; }, (p: any) => { p.lastResult.stageRevision = "2"; }]) {
+    const p = structuredClone(progress); mutate(p); assert.throws(() => parse("read_historical_stage_progress", req, p));
+  }
+  const cut = { observerRevision: "9007199254740993", reflectorRevision: "0", reflectedAfter: null }, headersRequest = { ...scoped, descriptor, kind: "observation" as const, cut, after: null, limit: 64 };
+  const page = { descriptor, cut, eligibleObserverRevision: "9007199254740992", kind: "observation", headers: [header], next: header.coordinate };
+  assert.equal(parse("read_historical_record_headers", headersRequest, page).status, "ok");
+  for (const value of [undefined, "9007199254740994", "09007199254740992", 9007199254740992]) assert.throws(() => parse("read_historical_record_headers", headersRequest, { ...page, eligibleObserverRevision: value }));
+  const reflected = { observerRevision: "6", reflectorRevision: "1", reflectedAfter: { stageRevision: "4", appendOrdinal: "0" } };
+  assert.throws(() => parse("read_historical_record_headers", { ...headersRequest, cut: reflected }, { ...page, cut: reflected, eligibleObserverRevision: "3" }));
 });
 
 test("entry, prepared and output budgets are distinct from the 12MiB enclosing wire ceiling", () => {

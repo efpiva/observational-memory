@@ -14,7 +14,7 @@ import type { StageDriverDiagnostic } from "./stage-publication.ts";
 
 const provenance = Object.freeze({ kind: "historical_snapshot", acceptance: "acceptance_unknown" } as const);
 function confirmed(result: HistoricalCommitResult, input: HistoricalObserverInput | HistoricalReflectorInput, records: readonly MemoryRecord[]): boolean {
-  const cursor = "entries" in input ? { stage: "observer", nextOrdinal: input.endOrdinal }
+  const cursor = "entries" in input ? { stage: "observer", nextOrdinal: input.endOrdinal, fragment: null }
     : { stage: "reflector", after: input.observations.at(-1)!.header.coordinate };
   return result.stageRevision === (BigInt(input.expectedStageRevision) + 1n).toString()
     && equal(result.cursor, cursor) && equal(result.recordIds, records.map(r => r.id));

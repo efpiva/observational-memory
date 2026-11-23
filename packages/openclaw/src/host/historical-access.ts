@@ -70,7 +70,7 @@ export function createHistoricalScopeAccess(value: HistoricalDescriptor, deps: H
       prepared = null;
       const progressArgs = { ...request, stage: "observer" as const };
       const progress = await guard("historical_source", container, () => read<HistoricalStageProgress>("read_historical_stage_progress", progressArgs, () => deps.store.readHistoricalStageProgress(progressArgs)));
-      if (progress.cursor.stage !== "observer") return refuse();
+      if (progress.cursor.stage !== "observer" || progress.cursor.fragment !== null) return refuse();
       const startOrdinal = progress.cursor.nextOrdinal;
       if (startOrdinal === descriptor.expectedEventCount) return null;
       const headerArgs = { ...request, startOrdinal, limit: 16, maxBytes: BYTES };
@@ -90,15 +90,23 @@ export function createHistoricalScopeAccess(value: HistoricalDescriptor, deps: H
       const cut = first.cut;
       const headerArgs = { ...request, kind: "observation" as const, cut, after: cut.reflectedAfter, limit: 64 };
       const page = await guard("historical_record", container, () => read<HistoricalHeaderPage>("read_historical_record_headers", headerArgs, () => deps.store.readHistoricalRecordHeaders(headerArgs)));
+      if (page.eligibleObserverRevision !== first.eligibleObserverRevision) return refuse();
       if (!page.headers.length) return null;
       const observations: HistoricalRecord[] = [];
       let input: HistoricalReflectorInput | undefined;
+      let textBytes = 0;
       for (const header of page.headers) {
+        if (BigInt(header.coordinate.stageRevision) > BigInt(page.eligibleObserverRevision)) break;
         const manifest = deps.manifest([...container, { kind: "observation", id: header.id, scope: deps.bound, contentDigest: header.payloadDigest, classification: nc }]);
         const bodyArgs = { ...request, cut, header };
         const body = await guard("historical_record", manifest, () => read<HistoricalRecord>("read_historical_record_body", bodyArgs, () => deps.store.readHistoricalRecordBody(bodyArgs)));
         // Headers intentionally contain no labels. Never lower a body's saved labels.
         if (body.record.metadata.admittedClassification.kind !== "not_configured" || body.record.metadata.proposedClassification.kind !== "not_configured") return refuse();
+        const addedTextBytes = Buffer.byteLength(body.record.text);
+        if (textBytes + addedTextBytes > 65536) {
+          if (!observations.length) return refuse();
+          break;
+        }
         try {
           input = historicalReflectorInput({ descriptor, expectedStageRevision: cut.reflectorRevision, after: cut.reflectedAfter,
             upperObserverRevision: cut.observerRevision, observations: [...observations, body], limit: observations.length + 1, maxBytes: BYTES }, deps.scope);
@@ -107,9 +115,9 @@ export function createHistoricalScopeAccess(value: HistoricalDescriptor, deps: H
           if (!observations.length) return refuse();
           break;
         }
-        observations.push(body);
+        observations.push(body); textBytes += addedTextBytes;
       }
-      if (!input) return refuse();
+      if (!input) return null;
       deps.live(); prepared = deps.manifest(input.observations.flatMap(o => recordManifest(o))); return input;
     }),
     createStagePolicy(value: InputManifest) {

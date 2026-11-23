@@ -1,4 +1,7 @@
 import { fileURLToPath } from "node:url";
+import { planHistoricalFragments, renderHistoricalFragment } from "./historical-fragment.ts";
+import type { PlanHistoricalFragmentsRequest, RenderHistoricalFragmentRequest, HistoricalFragmentResult, HistoricalFragmentPlan, HistoricalRenderedFragment } from "./historical-fragment.ts";
+export type * from "./historical-fragment.ts";
 import { currentNativeTarget } from "./native-platform.ts";
 import { createRequire } from "node:module";
 import { prepareMaintenanceCandidate } from "./maintenance-candidate.ts";
@@ -40,7 +43,8 @@ export type { AdmissionReadRequest, AdmissionReadResult, AdmissionDescriptor, Ad
 
 /** Development shape only. No authorization, native ACK or runnable work. */
 export interface BindingInfo {
-  apiVersion: 27;
+  apiVersion: 28;
+  historicalFragmentWireVersion: 1;
   memoryViewWireVersion: 1;
   runtimeStoreWireVersion: 2;
   workWireVersion: 1;
@@ -48,7 +52,7 @@ export interface BindingInfo {
   sourceWireVersion: 1;
   jsonWireVersion: 1;
   coreVersion: string;
-  storeSchemaVersion: 14;
+  storeSchemaVersion: 15;
   admissionWireVersion: 1;
   recordingWireVersion: 1;
 }
@@ -56,6 +60,8 @@ export interface NativeBinding {
   readonly runtimeStore: RuntimeStore;
   getBindingInfo(): BindingInfo;
   createWorkCoordinator(maxWorkers?: number): CreateWorkCoordinatorResult;
+  planHistoricalFragments(request: PlanHistoricalFragmentsRequest): Promise<HistoricalFragmentResult<HistoricalFragmentPlan>>;
+  renderHistoricalFragment(request: RenderHistoricalFragmentRequest): Promise<HistoricalFragmentResult<HistoricalRenderedFragment>>;
   inspectJson(request: JsonInspectRequest): Promise<JsonInspectResult>;
   prepareSourceFields(request: SourcePrepareRequest): Promise<SourcePrepareResult>;
   prepareStageCandidate(request: StageCandidateRequest): Promise<StageCandidateResult>;
@@ -71,11 +77,11 @@ export interface NativeBinding {
 const require = createRequire(import.meta.url);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 function bindingInfo(value: unknown): BindingInfo {
-  const info = plainData(value, ["apiVersion", "coreVersion", "storeSchemaVersion", "admissionWireVersion", "recordingWireVersion", "jsonWireVersion", "sourceWireVersion", "stageWireVersion", "runtimeStoreWireVersion", "workWireVersion", "memoryViewWireVersion"]);
-  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 27 || info.runtimeStoreWireVersion !== 2 || info.stageWireVersion !== 1 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 14 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
+  const info = plainData(value, ["apiVersion", "historicalFragmentWireVersion", "coreVersion", "storeSchemaVersion", "admissionWireVersion", "recordingWireVersion", "jsonWireVersion", "sourceWireVersion", "stageWireVersion", "runtimeStoreWireVersion", "workWireVersion", "memoryViewWireVersion"]);
+  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 28 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 2 || info.stageWireVersion !== 1 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 15 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
     || typeof info.coreVersion !== "string" || info.coreVersion.length > 256
     || info.coreVersion.trim() !== info.coreVersion || !semver.test(info.coreVersion)) throw new Error("INCOMPATIBLE_BINDING");
-  return { apiVersion: 27, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 2, stageWireVersion: 1, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 14, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+  return { apiVersion: 28, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 2, stageWireVersion: 1, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 15, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 }
 
 /** Load only the explicit development addon. Never builds/downloads or falls back. */
@@ -85,6 +91,7 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
   let read: (request: string) => unknown;
   let create: (request: string) => unknown;
   let inspect: (request: string) => unknown;
+  let fragment: (request: string) => unknown;
   let prepare: (request: string) => unknown;
   let stage: (request: string) => unknown;
   let memoryView: (request: string) => unknown;
@@ -97,6 +104,9 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
     const admission = Object.getOwnPropertyDescriptor(addon, "readAdmission");
     const recorder = Object.getOwnPropertyDescriptor(addon, "createRecorder");
     const json = Object.getOwnPropertyDescriptor(addon, "inspectJson");
+    const fragments = Object.getOwnPropertyDescriptor(addon, "historicalFragmentCommand");
+    if (typeof fragments?.value !== "function") throw new Error();
+    fragment = fragments.value.bind(addon);
     const source = Object.getOwnPropertyDescriptor(addon, "prepareSourceFields");
     const candidate = Object.getOwnPropertyDescriptor(addon, "prepareStageCandidate");
     const memory = Object.getOwnPropertyDescriptor(addon, "prepareMemoryView");
@@ -127,6 +137,8 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
     createWorkCoordinator(maxWorkers) { return createWorkCoordinator(work, maxWorkers); },
     createRecorder(input) { return createRecorder(create, input); },
     createMaintenanceRecorder(input) { return createMaintenanceRecorder(create, input); },
+    planHistoricalFragments(input) { return planHistoricalFragments(fragment, input); },
+    renderHistoricalFragment(input) { return renderHistoricalFragment(fragment, input); },
     inspectJson(input) { return inspectJson(inspect, input); },
     prepareSourceFields(input) { return prepareSourceFields(prepare, input); },
     prepareStageCandidate(input) { return prepareStageCandidate(stage, input); },

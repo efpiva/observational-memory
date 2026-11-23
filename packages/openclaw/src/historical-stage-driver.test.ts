@@ -37,7 +37,7 @@ test("historical source -> production workers/recorder -> independent checkpoint
     const reflectorRequest = h.requests[1]; assert.equal(reflectorRequest.stage, "reflector"); if (reflectorRequest.stage !== "reflector") assert.fail();
     assert.equal(reflectorRequest.observations[0].contentDigest, o.header.payloadDigest);
     assert.deepEqual(reflectorRequest.observations[0].sourceTime, o.record.metadata.sourceTime);
-    assert.deepEqual((await h.progress("observer")).cursor, { stage: "observer", nextOrdinal: "2" });
+    assert.deepEqual((await h.progress("observer")).cursor, { stage: "observer", nextOrdinal: "2", fragment: null });
     assert.deepEqual((await h.progress("reflector")).cursor, { stage: "reflector", after: o.header.coordinate });
     for (const stage of ["observer", "reflector"] as const) {
       const p = await h.progress(stage); assert.equal(p.revision, "1"); assert.match(p.lastBatchId!, /^[a-f0-9-]{36}$/);
@@ -70,7 +70,7 @@ test("historical header and notices use normal clean-empty examination over the 
     assert.deepEqual(request.sources.map(s => s.fields.capturedJson), raws);
     assert.deepEqual(request.sources.map(s => s.source), input.entries.map(e => e.source));
     assert.ok(request.sources.every(s => s.fields.excludedPaths.length === 0));
-    assert.deepEqual((await h.progress("observer")).cursor, { stage: "observer", nextOrdinal: "4" });
+    assert.deepEqual((await h.progress("observer")).cursor, { stage: "observer", nextOrdinal: "4", fragment: null });
     assert.equal((await h.progress("observer")).revision, "1");
     assert.deepEqual((await h.progress("observer")).lastResult?.recordIds, []);
     assert.deepEqual(await h.dispositions(), input.entries.map(e => ({ ordinal: e.ordinal, disposition: { kind: "examined" } })));
@@ -125,7 +125,7 @@ test("one Observer page and one Reflector page per pass; reopen advances only pe
     const before = await h.ordinary();
     for (const end of ["16", "32", "33"]) {
       assert.equal(await h.driver(h.context()), "yield");
-      assert.deepEqual((await h.progress("observer")).cursor, { stage: "observer", nextOrdinal: end }); h.finish("yield");
+      assert.deepEqual((await h.progress("observer")).cursor, { stage: "observer", nextOrdinal: end, fragment: null }); h.finish("yield");
     }
     assert.deepEqual(h.requests.filter(r => r.stage === "observer").map(r => r.sources.length), [16, 16, 1]);
     assert.deepEqual(h.calls, ["observer", "reflector", "observer", "reflector", "observer", "reflector"]);
@@ -208,7 +208,7 @@ for (const kind of ["revision", "cursor", "ids", "lost"] as const) test(`histori
     if (kind === "lost") throw Error("synthetic lost reply");
     assert.equal(reply.status, "ok"); if (reply.status !== "ok") return reply;
     return { ...reply, result: { ...reply.result, ...(kind === "revision" ? { stageRevision: "2" }
-      : kind === "cursor" ? { cursor: { stage: "observer" as const, nextOrdinal: "1" } } : { recordIds: [] }) } };
+      : kind === "cursor" ? { cursor: { stage: "observer" as const, nextOrdinal: "1", fragment: null } } : { recordIds: [] }) } };
   } }) });
   try {
     assert.equal(await h.driver(h.context()), "failed"); assert.equal(commits, 1); assert.deepEqual(h.calls, ["observer"]);

@@ -1,4 +1,6 @@
 import { isAbsolute } from "node:path";
+import type { HistoricalFragmentPlan } from "./historical-fragment-wire.ts";
+import type { HistoricalFragmentPlanRequest, CommitHistoricalObserverFragmentRequest } from "./historical-store-wire.ts";
 import { HISTORICAL_OPERATIONS, captureHistoricalCommand, historicalRequestFields, validateHistoricalReply } from "./historical-store-wire.ts";
 import type { HistoricalOperation, HistoricalReply, HistoricalDescriptorRequest, HistoricalStatusRequest, AppendHistoricalEntriesRequest, HistoricalEntriesRequest, HistoricalProgressRequest, PrepareHistoricalRequest, CommitHistoricalObserverRequest, CommitHistoricalReflectorRequest, HistoricalHeadersRequest, HistoricalBodyRequest, HistoricalDispositionsRequest, HistoricalEntriesBoundRequest, HistoricalSourceHeaderPage, HistoricalIntakeResult, HistoricalImportStatus, HistoricalEntryPage, HistoricalStageProgress, HistoricalObserverInput, HistoricalReflectorInput, HistoricalCommitResult, HistoricalHeaderPage, HistoricalRecord, HistoricalEntryDisposition } from "./historical-store-wire.ts";
 import { inspection } from "./inspection-wire.ts";
@@ -56,6 +58,8 @@ export type RetireLocatorResult = { wireVersion: 2; status: "ok"; locator: Nativ
 export type ResetLocatorResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
 export interface RuntimeStore {
   /** Isolated historical persistence only. No implicit acquisition or source hydration. */
+  readHistoricalFragmentPlan(input: HistoricalFragmentPlanRequest): Promise<RuntimeResult<HistoricalFragmentPlan | null>>;
+  commitHistoricalObserverFragment(input: CommitHistoricalObserverFragmentRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
   beginHistoricalImport(input: HistoricalDescriptorRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
   readHistoricalImportStatus(input: HistoricalStatusRequest): Promise<RuntimeResult<HistoricalImportStatus | null>>;
   appendHistoricalEntries(input: AppendHistoricalEntriesRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
