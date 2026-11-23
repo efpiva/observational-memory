@@ -6,6 +6,7 @@ import type { ExcludedPaths, SourceFields } from "@efpiva/observational-memory/s
 import { ACCEPTED_MESSAGE_PROFILE, normalizeAcceptedMessage, normalizeSourceContent } from "./source-content.ts";
 import type { AcceptedMessageEnvelope, SourceContentResult } from "./source-content.ts";
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
+import { historicalMetadata } from "./historical-metadata.ts";
 import { historicalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
@@ -43,7 +44,7 @@ function selected(selectionProfile: SelectionProfile, sources: SourceFields[]): 
 /** Both representations share the same pinned field accounting, but different
  * root paths and identities. Original captured bytes remain untouched. */
 function messageFields(sourceId: string, capturedJson: string, role: AcceptedMessageEnvelope["role"],
-  message: Record<string, unknown>, base: JsonPath, entry?: Record<string, unknown>): SourceFields {
+  message: Record<string, unknown>, base: JsonPath, entry?: Record<string, unknown>, historical = false): SourceFields {
   const objectPaths: JsonPath[] = entry ? [[], base] : [[]];
   const valuePaths: JsonPath[] = []; const excludedPaths: JsonPath[] = [];
   function select(o: Record<string, unknown>, path: JsonPath, keep: readonly string[], exclude: readonly string[], containers: readonly string[] = []) {
@@ -67,7 +68,9 @@ function messageFields(sourceId: string, capturedJson: string, role: AcceptedMes
     select(provenance, path, ["kind"], []);
   }
   if (Object.hasOwn(message, "idempotencyKey")) identifier(message.idempotencyKey);
-  if (Object.hasOwn(message, "__openclaw")) {
+  if (historical && Object.hasOwn(message, "__openclaw")) {
+    historicalMetadata(message.__openclaw, role, [...base, "__openclaw"], objectPaths, valuePaths);
+  } else if (Object.hasOwn(message, "__openclaw")) {
     const metadata = message.__openclaw, path = [...base, "__openclaw"];
     if (!object(metadata)) throw "UNRESOLVED_SOURCE";
     objectPaths.push(path);
@@ -183,8 +186,13 @@ export async function selectHistoricalBatchFields(binding: PreparationBinding, r
       // Refuse explicit undefined-like/unknown navigation fields as well; only
       // absence qualifies this initial historical profile.
       if (Object.hasOwn(entry, "appendMode") || Object.hasOwn(entry, "supersedesEntryId")) return refuse("UNRESOLVED_SOURCE");
-      sources.push(messageFields(capture.source.entryId, capture.rawJson, envelope.role,
-        entry.message as Record<string, unknown>, ["message"], entry));
+      const source = messageFields(capture.source.entryId, capture.rawJson, envelope.role,
+        entry.message as Record<string, unknown>, ["message"], entry, true);
+      // Inspect every selected container in the original bytes before returning
+      // paths. JSON.parse must not erase duplicate decoded metadata keys.
+      const checked = await binding.inspectJson({ capturedJson: capture.rawJson, objectPaths: source.objectPaths, valuePaths: [] });
+      if (checked.status !== "ok") return refuse(checked.code);
+      sources.push(source);
     }
     return selected(HISTORICAL_SELECTION_PROFILE, sources);
   } catch (code) { return selectionFailure(code); }
