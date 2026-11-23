@@ -6,7 +6,7 @@ import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import type { HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import { coreScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
-import { HISTORICAL_SELECTION_PROFILE, selectHistoricalBatchFields, selectAcceptedBatchFields, selectSourceBatchFields } from "./source-prepare.ts";
+import { HISTORICAL_SELECTION_PROFILE, selectHistoricalEntryFields, selectHistoricalBatchFields, selectAcceptedBatchFields, selectSourceBatchFields } from "./source-prepare.ts";
 import { ACCEPTED_MESSAGE_PROFILE } from "./source-content.ts";
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
 const binding = loadNativeBinding(fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url)));
@@ -58,6 +58,17 @@ test("historical selector retains exact raw bytes, derived IDs, selected timesta
   assert.ok(!prepared.body.includes("SECRET")); assert.ok(!prepared.body.includes("accepted:"));
   assert.equal("acceptance" in selected, false); assert.equal("dispositions" in selected, false);
 });
+test("single-entry selection is progress-independent without relaxing truthful whole-input validation", async () => {
+  const i = input(), batch = await select(i); assert.equal(batch.status, "selected_fields"); if (batch.status !== "selected_fields") assert.fail();
+  const one = await selectHistoricalEntryFields(binding, { scope, descriptor: i.descriptor, entry: i.entries[0] });
+  assert.equal(one.status, "selected_fields"); if (one.status !== "selected_fields") assert.fail();
+  assert.deepEqual(one.sources, batch.sources.slice(0, 1));
+  assert.equal((await select({ ...i, expectedStageRevision: "1" })).status, "refused", "ordinal zero cannot fabricate a positive whole revision");
+  for (const entry of [{ ...i.entries[0], ordinal: "1" }, { ...i.entries[0], source: { ...i.entries[0].source, contentDigest: "b".repeat(64) } }]) {
+    assert.equal((await selectHistoricalEntryFields(binding, { scope, descriptor: i.descriptor, entry })).status, "refused");
+  }
+});
+
 test("descriptor-bound historical idempotency keys preserve raw spelling and no-key evidence for every message role", async () => {
   const raws = [
     event("u", { role: "user", content: "statement" }),

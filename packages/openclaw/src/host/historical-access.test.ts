@@ -321,6 +321,48 @@ test("Reflector uses a stable finite cut and a nonempty 64KiB text prefix withou
   } finally { await f.clean(); }
 });
 
+test("fragment integrity permission remains parent-bound and old policy captures its own prepared tuple", async () => {
+  const f = await fixture(2, s => s, "openclaw-2026.11.5/session-v3", "x".repeat(135000));
+  try {
+    const binding = loadNativeBinding(fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url)));
+    const bound = manifest((await f.historical.prepareObserver())!)[0].scope;
+    const headers = ok(await f.store.readHistoricalSourceHeaders({ ...f.request, startOrdinal: "0", limit: 2, maxBytes: BYTES })).headers;
+    let deniedId: string | undefined, bodies = 0;
+    const access = createHistoricalScopeAccess(f.descriptor, { scope: f.scope, bound, databasePath: f.request.databasePath,
+      store: { ...f.store, async readHistoricalEntriesBound(r) { bodies++; return f.store.readHistoricalEntriesBound(r); } },
+      live() { assert.equal(f.access.signal.aborted, false); }, current: async () => {}, supervise: op => op(),
+      manifest: input => Object.freeze(structuredClone(input)),
+      boundary(_mode, inventory, check) {
+        const made = createPolicyBoundary(bound, { apiVersion: 2,
+          async resolvePolicyContext() { await check(); return { scope: bound, policyRevision: "fixture", classificationMode: "not_configured", trustedCaller: "fixture" }; },
+          async authorizeAccess({ request }: any) { await check(); return { status: JSON.stringify(request.manifest) === JSON.stringify(inventory) && !inventory.some(m => m.id === deniedId) ? "allowed" : "denied" }; },
+          attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} });
+        assert.equal(made.status, "allowed"); if (made.status !== "allowed") assert.fail(); return made.value;
+      } });
+    deniedId = headers[0].source.entryId;
+    await assert.rejects(() => access.prepareObserverWork(binding)); assert.equal(bodies, 0, "metadata cannot authorize parent body");
+    deniedId = undefined;
+    const whole = await access.prepareObserverWork(binding); assert.ok(whole); assert.equal(whole.kind, "whole"); if (whole.kind !== "whole") assert.fail();
+    const wholeInventory = manifest(whole.input), old = access.createStagePolicy(wholeInventory);
+    await commit(f, whole.input);
+    const fragment = await access.prepareObserverWork(binding); assert.ok(fragment); assert.equal(fragment.kind, "fragment");
+    const inventory = fragment.sources.map(s => ({ kind: "source" as const, id: s.source.entryId, scope: s.scope, contentDigest: s.source.contentDigest, classification: nc }));
+    const stage = access.createStagePolicy(inventory);
+    deniedId = headers[1].source.entryId;
+    for (const action of ["model_request", "commit"] as const) {
+      let effects = 0;
+      assert.notEqual((await stage.guard({ action, manifest: inventory }, () => { effects++; })).status, "allowed"); assert.equal(effects, 0);
+      assert.equal((await old.guard({ action, manifest: wholeInventory }, () => true)).status, "allowed", "later fragment preparation cannot replace old parent tuple");
+    }
+    deniedId = headers[0].source.entryId;
+    assert.notEqual((await old.guard({ action: "model_request", manifest: wholeInventory }, () => assert.fail())).status, "allowed");
+    assert.equal((await stage.guard({ action: "model_request", manifest: inventory }, () => true)).status, "allowed");
+    deniedId = "historical-import:history";
+    assert.notEqual((await stage.guard({ action: "commit", manifest: inventory }, () => assert.fail())).status, "allowed");
+    stage.dispose(); old.dispose();
+  } finally { await f.clean(); }
+});
+
 test("saved historical labels refuse rather than downgrade and raw source corruption is not hydrated for Reflector", async () => {
   const f = await fixture();
   try {

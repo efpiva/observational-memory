@@ -156,14 +156,21 @@ test("descriptor snapshot and all nine dispatch/access scope dimensions refuse b
   } finally { await h.close(); }
 });
 
-for (const kind of ["unknown", "non-message", "oversized"] as const) test(`unsupported ${kind} refuses whole page without dispositions/model`, async () => {
+for (const kind of ["unknown", "non-message", "oversized"] as const) test(kind === "oversized" ? "supported near-2MiB text prepares one fragment without whole-event disposition" : `unsupported ${kind} refuses whole page without dispositions/model`, async () => {
   const entries = [{ rawJson: JSON.stringify(kind === "non-message" ? { type: "custom", id: "native-0", parentId: null, data: "unsupported" }
     : { type: "message", id: "native-0", parentId: null, message: { role: "user", content: kind === "oversized" ? "x".repeat(2 * 1024 * 1024 - 200) : "unknown", ...(kind === "unknown" ? { opaque: true } : {}) } }),
     native: { entryId: "native-0", parentEntryId: null, timestamp: { kind: "unknown" } as const } }];
   const h = await historicalFixture({ entries });
   try {
-    assert.equal(await h.driver(h.context()), "failed"); assert.deepEqual(h.calls, []);
-    assert.equal((await h.progress("observer")).revision, "0"); assert.deepEqual(await h.dispositions(), []);
+    if (kind === "oversized") {
+      assert.equal(await h.driver(h.context()), "yield"); assert.deepEqual(h.calls, ["observer"]);
+      const p = await h.progress("observer"); assert.equal(p.revision, "1"); assert.equal(p.cursor.stage, "observer");
+      if (p.cursor.stage !== "observer") assert.fail(); assert.equal(p.cursor.nextOrdinal, "0"); assert.equal(p.cursor.fragment?.nextFragment, "1");
+    } else {
+      assert.equal(await h.driver(h.context()), "failed"); assert.deepEqual(h.calls, []);
+      assert.equal((await h.progress("observer")).revision, "0");
+    }
+    assert.deepEqual(await h.dispositions(), []);
   } finally { await h.close(); }
 });
 

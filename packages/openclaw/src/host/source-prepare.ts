@@ -11,8 +11,8 @@ import { historicalAuxiliary } from "./historical-auxiliary.ts";
 import { HISTORICAL_ASSISTANT_CONTAINERS, historicalOuterMetadata } from "./historical-delivery.ts";
 import { supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
 export { HISTORICAL_RETAINED_SOURCE_FORMAT } from "./historical-source-profile.ts";
-import { historicalObserverInput } from "@efpiva/observational-memory/historical-source-input";
-import type { HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
+import { historicalDescriptor, historicalEntry, historicalObserverInput } from "@efpiva/observational-memory/historical-source-input";
+import type { HistoricalDescriptor, HistoricalEntry, HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 export const SOURCE_SELECTION_PROFILE = "openclaw-2026.11.5/source-fields-v5";
@@ -178,10 +178,24 @@ export async function selectHistoricalBatchFields(binding: PreparationBinding, r
     input = historicalObserverInput(r.input, runtimeScope(r.scope));
     if (!supportedHistoricalSourceFormat(input.descriptor.sourceFormat)) return refuse("INVALID_REQUEST");
   } catch { return refuse("INVALID_REQUEST"); }
+  return selectHistoricalEntries(binding, input.descriptor, input.entries);
+}
+/** Progress-independent single-entry selection uses the same descriptor and entry codecs. */
+export async function selectHistoricalEntryFields(binding: PreparationBinding, request: {
+  readonly scope: RuntimeScope; readonly descriptor: HistoricalDescriptor; readonly entry: HistoricalEntry;
+}): Promise<SourceSelectionResult> {
+  try {
+    const r = plainData(request, ["scope", "descriptor", "entry"]), scope = runtimeScope(r.scope);
+    const descriptor = historicalDescriptor(r.descriptor, scope);
+    if (!supportedHistoricalSourceFormat(descriptor.sourceFormat)) return refuse("INVALID_REQUEST");
+    return await selectHistoricalEntries(binding, descriptor, [historicalEntry(r.entry, descriptor)]);
+  } catch { return refuse("INVALID_REQUEST"); }
+}
+async function selectHistoricalEntries(binding: PreparationBinding, descriptor: HistoricalDescriptor, entries: readonly HistoricalEntry[]): Promise<SourceSelectionResult> {
   try {
     const sources: SourceFields[] = [];
-    for (const capture of input.entries) {
-      let source = historicalAuxiliary(capture, input.descriptor.sourceFormat);
+    for (const capture of entries) {
+      let source = historicalAuxiliary(capture, descriptor.sourceFormat);
       if (!source) {
         const normalized = await normalizeSourceContent(binding, SOURCE_EVENT_PROFILE, capture.rawJson);
         if (normalized.status !== "normalized_subset") return normalized;
