@@ -332,8 +332,8 @@ test("actual addon drafts enter policy admission with an independent complete sy
   const low: Classification = { kind: "classified", catalogId: "fixture", labelIds: ["low"], basis: "inherited", explanation: "Model claim, not authority" };
   const high: Classification = { kind: "classified", catalogId: "fixture", labelIds: ["high"], basis: "mixed", explanation: "Trusted synthetic conservative result" };
   let observed: InputManifest | undefined;
-  const host: PolicyHost = { apiVersion: 2, resolvePolicyContext: () => context, authorizeAccess: () => ({ status: "allowed" }), attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
-  const factory: PolicyFactory = { apiVersion: 2, create: () => ({ apiVersion: 2, authorizeAccess: () => ({ status: "allowed" }), authorizeExposure: () => ({ status: "denied" }), authorizeStorage: () => ({ status: "denied" }), admitClassification(_c, request) {
+  const host: PolicyHost = { apiVersion: 3, resolvePolicyContext: () => context, authorizeAccess: () => ({ status: "allowed" }), attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  const factory: PolicyFactory = { apiVersion: 3, create: () => ({ apiVersion: 3, authorizeAccess: () => ({ status: "allowed" }), authorizeExposure: () => ({ status: "denied" }), authorizeStorage: () => ({ status: "denied" }), admitClassification(_c, request) {
     observed = request.manifest;
     const hasHigh = request.manifest.some(item => item.classification.kind === "classified" && item.classification.labelIds.includes("high"));
     return { status: "allowed", value: request.proposed.kind === "not_configured" ? nc : hasHigh ? high : low };

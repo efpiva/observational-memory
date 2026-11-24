@@ -41,6 +41,9 @@ import type { HeaderSearchRequest, HeaderSearchResult, IndexDocument, IndexPageR
 import { createHistoricalScopeAccess } from "./historical-access.ts";
 import type { HistoricalScopeAccess } from "./historical-access.ts";
 import type { HistoricalDescriptor } from "@efpiva/observational-memory/runtime-store";
+import { intakeSessionHistory } from "./session-history-intake.ts";
+import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
+import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
 
 /** Complete protected evidence at one captured cut, not freshness or model delivery. */
 export interface ProtectedMemoryAccounting {
@@ -92,6 +95,8 @@ export interface SessionAccess {
   readonly signal: AbortSignal;
   discoverScopes(): Promise<readonly Readonly<RuntimeScope>[]>;
   forScope(scope: RuntimeScope): SessionScopeAccess;
+  /** Trusted background-only intake. No body return, stage execution or public route. */
+  intakeHistory?(scope: RuntimeScope): Promise<SessionHistoryIntakeResult>;
   /** Foreground-only metadata grant. No body read, stage or store capability. */
   forInspectionScope(scope: RuntimeScope): SessionInspectionAccess;
   /** Present only on callback-owned projection attachments. Ordinary forScope refuses there. */
@@ -106,6 +111,8 @@ export interface SessionAccessOptions {
   loadMemoryView?(): Promise<Pick<NativeBinding, "renderCurrentMemory" | "selectMemoryOrientation">>;
   /** Trusted foreground public-reader seam. Default imports only the public facade. */
   loadProjectionSdk?(): Promise<ProjectionSdk>;
+  /** Trusted background public-reader seam. Never operator/model configuration. */
+  loadHistoryIntakeModule?: HistoryIntakeModuleLoader;
   /** Actor-only live native authority. Background stages intentionally omit it. */
   assertActorInvocationCurrent?: () => void;
   /** Projection-only live callback authority. Mutually exclusive with actor mode. */
@@ -130,7 +137,8 @@ function ownedManifest(input: InputManifest, bound: PolicyScope, allowEmptyInven
   return Object.freeze(result);
 }
 
-/** Attach read-only to an existing archive. No acquisition, identity publication or body read. */
+/** Attachment itself only reopens an existing archive. No acquisition, identity
+ * publication or body read. Opt-in intake is a separate background-only operation. */
 export async function createSessionAccess(activation: SessionActivation, options: SessionAccessOptions): Promise<SessionAttachment> {
   if (options.assertActorInvocationCurrent && options.assertProjectionInvocationCurrent) return refuse();
   // Own all activation data before loading SDK/storage or awaiting the host.
@@ -234,7 +242,7 @@ export async function createSessionAccess(activation: SessionActivation, options
         const context: PolicyContext = Object.freeze({ scope: bound, policyRevision: env.revision, classificationMode: "not_configured", trustedCaller: PLUGIN_ID });
         async function authorized() { await checkpoint(scope!); if (mode === "projection" || mode === "projection_commit") await projection!.check(); if (historical) await historical(); live(); }
         const hostPolicy: PolicyHost = {
-          apiVersion: 2,
+          apiVersion: 3,
           async resolvePolicyContext() { await authorized(); return context; },
           async authorizeAccess(binding) {
             await authorized();
@@ -880,6 +888,30 @@ export async function createSessionAccess(activation: SessionActivation, options
     }
     const binding: SessionAccess = Object.freeze({ locator, identity, signal: controller.signal,
       discoverScopes: () => supervise(discoverScopes),
+      ...(!foregroundCurrent && options.config.backfill.enabled ? {
+        intakeHistory(value: RuntimeScope) {
+          live(); env.configured();
+          const captured = Object.freeze(runtimeScope(value)), scope = catalog.get(JSON.stringify(captured));
+          if (!scope) return refuse();
+          return supervise(() => intakeSessionHistory({ scope, locator, identity, store, revision: env.revision,
+            live() { live(); env.configured(); },
+            async current() {
+              await current();
+              const configured = env.configured(), logicalStore = env.configuredStore(configured, agentId);
+              const latest = await host.getSessionEntryAsync({ agentId, storePath: logicalStore,
+                sessionKey: active.sessionKey, readConsistency: "latest" });
+              env.configured(); live();
+              if (!latest || own(latest, "sessionId") !== active.sessionId) return refuse();
+              const placement = await env.placement(sdk, agentId, identity.nativeStoreId);
+              env.configured(); live();
+              if (env.configuredStore(env.configured(), agentId) !== logicalStore) return refuse();
+              return Object.freeze({ storePath: logicalStore, placement });
+            },
+            subscribe(invalidate) { invalidators.add(invalidate); return () => { invalidators.delete(invalidate); }; },
+            loadModule: options.loadHistoryIntakeModule,
+          }));
+        },
+      } : {}),
       forScope(value: RuntimeScope) { if (projectionCurrent) return refuse(); return scopeAccess(value) as SessionScopeAccess; },
       forInspectionScope(value: RuntimeScope) { return scopeAccess(value, true) as SessionInspectionAccess; },
       ...(projectionCurrent ? { forProjectionScope: (value: RuntimeScope) => scopeAccess(value) as ProjectionScopeAccess } : {}), close, dispose });

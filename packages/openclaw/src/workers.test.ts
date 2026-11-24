@@ -75,7 +75,7 @@ function fixture(opts: { native?: (p: NativeStageParams, tools: NativeStageTool[
   let context: PolicyContext = { scope, policyRevision: "synthetic-revision", classificationMode: "not_configured", trustedCaller: "synthetic-worker-tests" };
   let deny = false;
   const manifests: InputManifest[] = [];
-  const host: PolicyHost = { apiVersion: 2, resolvePolicyContext: () => context, authorizeAccess(req) { manifests.push(req.request.manifest); return { status: deny ? "denied" : "allowed" }; }, subscribeInvalidation: () => () => {}, resolveStorage: () => ({ status: "denied" }), attachExposure: () => ({ status: "denied" }) };
+  const host: PolicyHost = { apiVersion: 3, resolvePolicyContext: () => context, authorizeAccess(req) { manifests.push(req.request.manifest); return { status: deny ? "denied" : "allowed" }; }, subscribeInvalidation: () => () => {}, resolveStorage: () => ({ status: "denied" }), attachExposure: () => ({ status: "denied" }) };
   const selected = createPolicyBoundary(scope, host); assert.equal(selected.status, "allowed"); if (selected.status !== "allowed") assert.fail();
   const calls: NativeStageParams[] = [];
   const runner = createNativeStageWorkers({ config: parsed.config, binding: opts.binding ?? binding, signal: stopping.signal, environment, timeoutMs: opts.timeoutMs,

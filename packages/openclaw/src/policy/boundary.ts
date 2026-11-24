@@ -113,6 +113,16 @@ function exposureRequest(value: unknown, expected: PolicyScope): ExposureRequest
 function guardRequest(value: unknown, expected: PolicyScope): GuardRequest {
   const r = object(value);
   switch (r.action) {
+    case "native_history_container_read": {
+      try {
+        const n = plainData(value, ["action", "manifest", "container"]);
+        const c = plainData(n.container, ["bindingDigest"]);
+        const inventory = manifest(n.manifest, expected);
+        if (inventory.length || typeof c.bindingDigest !== "string" || !/^[a-f0-9]{64}$/.test(c.bindingDigest)) return invalid();
+        return Object.freeze({ action: "native_history_container_read", manifest: inventory,
+          container: Object.freeze({ bindingDigest: c.bindingDigest }) });
+      } catch { return invalid(); }
+    }
     case "embedding_request": {
       try {
         const e = plainData(value, ["action", "manifest", "embedding"]);

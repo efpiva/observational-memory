@@ -8,11 +8,16 @@ const decision = (allowed: boolean) => Object.freeze({ status: allowed ? "allowe
 
 /** No label semantics or fallback to public. Host approval remains mandatory. */
 export const standalonePolicyFactory: PolicyFactory = Object.freeze({
-  apiVersion: 2,
+  apiVersion: 3,
   create() {
     return Object.freeze<Policy>({
-      apiVersion: 2 as const,
+      apiVersion: 3 as const,
       authorizeAccess({ context, request }) {
+        // This is a separate container operation, not a source/exposure grant.
+        // Exact session, destination and operation correspondence remain host-owned.
+        if (request.action === "native_history_container_read") return decision(
+          context.classificationMode === "not_configured" && context.trustedCaller === "observational-memory"
+          && request.manifest.length === 0 && /^[a-f0-9]{64}$/.test(request.container.bindingDigest));
         return decision(context.classificationMode === "not_configured" &&
           unrestricted(request.manifest, "proposed" in request ? request.proposed : undefined));
       },

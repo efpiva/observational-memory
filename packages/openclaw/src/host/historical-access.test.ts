@@ -167,7 +167,7 @@ test("retained format keeps container then exact event and record permissions be
       supervise: operation => operation(), manifest: input => Object.freeze(structuredClone(input)),
       boundary(mode, inventory, check): PolicyBoundary {
         const context = { scope: bound, policyRevision: "fixture", classificationMode: "not_configured" as const, trustedCaller: "fixture" };
-        const made = createPolicyBoundary(bound, { apiVersion: 2, async resolvePolicyContext() { await check(); return context; },
+        const made = createPolicyBoundary(bound, { apiVersion: 3, async resolvePolicyContext() { await check(); return context; },
           async authorizeAccess({ request }: any) {
             await check();
             const allowed = JSON.stringify(request.manifest) === JSON.stringify(inventory) && !inventory.some(m => m.id === deniedId);
@@ -333,7 +333,7 @@ test("fragment integrity permission remains parent-bound and old policy captures
       live() { assert.equal(f.access.signal.aborted, false); }, current: async () => {}, supervise: op => op(),
       manifest: input => Object.freeze(structuredClone(input)),
       boundary(_mode, inventory, check) {
-        const made = createPolicyBoundary(bound, { apiVersion: 2,
+        const made = createPolicyBoundary(bound, { apiVersion: 3,
           async resolvePolicyContext() { await check(); return { scope: bound, policyRevision: "fixture", classificationMode: "not_configured", trustedCaller: "fixture" }; },
           async authorizeAccess({ request }: any) { await check(); return { status: JSON.stringify(request.manifest) === JSON.stringify(inventory) && !inventory.some(m => m.id === deniedId) ? "allowed" : "denied" }; },
           attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} });

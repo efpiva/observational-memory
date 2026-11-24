@@ -115,8 +115,8 @@ for (const stage of ["observer", "reflector"] as const) test(`actual ${stage} ca
   assert.equal("id" in finished.records[0], false);
   let observed: InputManifest | undefined;
   let context: PolicyContext = { scope, policyRevision: "synthetic", classificationMode: "not_configured", trustedCaller: "synthetic" };
-  const host: PolicyHost = { apiVersion: 2, resolvePolicyContext: () => context, authorizeAccess: () => ({ status: "allowed" }), attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
-  const factory: PolicyFactory = { apiVersion: 2, create: () => ({ apiVersion: 2, authorizeAccess: () => ({ status: "allowed" }), authorizeExposure: () => ({ status: "denied" }), authorizeStorage: () => ({ status: "denied" }), admitClassification(_c, req) { observed = req.manifest; return { status: "allowed", value: nc }; } }) };
+  const host: PolicyHost = { apiVersion: 3, resolvePolicyContext: () => context, authorizeAccess: () => ({ status: "allowed" }), attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  const factory: PolicyFactory = { apiVersion: 3, create: () => ({ apiVersion: 3, authorizeAccess: () => ({ status: "allowed" }), authorizeExposure: () => ({ status: "denied" }), authorizeStorage: () => ({ status: "denied" }), admitClassification(_c, req) { observed = req.manifest; return { status: "allowed", value: nc }; } }) };
   const p = createPolicyBoundary(scope, host, factory); assert.equal(p.status, "allowed"); if (p.status !== "allowed") assert.fail();
   try {
     // Candidate inventory is not promoted into authority. Use the complete independent fixture manifest.

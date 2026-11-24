@@ -1,5 +1,5 @@
-/** Internal v2 contract. No SDK, native bridge or production labeling authority. */
-export const POLICY_API_VERSION = 2;
+/** Internal v3 contract. No SDK, native bridge or production labeling authority. */
+export const POLICY_API_VERSION = 3;
 export const POLICY_LIMITS = Object.freeze({
   manifestItems: 128,
   opaqueBytes: 1024,
@@ -55,7 +55,7 @@ export interface ManifestItem {
 export type InputManifest = readonly ManifestItem[];
 export type GuardAction =
   | "source_access" | "record_access" | "search_rank" | "model_request"
-  | "embedding_request" | "commit";
+  | "embedding_request" | "native_history_container_read" | "commit";
 export interface EmbeddingProfileBinding {
   readonly protocol: "openai-compatible";
   readonly provider: string;
@@ -83,8 +83,15 @@ export interface EmbeddingGuardRequest {
   readonly manifest: InputManifest;
   readonly embedding: EmbeddingRequestBinding;
 }
-export type GuardRequest = EmbeddingGuardRequest | {
-  readonly action: Exclude<GuardAction, "embedding_request">;
+/** Domain-separated digest of method-owned bounded metadata, never source bodies.
+ * Only the exact background intake host may approve the matching operation. */
+export interface NativeHistoryContainerGuardRequest {
+  readonly action: "native_history_container_read";
+  readonly manifest: InputManifest;
+  readonly container: { readonly bindingDigest: string };
+}
+export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read">;
   readonly manifest: InputManifest;
   readonly proposed?: Classification;
 };
@@ -135,7 +142,7 @@ export type Outcome<T> =
 
 /** Replies are unknown deliberately: every capability reply is validated at runtime. */
 export interface PolicyHost {
-  readonly apiVersion: 2;
+  readonly apiVersion: 3;
   resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
@@ -143,14 +150,14 @@ export interface PolicyHost {
   subscribeInvalidation(scope: PolicyScope, invalidate: () => void): () => void;
 }
 export interface Policy {
-  readonly apiVersion: 2;
+  readonly apiVersion: 3;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
   authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;
   authorizeStorage(storage: ApprovedStorage): unknown | Promise<unknown>;
 }
 export interface PolicyFactory {
-  readonly apiVersion: 2;
+  readonly apiVersion: 3;
   create(): Policy;
 }
 export interface PolicyBoundary {

@@ -41,7 +41,7 @@ export function capturePolicyBoundary(input: {
   let reading: string | undefined, committing: string | undefined;
   async function current() { input.assertLive(); await input.assertCurrent(); await assertStorageIdentity(input.identity); input.assertLive(); }
   const host: PolicyHost = {
-    apiVersion: 2,
+    apiVersion: 3,
     async resolvePolicyContext() { await current(); return context; },
     async authorizeAccess(binding) {
       await current();

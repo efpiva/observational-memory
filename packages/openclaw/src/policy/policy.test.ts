@@ -48,7 +48,7 @@ function fixture(factory: unknown = standalonePolicyFactory, overrides: Partial<
   const accesses: AccessBinding[] = [];
   const attached: ExposureBinding[] = [];
   const host: PolicyHost = {
-    apiVersion: 2,
+    apiVersion: 3,
     resolvePolicyContext: () => current,
     authorizeAccess(binding) { accesses.push(binding); return { status: "allowed" }; },
     attachExposure(binding) { attached.push(binding); return { status: "allowed", value: binding }; },
@@ -73,10 +73,10 @@ function requiredFactory(retainLower = false): PolicyFactory {
   const yes = { status: "allowed" };
   const no = { status: "denied" };
   return {
-    apiVersion: 2,
+    apiVersion: 3,
     create(): Policy {
       return {
-        apiVersion: 2,
+        apiVersion: 3,
         authorizeAccess({ request }) {
           return request.manifest.every((i) => known(i.classification)) &&
             (!("proposed" in request) || known(request.proposed)) ? yes : no;
@@ -94,7 +94,7 @@ function requiredFactory(retainLower = false): PolicyFactory {
   };
 }
 function permissivePolicy(overrides: Partial<Policy> = {}): PolicyFactory {
-  return { apiVersion: 2, create: () => ({ apiVersion: 2,
+  return { apiVersion: 3, create: () => ({ apiVersion: 3,
     authorizeAccess: () => ({ status: "allowed" }),
     admitClassification: (_c, r) => ({ status: "allowed", value: r.proposed }),
     authorizeExposure: () => ({ status: "allowed" }), authorizeStorage: () => ({ status: "allowed" }), ...overrides }) };
@@ -128,27 +128,27 @@ test("embedding binding is required, closed, correspondence-exact and owned befo
 
 test("construction requires compatible complete factory, policy and host capabilities", () => {
   const good = fixture();
-  for (const host of [null, {}, ...[1, 3, undefined].map((apiVersion) => ({ ...good.host, apiVersion })), ...["authorizeAccess", "resolvePolicyContext", "attachExposure", "resolveStorage", "subscribeInvalidation"].map((key) => ({ ...good.host, [key]: undefined }))]) {
+  for (const host of [null, {}, ...[1, 2, 4, undefined].map((apiVersion) => ({ ...good.host, apiVersion })), ...["authorizeAccess", "resolvePolicyContext", "attachExposure", "resolveStorage", "subscribeInvalidation"].map((key) => ({ ...good.host, [key]: undefined }))]) {
     denied(createPolicyBoundary(scope, host), "invalid", "invalid_configuration");
   }
   for (const factory of [{}, { apiVersion: 1, create() { assert.fail("v1 factory invoked"); } },
-    { apiVersion: 3, create() { assert.fail("unknown factory invoked"); } },
-    { apiVersion: 2, create: () => ({ apiVersion: 2 }) },
-    { apiVersion: 2, create() { throw new Error("protected"); } },
-    ...[1, 3, undefined].map((apiVersion) => ({ apiVersion: 2, create: () => ({ ...permissivePolicy().create(), apiVersion }) }))]) {
+    { apiVersion: 2, create() { assert.fail("stale factory invoked"); } },
+    { apiVersion: 3, create: () => ({ apiVersion: 3 }) },
+    { apiVersion: 3, create() { throw new Error("protected"); } },
+    ...[1, 2, 4, undefined].map((apiVersion) => ({ apiVersion: 3, create: () => ({ ...permissivePolicy().create(), apiVersion }) }))]) {
     denied(createPolicyBoundary(scope, good.host, factory), "invalid", "invalid_configuration");
   }
   // Version refusal precedes factory construction and host subscription/effects.
-  for (const version of [1, 3, undefined]) {
+  for (const version of [1, 2, 4, undefined]) {
     let creates = 0; let subscriptions = 0; let effects = 0;
     const host = { ...good.host, subscribeInvalidation() { subscriptions++; return () => {}; },
       authorizeAccess() { effects++; return { status: "allowed" }; } };
-    const factory = { apiVersion: 2, create() { creates++; return permissivePolicy().create(); } };
+    const factory = { apiVersion: 3, create() { creates++; return permissivePolicy().create(); } };
     denied(createPolicyBoundary(scope, { ...host, apiVersion: version }, factory), "invalid");
     assert.equal(creates, 0);
     denied(createPolicyBoundary(scope, host, { ...factory, apiVersion: version }), "invalid");
     assert.equal(creates, 0);
-    denied(createPolicyBoundary(scope, host, { apiVersion: 2, create: () => ({ ...factory.create(), apiVersion: version }) }), "invalid");
+    denied(createPolicyBoundary(scope, host, { apiVersion: 3, create: () => ({ ...factory.create(), apiVersion: version }) }), "invalid");
     assert.equal(creates, 1);
     assert.equal(subscriptions, 0); assert.equal(effects, 0);
   }
