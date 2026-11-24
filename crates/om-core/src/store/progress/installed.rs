@@ -1,5 +1,16 @@
-//! First saved accepted boundary only. General delivery sequencing is not inferred.
+//! Ordered accepted examination in the common owner/window destination.
 use super::*;
+mod activation;
+mod order;
+mod receipts;
+/// Development bound on the complete captured domain, not just unread work.
+/// Overflow is an explicit hold until a separately reviewed indexed strategy.
+pub(super) const MAX_ORDERED_DELIVERIES: usize = 256;
+pub(in crate::store) use activation::{bind_history, bind_live, LiveRequest};
+pub(in crate::store) use activation::{destination, route, Activation, Route};
+pub(super) use receipts::{
+    arrival_frontier, read_receipt, reconcile_receipt, save_receipt, source_ordinal,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstalledObserverPreparation {
@@ -10,15 +21,17 @@ pub enum InstalledObserverPreparation {
     Ready(ObserverInput),
 }
 
-pub(super) fn require_legacy(c: &Connection, scope: &ScopeIdentity, key: &str) -> Result<()> {
+pub(super) fn require_legacy(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    window: u64,
+) -> Result<()> {
     let expected = owner::read_binding(c, scope, key)?;
     let locator = NativeSessionLocator::from_scope(scope).key()?;
-    // Any saved opt-in for this active owner/window reserves the common route,
-    // including the interval before the import association or seal exists.
     let bound: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM backfill_boundaries WHERE locator=?1 AND window=?2)",
-        params![locator, expected.active_window.get() as i64],
-        |r| r.get(0),
+        "SELECT EXISTS(SELECT 1 FROM accepted_activations WHERE locator=?1 AND (?3=0 OR window=?2)) OR EXISTS(SELECT 1 FROM backfill_boundaries WHERE locator=?1 AND (?3=0 OR window=?2))",
+        params![locator, expected.active_window.get() as i64, window as i64], |r| r.get(0),
     )?;
     if bound {
         return Err(StoreError::ReadBindingMismatch);
@@ -26,32 +39,19 @@ pub(super) fn require_legacy(c: &Connection, scope: &ScopeIdentity, key: &str) -
     Ok(())
 }
 
-pub(super) fn route(
-    c: &Connection,
-    scope: &ScopeIdentity,
-    key: &str,
-    expected: &MemoryOwnerBinding,
-    window: u64,
-) -> Result<BackfillImportBinding> {
-    let link =
-        backfill::owner_link(c, scope, key, expected)?.ok_or(StoreError::ReadBindingMismatch)?;
-    if window != 0
-        || link.boundary.capture_scope != *scope
-        || link.boundary.owner != expected.owner
-        || link.boundary.window != expected.active_window
-    {
-        return Err(StoreError::ReadBindingMismatch);
-    }
-    Ok(link)
-}
-
 fn pending(
     c: &Connection,
     scope: &ScopeIdentity,
     key: &str,
     expected: &MemoryOwnerBinding,
-    link: &BackfillImportBinding,
+    route: &Route,
 ) -> Result<Option<InstalledObserverPreparation>> {
+    if !route.boundary.history {
+        return Ok(None);
+    }
+    let Some(link) = &route.history else {
+        return Ok(Some(InstalledObserverPreparation::PendingHistory));
+    };
     if !link.storage.sealed {
         return Ok(Some(InstalledObserverPreparation::PendingHistory));
     }
@@ -72,39 +72,26 @@ fn pending(
     }
     Ok(None)
 }
-pub(super) fn ready(
+
+pub(super) fn input(
     c: &Connection,
     scope: &ScopeIdentity,
     key: &str,
     expected: &MemoryOwnerBinding,
-    link: &BackfillImportBinding,
-) -> Result<()> {
-    if pending(c, scope, key, expected, link)?.is_some() {
-        return Err(StoreError::InvalidCursor);
-    }
-    Ok(())
-}
-pub(super) fn check_first(
+    route: &Route,
     p: &StageProgress,
-    input: &ObserverInput,
-    link: &BackfillImportBinding,
-) -> Result<()> {
-    let b = &link.boundary;
-    if p.revision != 0
-        || input.processing_start != 0
-        || input.after_revision != 0
-        || input.scope != b.capture_scope
-        || input.captured_revision != b.recorded_revision
-        || input.target != b.target
-    {
-        return Err(StoreError::InvalidCursor);
+    max_bytes: usize,
+) -> Result<InstalledObserverPreparation> {
+    if p.revision == 0 {
+        if let Some(wait) = pending(c, scope, key, expected, route)? {
+            return Ok(wait);
+        }
     }
-    Ok(())
+    order::select(c, key, route, p, max_bytes)
 }
-
 impl MemoryStore {
-    /// A pending historical barrier or unsupported later capture is not no work.
-    /// This route only selects the one delivery whose identity is already saved.
+    /// Both startup modes share this positive, checkpoint-driven source path.
+    /// Gaps, ambiguity and foreign generations remain pending, never drained.
     pub fn prepare_installed_observer(
         &self,
         expected: &MemoryOwnerBinding,
@@ -113,52 +100,17 @@ impl MemoryStore {
         self.require_managed()?;
         input_bytes(max_bytes, MAX_STAGE_INPUT_BYTES)?;
         let tx = self.connection.unchecked_transaction()?;
-        let actual = owner::read_binding(&tx, &self.scope, &self.scope_key)?;
-        if actual != *expected {
-            return Err(StoreError::ReadBindingMismatch);
-        }
-        let link = backfill::owner_link(&tx, &self.scope, &self.scope_key, expected)?;
-        let Some(link) = link else {
-            // Require a genuine boundary, not an ordinary unbound live scope.
-            let locator = NativeSessionLocator::from_scope(&self.scope).key()?;
-            let boundary = backfill::read(&tx, &locator, &expected.owner, expected.active_window)?
-                .ok_or(StoreError::ReadBindingMismatch)?;
-            if boundary.capture_scope != self.scope {
-                return Err(StoreError::ReadBindingMismatch);
-            }
-            tx.commit()?;
-            return Ok(InstalledObserverPreparation::PendingHistory);
-        };
-        if link.boundary.capture_scope != self.scope {
-            return Err(StoreError::ReadBindingMismatch);
-        }
+        let route = route(&tx, &self.scope, &self.scope_key, expected, 0)?;
         let p = read_progress(&tx, &self.scope_key, 0, Stage::Observer)?;
-        let wait = if p.revision == 0 {
-            pending(&tx, &self.scope, &self.scope_key, expected, &link)?
-        } else {
-            None
-        };
-        let out = if let Some(wait) = wait {
-            wait
-        } else if let Some(input) =
-            observer_input(&tx, &self.scope_key, &self.scope, &p, max_bytes)?
-        {
-            if check_first(&p, &input, &link).is_ok() {
-                InstalledObserverPreparation::Ready(input)
-            } else {
-                InstalledObserverPreparation::UnsupportedPendingDelivery
-            }
-        } else {
-            // Do not call the owner caught up while another source generation
-            // has retained accepted input whose correspondence is not established.
-            let locator = NativeSessionLocator::from_scope(&self.scope).key()?;
-            let later: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM scopes s JOIN admission_targets a ON a.scope=s.identity WHERE s.managed_locator=?1 AND a.capture_format IS NOT NULL AND a.recorded_revision>s.processed_through)", [locator], |r| r.get(0))?;
-            if later {
-                InstalledObserverPreparation::UnsupportedPendingDelivery
-            } else {
-                InstalledObserverPreparation::Drained
-            }
-        };
+        let out = input(
+            &tx,
+            &self.scope,
+            &self.scope_key,
+            expected,
+            &route,
+            &p,
+            max_bytes,
+        )?;
         tx.commit()?;
         Ok(out)
     }
@@ -167,14 +119,14 @@ impl MemoryStore {
 pub(super) fn publish(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
-    link: &BackfillImportBinding,
+    route: &Route,
     p: &StageProgress,
     source_revision: u64,
     records: &[MemoryRecord],
     positions: &[SourceBounds],
     verified: &VerifiedAccepted<'_>,
 ) -> Result<()> {
-    let b = &link.boundary;
+    let b = &route.boundary;
     let locator = NativeSessionLocator::from_scope(&b.capture_scope).key()?;
     let (_, _, graph, current) = result_graph::context(tx, &b.capture_scope, key, &b.owner)?;
     let lineage = records
@@ -201,31 +153,12 @@ pub(super) fn publish(
         verified,
     )?;
     for (ordinal, (record, bounds)) in records.iter().zip(positions).enumerate() {
-        tx.execute("INSERT INTO accepted_owner_outputs(scope,processing_start,observer_revision,source_revision,captured_revision,append_ordinal,owner_locator,window,graph_scope,id,graph_revision,bounds,encoded_bytes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![key,p.processing_start as i64,next_revision(p.revision)? as i64,source_revision as i64,b.recorded_revision as i64,ordinal as i64,locator,b.window.get() as i64,graph,record.id,graph_revision as i64,encode(bounds)?,encode(record)?.len() as i64])?;
+        tx.execute("INSERT INTO accepted_owner_outputs(scope,processing_start,observer_revision,source_revision,captured_revision,append_ordinal,owner_locator,window,graph_scope,id,graph_revision,bounds,encoded_bytes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![key,p.processing_start as i64,next_revision(p.revision)? as i64,source_revision as i64,verified.0.captured_revision as i64,ordinal as i64,locator,b.window.get() as i64,graph,record.id,graph_revision as i64,encode(bounds)?,encode(record)?.len() as i64])?;
     }
     Ok(())
 }
 
-/// Select the saved destination positively, independently of record existence.
-pub(super) fn destination(
-    c: &Connection,
-    key: &str,
-    window: u64,
-) -> Result<Option<BackfillBoundary>> {
-    if window != 0 {
-        return Ok(None);
-    }
-    let scope: ScopeIdentity = decode(key)?;
-    let expected = owner::read_binding(c, &scope, key)?;
-    let locator = NativeSessionLocator::from_scope(&scope).key()?;
-    Ok(
-        backfill::read(c, &locator, &expected.owner, MemoryWindowId::INITIAL)?
-            .filter(|b| b.capture_scope == scope),
-    )
-}
-
-/// Payload-free validation of the accepted examination's exact destination,
-/// positions and immutable typed message bindings. No namespace fallback.
+/// Payload-free validation by exact immutable examination, not latest result.
 pub(in crate::store) fn validate_outputs(
     c: &Connection,
     key: &str,
@@ -237,17 +170,17 @@ pub(in crate::store) fn validate_outputs(
         owner: b.owner.clone(),
         active_window: b.window,
     };
-    let link = route(c, &b.capture_scope, key, &expected, 0)?;
-    if !link.storage.sealed {
+    let route = route(c, &b.capture_scope, key, &expected, 0)?;
+    if b.history
+        && !route
+            .history
+            .as_ref()
+            .is_some_and(|link| link.storage.sealed)
+    {
         return Err(StoreError::InvalidStoredData);
     }
-    if stage_revision != 1
-        || saved.cursor
-            != (StageCursor::Observer {
-                captured_revision: b.recorded_revision,
-            })
-        || saved.scope_revision <= b.recorded_revision
-    {
+    let receipt = read_receipt(c, key, stage_revision)?;
+    if receipt.result != *saved {
         return Err(StoreError::InvalidStoredData);
     }
     let (_, locator, graph, current) = result_graph::context(c, &b.capture_scope, key, &b.owner)?;
@@ -264,7 +197,7 @@ pub(in crate::store) fn validate_outputs(
         if saved.record_ids.get(index) != Some(&id)
             || row.get::<_, i64>(0)? != index as i64
             || row.get::<_, i64>(2)? != saved.scope_revision as i64
-            || row.get::<_, i64>(3)? != b.recorded_revision as i64
+            || row.get::<_, i64>(3)? != receipt.captured_revision as i64
             || row.get::<_, i64>(4)? != b.window.get() as i64
             || row.get::<_, i64>(5)? != h.created_revision as i64
             || row.get::<_, String>(8)? != locator
@@ -294,8 +227,8 @@ pub(in crate::store) fn validate_outputs(
             } = delivery;
             let stored: String = c.query_row("SELECT CASE WHEN typeof(origin)='text' AND length(CAST(origin AS BLOB))<=16384 THEN origin END FROM source_bindings WHERE scope=?1 AND id=?2", params![key,r.source.entry_id], |r| r.get(0))?;
             if r.scope != b.capture_scope
-                || *advancement_id != b.target.advancement_id
-                || *captured_revision != b.recorded_revision
+                || *advancement_id != receipt.target.advancement_id
+                || *captured_revision != receipt.captured_revision
                 || decode::<AcceptedOrigin>(&stored)? != *delivery
             {
                 return Err(StoreError::InvalidStoredData);
@@ -317,25 +250,19 @@ pub(in crate::store) fn validate_outputs(
     Ok(())
 }
 
-/// A common Reflector original must belong to this exact accepted checkpoint.
 pub(in crate::store) fn reflector_bytes(
     c: &Connection,
     graph: &str,
     h: &OwnerRecordHeader,
-    validated: &mut HashSet<String>,
+    validated: &mut HashSet<(String, u64)>,
 ) -> Result<usize> {
-    let (key, bytes): (String, usize) = c.query_row("SELECT CASE WHEN typeof(scope)='text' AND length(CAST(scope AS BLOB))<=16384 THEN scope END,encoded_bytes FROM accepted_owner_outputs WHERE graph_scope=?1 AND id=?2 AND window=?3",params![graph,h.id,h.birth_window.get() as i64],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    // A first-boundary source has exactly one output batch. Validate its full
-    // bounded metadata once per page, not once for every record in that batch.
-    if validated.insert(key.clone()) {
-        let p = read_progress(c, &key, 0, Stage::Observer)?;
-        let saved = p
-            .last_result
-            .as_ref()
-            .ok_or(StoreError::InvalidStoredData)?;
-        if !saved.record_ids.contains(&h.id) {
+    let (key, ordinal, bytes): (String, u64, usize) = c.query_row("SELECT CASE WHEN typeof(scope)='text' AND length(CAST(scope AS BLOB))<=16384 THEN scope END,observer_revision,encoded_bytes FROM accepted_owner_outputs WHERE graph_scope=?1 AND id=?2 AND window=?3",params![graph,h.id,h.birth_window.get() as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    if validated.insert((key.clone(), ordinal)) {
+        let receipt = read_receipt(c, &key, ordinal)?;
+        if !receipt.result.record_ids.contains(&h.id) {
             return Err(StoreError::InvalidStoredData);
         }
+        validate_outputs(c, &key, &receipt.result, ordinal)?;
     }
     Ok(bytes)
 }

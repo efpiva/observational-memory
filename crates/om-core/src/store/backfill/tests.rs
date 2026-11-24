@@ -607,6 +607,7 @@ fn stored_capture_boundary_and_source_association_corruption_fail_closed() {
         let owner = s.read_memory_owner_binding().unwrap();
         let c = db(&d);
         c.pragma_update(None, "foreign_keys", false).unwrap(); // Corruption fixture only.
+        c.execute_batch("DROP TRIGGER accepted_capture_immutable").unwrap();
         c.execute_batch(mutation).unwrap();
         let before = std::fs::read(path(&d)).unwrap();
         assert!(s.read_backfill_boundary(&owner).is_err(), "{mutation}");

@@ -20,7 +20,7 @@ pub struct BackfillSetup {
     pub lookback_cutoff_ms: Option<i64>,
 }
 impl BackfillSetup {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if ![&self.setup_id, &self.profile_id, &self.config_id]
             .into_iter()
             .all(|id| valid_id(id))
@@ -131,6 +131,7 @@ impl MemoryStore {
             capture_format,
             messages_json,
             Some(Request { expected, setup }),
+            None,
             &mut None,
         )?;
         Ok(BackfillCaptureOutcome {
@@ -198,7 +199,14 @@ pub(super) fn capture_effect(
             boundary,
         });
     }
-    let unavailable = if expected.active_window != MemoryWindowId::INITIAL {
+    let live_selected: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accepted_activations WHERE locator=?1 AND mode='live')",
+        [&locator],
+        |r| r.get(0),
+    )?;
+    let unavailable = if live_selected {
+        Some(BackfillUnavailable::PriorExaminationOrResults)
+    } else if expected.active_window != MemoryWindowId::INITIAL {
         Some(BackfillUnavailable::PostResetWindow)
     } else if examined(c, &locator)? {
         Some(BackfillUnavailable::PriorExaminationOrResults)
@@ -235,6 +243,7 @@ pub(super) fn capture_effect(
         "INSERT INTO backfill_boundaries(locator,window,scope,advancement_id,captured_revision,setup,import_id,integrity_digest) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![locator, boundary.window.get() as i64, key, target.advancement_id, revision as i64, encode(request.setup)?, boundary.import_id, digest(&boundary)?],
     )?;
+    progress::installed::bind_history(c, key, &boundary)?;
     // Verify through the same metadata path used after restart before commit.
     if read(c, &locator, &expected.owner, expected.active_window)?.as_ref() != Some(&boundary) {
         return Err(StoreError::InvalidStoredData);
@@ -245,7 +254,7 @@ pub(super) fn capture_effect(
     })
 }
 
-fn examined(c: &Connection, locator: &str) -> Result<bool> {
+pub(super) fn examined(c: &Connection, locator: &str) -> Result<bool> {
     // Check BOTH association directions across the whole owner, not just this
     // generation. Missing metadata is corruption, never eligibility evidence.
     let bad_association: bool = c.query_row(

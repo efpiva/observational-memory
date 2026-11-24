@@ -485,10 +485,11 @@ impl MemoryStore {
             progress::read_progress(&tx, &self.scope_key, checkpoint.start, Stage::Observer)?;
         let reflector =
             progress::read_progress(&tx, &self.scope_key, checkpoint.start, Stage::Reflector)?;
-        if observer.cursor
-            != (StageCursor::Observer {
-                captured_revision: checkpoint.current,
-            })
+        if progress::installed::destination(&tx, &self.scope_key, checkpoint.start)?.is_none()
+            && observer.cursor
+                != (StageCursor::Observer {
+                    captured_revision: checkpoint.current,
+                })
         {
             return Err(StoreError::InvalidStoredData);
         }
@@ -595,7 +596,7 @@ impl MemoryStore {
         messages_json: &str,
         phase: &mut Option<CaptureSqlPhase>,
     ) -> Result<AdmissionOutcome> {
-        self.capture_turn_inner(target, capture_format, messages_json, None, phase)
+        self.capture_turn_inner(target, capture_format, messages_json, None, None, phase)
             .map(|(capture, _)| capture)
     }
     pub(super) fn capture_turn_inner(
@@ -604,6 +605,7 @@ impl MemoryStore {
         capture_format: &str,
         messages_json: &str,
         backfill: Option<super::backfill::Request<'_>>,
+        live: Option<super::progress::installed::LiveRequest<'_>>,
         phase: &mut Option<CaptureSqlPhase>,
     ) -> Result<(AdmissionOutcome, Option<BackfillSetupOutcome>)> {
         *phase = None;
@@ -612,6 +614,10 @@ impl MemoryStore {
             validate_capture(target, &self.scope, capture_format, messages_json)?;
             if let Some(request) = &backfill {
                 request.validate()?;
+            }
+            if let Some(request) = &live {
+                request.expected.owner.validate()?;
+                request.setup.validate()?;
             }
             let payload = encode(target)?;
             *phase = Some(CaptureSqlPhase::BeginImmediate);
@@ -622,6 +628,11 @@ impl MemoryStore {
             check_scope(&tx, &self.scope, true)?;
             if let Some(request) = &backfill {
                 super::backfill::check_request(&tx, &self.scope, &self.scope_key, request)?;
+            }
+            if let Some(request) = &live {
+                if owner::read_binding(&tx, &self.scope, &self.scope_key)? != *request.expected {
+                    return Err(StoreError::ReadBindingMismatch);
+                }
             }
             *phase = Some(CaptureSqlPhase::ReadRevision);
             let actual = admission_revision(&tx, &self.scope_key)?;
@@ -653,6 +664,17 @@ impl MemoryStore {
                         )
                     })
                     .transpose()?;
+                if let Some(request) = &live {
+                    progress::installed::bind_live(
+                        &tx,
+                        &self.scope,
+                        &self.scope_key,
+                        target,
+                        existing.recorded_revision,
+                        false,
+                        request,
+                    )?;
+                }
                 *phase = Some(CaptureSqlPhase::CommitDuplicate);
                 tx.commit()?;
                 return Ok((
@@ -694,6 +716,17 @@ impl MemoryStore {
                     )
                 })
                 .transpose()?;
+            if let Some(request) = &live {
+                progress::installed::bind_live(
+                    &tx,
+                    &self.scope,
+                    &self.scope_key,
+                    target,
+                    next,
+                    true,
+                    request,
+                )?;
+            }
             *phase = Some(CaptureSqlPhase::CommitCapture);
             tx.commit()?;
             Ok((
@@ -990,7 +1023,15 @@ fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
         "DELETE FROM owner_reflector_progress WHERE locator=?1",
         [key],
     )?;
-    c.execute("DELETE FROM accepted_owner_outputs WHERE owner_locator=?1", [key])?;
+    c.execute(
+        "DELETE FROM accepted_owner_outputs WHERE owner_locator=?1",
+        [key],
+    )?;
+    c.execute(
+        "DELETE FROM accepted_receipts WHERE owner_locator=?1",
+        [key],
+    )?;
+    c.execute("DELETE FROM accepted_activations WHERE locator=?1", [key])?;
     c.execute(
         "DELETE FROM historical_owner_outputs WHERE owner_locator=?1",
         [key],

@@ -187,7 +187,7 @@ fn eligible(
     h: &OwnerRecordHeader,
     cut: Option<&SourceCut>,
     validated: &mut HashSet<u64>,
-    accepted_validated: &mut HashSet<String>,
+    accepted_validated: &mut HashSet<(String, u64)>,
 ) -> Result<Option<usize>> {
     let (historical, accepted): (i64, i64) = c.query_row("SELECT (SELECT count(*) FROM historical_owner_outputs WHERE graph_scope=?1 AND id=?2),(SELECT count(*) FROM accepted_owner_outputs WHERE graph_scope=?1 AND id=?2)",params![graph,h.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if historical + accepted != 1 {

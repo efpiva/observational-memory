@@ -1048,7 +1048,7 @@ fn schema_twelve_is_refused_without_mutating_existing_state() {
     drop(c);
     let path = dir.path().join("memory.sqlite");
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 18);
+    assert_eq!(SCHEMA_VERSION, 19);
     assert!(matches!(
         MemoryStore::acquire(&path, &locator(), None),
         Err(StoreError::UnsupportedSchema { version: 12 })
@@ -1981,9 +1981,9 @@ fn header_continuations_and_restarts_keep_the_saved_cut() {
 }
 
 #[test]
-fn schemas_fourteen_sixteen_and_seventeen_are_refused_without_mutation_and_current_reopens() {
-    assert_eq!(SCHEMA_VERSION, 18);
-    for version in [14, 16, 17] {
+fn older_schemas_including_eighteen_are_refused_without_mutation_and_current_reopens() {
+    assert_eq!(SCHEMA_VERSION, 19);
+    for version in [14, 16, 17, 18] {
         let (dir, s) = fixture();
         let scope = s.scope().clone();
         let path = dir.path().join("memory.sqlite");
@@ -1997,8 +1997,10 @@ fn schemas_fourteen_sixteen_and_seventeen_are_refused_without_mutation_and_curre
         );
         drop(s);
         let c = db(&dir);
+        c.execute_batch("DROP TRIGGER accepted_capture_immutable; DROP TABLE accepted_receipts; DROP TABLE accepted_activations; DROP INDEX captured_delivery_metadata;").unwrap();
         if version == 16 || version == 17 {
-            c.execute_batch("DROP TABLE accepted_owner_outputs;").unwrap();
+            c.execute_batch("DROP TABLE accepted_owner_outputs;")
+                .unwrap();
         }
         if version == 16 {
             // Synthetic actual pre-Reflector shape, not just a version stamp.

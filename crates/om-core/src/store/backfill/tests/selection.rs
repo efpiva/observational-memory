@@ -16,9 +16,20 @@ impl Fixture {
         Self::with_setup(&setup())
     }
     fn with_setup(config: &BackfillSetup) -> Self {
+        Self::with_first(config, |s| target(s, "first", "[{}]"))
+    }
+    fn with_first(
+        config: &BackfillSetup,
+        first: impl FnOnce(&MemoryStore) -> AdmissionTarget,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut live = acquire(&dir, "live");
-        let boundary = bound(save(&mut live, "first", config));
+        let t = first(&live);
+        let expected = live.read_memory_owner_binding().unwrap();
+        let boundary = bound(
+            live.capture_turn_with_backfill(&t, CAPTURE_FORMAT, "[{}]", &expected, config)
+                .unwrap(),
+        );
         let expected = live.read_memory_owner_binding().unwrap();
         let historical = MemoryStore::acquire(&path(&dir), &locator(), None).unwrap();
         let entries = ["older-a", "older-b"]

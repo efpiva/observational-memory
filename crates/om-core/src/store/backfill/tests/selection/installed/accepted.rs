@@ -1,6 +1,10 @@
 use super::*;
+#[path = "activation.rs"]
+mod activation;
 #[path = "accepted_integrity.rs"]
 mod integrity;
+#[path = "ordered.rs"]
+mod ordered;
 
 fn live(f: &Fixture) -> MemoryStore {
     MemoryStore::open_managed(&path(&f.dir), f.boundary.capture_scope.clone()).unwrap()
@@ -157,7 +161,14 @@ fn first_accepted_waits_for_intake_observer_fragments_and_common_reflector() {
 
 #[test]
 fn first_accepted_reopens_in_one_graph_then_same_reflector_without_history_reexamination() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::with_first(&setup(), |s| {
+        let mut t = target(s, "first", "[{}]");
+        t.admission.anchor.sequence = Some(10);
+        t.terminal.sequence = Some(14);
+        t.admission.anchor.message_position = Some(20);
+        t.terminal.message_position = Some(22);
+        t
+    });
     install(&mut f);
     let checkpoint = live(&f).read_checkpoint().unwrap();
     drain(&mut f);
@@ -175,7 +186,14 @@ fn first_accepted_reopens_in_one_graph_then_same_reflector_without_history_reexa
         .unwrap();
     // Later valid arrivals cannot invalidate this exact boundary preparation.
     let mut s = live(&f);
-    let later = target(&s, "later", "[{}]");
+    let mut later = target(&s, "later", "[{}]");
+    later.admission.anchor.entry_id = "unrelated-admission".into();
+    later.admission.anchor.effective_parent_id = Some("unrelated-parent".into());
+    later.admission.anchor.sequence = Some(20);
+    later.admission.anchor.message_position = Some(26);
+    later.terminal.entry_id = "unrelated-terminal".into();
+    later.terminal.sequence = Some(24);
+    later.terminal.message_position = Some(28);
     s.capture_turn(&later, CAPTURE_FORMAT, "[{}]").unwrap();
     let source_before = s.revision().unwrap();
     let saved = s

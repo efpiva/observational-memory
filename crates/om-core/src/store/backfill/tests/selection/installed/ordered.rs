@@ -1,0 +1,484 @@
+use super::*;
+
+// Native endpoints span variable raw ranges. Neither range size nor the join
+// claims that each opaque delivered array element is one native event.
+fn turn(s: &MemoryStore, id: &str, parent: &str, n: u64, body: &str) -> AdmissionTarget {
+    let mut t = target(s, id, body);
+    t.admission.anchor.entry_id = format!("{id}-user");
+    t.admission.anchor.effective_parent_id = Some(parent.into());
+    t.admission.anchor.sequence = Some(10 + n * 5);
+    t.admission.anchor.message_position = Some(20 + n * 3);
+    t.admission.logical_turn_id = format!("logical-{id}");
+    t.terminal.entry_id = format!("{id}-terminal");
+    t.terminal.sequence = Some(14 + n * 5);
+    t.terminal.message_position = Some(22 + n * 3);
+    t
+}
+fn next(s: &MemoryStore, expected: &MemoryOwnerBinding) -> ObserverInput {
+    let InstalledObserverPreparation::Ready(p) = s
+        .prepare_installed_observer(expected, MAX_STAGE_INPUT_BYTES)
+        .unwrap()
+    else {
+        panic!("expected proven next delivery");
+    };
+    p
+}
+fn observed(input: &ObserverInput, id: &str) -> MemoryRecord {
+    record(
+        id,
+        input
+            .messages
+            .iter()
+            .map(|m| m.binding.source.clone())
+            .collect(),
+    )
+}
+
+fn journey(history: bool) {
+    let mut historical = history.then(|| {
+        let mut f = Fixture::with_first(&setup(), |s| turn(s, "A", "previous", 0, "[{}]"));
+        install(&mut f);
+        drain(&mut f);
+        f
+    });
+    let dir = (!history).then(|| tempfile::tempdir().unwrap());
+    let d = if let Some(f) = &historical {
+        &f.dir
+    } else {
+        dir.as_ref().unwrap()
+    };
+    let mut s = acquire(d, "live");
+    let expected = s.read_memory_owner_binding().unwrap();
+    let a = turn(&s, "A", "previous", 0, "[{}]");
+    if !history {
+        s.capture_turn_installed_live(&a, CAPTURE_FORMAT, "[{}]", &expected, &setup())
+            .unwrap();
+    }
+    let imports = count(&s.connection, "historical_imports");
+    assert_eq!(imports, i64::from(history));
+    // Descriptor-only/store revisions are not captured holes in the frontier.
+    let metadata = target(&s, "metadata-only", "[{}]");
+    s.record_admission(s.revision().unwrap(), &metadata)
+        .unwrap();
+    let ap = next(&s, &expected);
+    let ar = vec![observed(&ap, "A-output")];
+    let aresult = s
+        .commit_installed_observer(&expected, "A-batch", &ap, &ar)
+        .unwrap();
+    let frozen = s
+        .prepare_owner_reflector(&expected, 1, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap();
+    assert_eq!(frozen.headers()[0].id, "A-output");
+
+    let c = turn(&s, "C", "B-terminal", 2, "[{},{}]");
+    s.capture_turn(&c, CAPTURE_FORMAT, "[{},{}]").unwrap();
+    let scope = s.scope.clone();
+    drop(s);
+    let mut s = MemoryStore::open_managed(&path(d), scope).unwrap();
+    let before = std::fs::read(path(d)).unwrap();
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::UnsupportedPendingDelivery
+    );
+    assert_eq!(std::fs::read(path(d)).unwrap(), before);
+    assert_eq!(s.read_checkpoint().unwrap().current, ap.captured_revision);
+
+    let b = turn(&s, "B", "A-terminal", 1, "[{},{},{}]");
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{},{},{}]").unwrap();
+    let bp = next(&s, &expected);
+    assert_eq!(bp.target, b);
+    assert_eq!(bp.messages.len(), 3);
+    assert_eq!(bp.messages[0].position.item, 2);
+    assert_ne!(bp.captured_revision, bp.messages[0].position.item);
+    let bresult = s
+        .commit_installed_observer(&expected, "B-empty", &bp, &[])
+        .unwrap();
+    // C arrived earlier, but has not been examined. B cannot move the scalar
+    // arrival frontier over C's hole, despite being the latest source turn.
+    assert_eq!(s.read_checkpoint().unwrap().current, ap.captured_revision);
+    assert_eq!(
+        s.read_projection_state().unwrap().observer.cursor,
+        bresult.cursor
+    );
+    let cp = next(&s, &expected);
+    assert_eq!(cp.target, c);
+    assert_eq!(cp.after_revision, bp.captured_revision);
+    assert!(cp.captured_revision < bp.captured_revision);
+    assert_eq!(cp.messages[0].position.item, 3);
+    assert_ne!(cp.captured_revision, cp.messages[0].position.item);
+    let cr = vec![observed(&cp, "C-output")];
+    let cresult = s
+        .commit_installed_observer(&expected, "C-batch", &cp, &cr)
+        .unwrap();
+    assert_eq!(s.read_checkpoint().unwrap().current, bp.captured_revision);
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::Drained
+    );
+    assert_eq!(count(&s.connection, "accepted_receipts"), 3);
+    assert_eq!(count(&s.connection, "accepted_owner_outputs"), 2);
+    assert_eq!(count(&s.connection, "historical_imports"), imports);
+    // Both populated and clean-empty old results survive last_result changes.
+    assert_eq!(
+        s.commit_installed_observer(&expected, "A-batch", &ap, &ar)
+            .unwrap(),
+        aresult
+    );
+    assert_eq!(
+        s.commit_installed_observer(&expected, "B-empty", &bp, &[])
+            .unwrap(),
+        bresult
+    );
+    assert_eq!(
+        s.commit_installed_observer(&expected, "C-batch", &cp, &cr)
+            .unwrap(),
+        cresult
+    );
+    assert_eq!(
+        s.commit_installed_observer(&expected, "B-empty", &bp, &[observed(&bp, "not-empty")]),
+        Err(invalid(ValidationError::AdmissionConflict))
+    );
+    let mut conflict = ar.clone();
+    conflict[0].text.push('x');
+    assert_eq!(
+        s.commit_installed_observer(&expected, "A-batch", &ap, &conflict),
+        Err(invalid(ValidationError::AdmissionConflict))
+    );
+    assert_eq!(
+        s.commit_observer("A-batch", &ap, &ar),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(
+        s.get_source_binding(&cp.messages[0].binding.source.entry_id)
+            .unwrap(),
+        Some(cp.messages[0].binding.clone())
+    );
+    let count_payloads: i64 = s
+        .connection
+        .query_row(
+            "SELECT count(*) FROM records WHERE id IN ('A-output','C-output')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count_payloads, 2);
+    assert_eq!(count(&s.connection, "record_positions"), 0);
+    assert_eq!(
+        s.connection
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        0
+    );
+
+    // Lagged preparation validates each exact old publication batch, without
+    // capture/result bodies, and includes the ordered positions rather than
+    // arrival revisions. The older frozen page remains valid after graph growth.
+    deny_bodies(&s.connection);
+    let lagged = s
+        .prepare_owner_reflector(&expected, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap();
+    assert_eq!(
+        lagged
+            .headers()
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["A-output", "C-output"]
+    );
+    let positions: Vec<SourceBounds> = s
+        .connection
+        .prepare("SELECT bounds FROM accepted_owner_outputs ORDER BY observer_revision")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| decode(&r.unwrap()).unwrap())
+        .collect();
+    assert_eq!(positions[0].start.item, 1);
+    assert_eq!(positions[1].end.item, 3);
+    assert_eq!(
+        s.read_stage_progress(0, Stage::Observer).unwrap().revision,
+        3
+    );
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    s.commit_owner_reflector("frozen-A", &frozen, &[]).unwrap();
+    let remaining = s
+        .prepare_owner_reflector(&expected, 1, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap();
+    assert_eq!(remaining.headers()[0].id, "C-output");
+    assert!(remaining.headers()[0].created_revision > frozen.upper_graph_revision());
+    s.commit_owner_reflector("later-C", &remaining, &[])
+        .unwrap();
+    assert!(s
+        .prepare_owner_reflector(&expected, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap()
+        .headers()
+        .is_empty());
+    assert_eq!(
+        count(&s.connection, "owner_reflector_examinations"),
+        2 + i64::from(history)
+    );
+    drop(s);
+    let mut s = acquire(d, "live");
+    assert_eq!(
+        s.commit_installed_observer(&expected, "B-empty", &bp, &[])
+            .unwrap(),
+        bresult
+    );
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::Drained
+    );
+    s.retire().unwrap();
+    assert_eq!(count(&s.connection, "accepted_receipts"), 0);
+    assert_eq!(count(&s.connection, "accepted_activations"), 0);
+    // Retain the fixture until its temp database is no longer in use.
+    historical.take();
+}
+#[test]
+fn ordered_history_first_abc_uses_common_memory_and_exact_older_batches() {
+    journey(true);
+}
+#[test]
+fn ordered_live_only_abc_uses_common_memory_without_history_imports() {
+    journey(false);
+}
+
+fn fresh() -> (TempDir, MemoryStore, MemoryOwnerBinding) {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = acquire(&d, "live");
+    let expected = s.read_memory_owner_binding().unwrap();
+    let a = turn(&s, "A", "previous", 0, "[{}]");
+    s.capture_turn_installed_live(&a, CAPTURE_FORMAT, "[{}]", &expected, &setup())
+        .unwrap();
+    (d, s, expected)
+}
+
+#[test]
+fn ordered_conflict_after_prepare_refuses_without_writes_and_preserves_receipts() {
+    for variant in 0..3 {
+        let (d, mut s, expected) = fresh();
+        let ap = next(&s, &expected);
+        let saved = s
+            .commit_installed_observer(&expected, "A", &ap, &[])
+            .unwrap();
+        let b = turn(&s, "B", "A-terminal", 1, "[{}]");
+        s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+        let prepared = next(&s, &expected);
+        let mut z = turn(&s, "late", "unrelated-parent", 3, "[{}]");
+        match variant {
+            0 => z = turn(&s, "competing-B", "A-terminal", 1, "[{}]"),
+            1 => {
+                z.admission.anchor.sequence = Some(0);
+                z.terminal.sequence = Some(4);
+                z.admission.anchor.message_position = Some(0);
+                z.terminal.message_position = Some(2);
+            }
+            _ => {
+                z.admission.anchor.sequence = None;
+                z.terminal.sequence = None;
+            }
+        }
+        s.capture_turn(&z, CAPTURE_FORMAT, "[{}]").unwrap();
+        let before = std::fs::read(path(&d)).unwrap();
+        assert_eq!(
+            s.commit_installed_observer(
+                &expected,
+                "B",
+                &prepared,
+                &[observed(&prepared, "B-output")]
+            ),
+            Err(StoreError::InvalidCursor)
+        );
+        assert_eq!(
+            s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+                .unwrap(),
+            InstalledObserverPreparation::UnsupportedPendingDelivery
+        );
+        assert_eq!(std::fs::read(path(&d)).unwrap(), before);
+        assert_eq!(
+            s.commit_installed_observer(&expected, "A", &ap, &[])
+                .unwrap(),
+            saved
+        );
+        assert_eq!(count(&s.connection, "accepted_receipts"), 1);
+        assert_eq!(count(&s.connection, "accepted_owner_outputs"), 0);
+    }
+}
+
+#[test]
+fn ordered_receipt_failure_rolls_back_graph_sources_and_checkpoint() {
+    for trigger in [
+        "CREATE TRIGGER fail BEFORE INSERT ON accepted_receipts BEGIN SELECT RAISE(ABORT,'test'); END",
+        "CREATE TRIGGER fail BEFORE INSERT ON accepted_receipts BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fail BEFORE INSERT ON accepted_owner_outputs BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fail BEFORE UPDATE OF processed_through ON scopes BEGIN SELECT RAISE(IGNORE); END",
+    ] {
+        let (d, mut s, expected) = fresh();
+        let ap = next(&s, &expected);
+        s.connection.execute_batch(trigger).unwrap();
+        let before = std::fs::read(path(&d)).unwrap();
+        assert!(s.commit_installed_observer(&expected, "A", &ap, &[observed(&ap, "A-output")]).is_err(), "{trigger}");
+        assert_eq!(std::fs::read(path(&d)).unwrap(), before);
+        for table in ["records", "source_bindings", "accepted_owner_outputs", "accepted_receipts"] {
+            assert_eq!(count(&s.connection, table), 0);
+        }
+        assert_eq!(s.read_checkpoint().unwrap().current, 0);
+        assert_eq!(s.read_stage_progress(0, Stage::Observer).unwrap().revision, 0);
+        s.connection.execute_batch("DROP TRIGGER fail").unwrap();
+        s.commit_installed_observer(&expected, "A", &ap, &[]).unwrap();
+    }
+}
+
+#[test]
+fn ordered_unrelated_future_does_not_stale_successor_but_foreign_generation_is_not_adopted() {
+    let (d, mut s, expected) = fresh();
+    let ap = next(&s, &expected);
+    s.commit_installed_observer(&expected, "A", &ap, &[])
+        .unwrap();
+    let b = turn(&s, "B", "A-terminal", 1, "[{}]");
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    let bp = next(&s, &expected);
+    let future = turn(&s, "D", "C-terminal", 3, "[{}]");
+    s.capture_turn(&future, CAPTURE_FORMAT, "[{}]").unwrap();
+    s.commit_installed_observer(&expected, "B", &bp, &[])
+        .unwrap();
+    let mut foreign = acquire(&d, "foreign");
+    let c = turn(&foreign, "C", "B-terminal", 2, "[{}]");
+    foreign.capture_turn(&c, CAPTURE_FORMAT, "[{}]").unwrap();
+    assert!(foreign
+        .prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+        .is_err());
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::UnsupportedPendingDelivery
+    );
+    assert_eq!(foreign.read_checkpoint().unwrap().current, 0);
+    assert_eq!(count(&s.connection, "accepted_receipts"), 2);
+}
+
+#[test]
+fn ordered_join_requires_parent_raw_sequence_and_message_position_without_overflow() {
+    for variant in 0..6 {
+        let (_d, mut s, expected) = fresh();
+        let ap = next(&s, &expected);
+        s.commit_installed_observer(&expected, "A", &ap, &[])
+            .unwrap();
+        let mut b = turn(&s, "B", "A-terminal", 1, "[{}]");
+        match variant {
+            0 => b.admission.anchor.effective_parent_id = Some("unproven-parent".into()),
+            1 => b.admission.anchor.sequence = Some(16),
+            2 => b.admission.anchor.message_position = Some(24),
+            3 => b.admission.anchor.sequence = None,
+            4 => b.admission.anchor.message_position = None,
+            _ => b.admission.anchor.entry_id = "A-terminal".into(),
+        }
+        s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+        assert_eq!(
+            s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+                .unwrap(),
+            InstalledObserverPreparation::UnsupportedPendingDelivery
+        );
+        assert_eq!(count(&s.connection, "accepted_receipts"), 1);
+    }
+    let d = tempfile::tempdir().unwrap();
+    let mut s = acquire(&d, "live");
+    let expected = s.read_memory_owner_binding().unwrap();
+    let mut a = turn(&s, "A", "previous", 0, "[{}]");
+    a.admission.anchor.sequence = Some(u64::MAX - 4);
+    a.terminal.sequence = Some(u64::MAX);
+    s.capture_turn_installed_live(&a, CAPTURE_FORMAT, "[{}]", &expected, &setup())
+        .unwrap();
+    let p = next(&s, &expected);
+    s.commit_installed_observer(&expected, "A", &p, &[])
+        .unwrap();
+    // An absent successor sequence must never equal checked_add overflow.
+    let mut b = turn(&s, "B", "A-terminal", 1, "[{}]");
+    b.admission.anchor.sequence = None;
+    b.terminal.sequence = None;
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::UnsupportedPendingDelivery
+    );
+}
+
+#[test]
+fn ordered_late_competing_predecessor_holds_later_work_without_erasing_commits() {
+    let (d, mut s, expected) = fresh();
+    let ap = next(&s, &expected);
+    s.commit_installed_observer(&expected, "A", &ap, &[])
+        .unwrap();
+    let b = turn(&s, "B", "A-terminal", 1, "[{}]");
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    let bp = next(&s, &expected);
+    let saved = s
+        .commit_installed_observer(&expected, "B", &bp, &[])
+        .unwrap();
+    let c = turn(&s, "C", "B-terminal", 2, "[{}]");
+    s.capture_turn(&c, CAPTURE_FORMAT, "[{}]").unwrap();
+    let cp = next(&s, &expected);
+    let conflict = turn(&s, "late-B", "A-terminal", 1, "[{}]");
+    s.capture_turn(&conflict, CAPTURE_FORMAT, "[{}]").unwrap();
+    let before = std::fs::read(path(&d)).unwrap();
+    assert_eq!(
+        s.commit_installed_observer(&expected, "C", &cp, &[]),
+        Err(StoreError::InvalidCursor)
+    );
+    assert_eq!(std::fs::read(path(&d)).unwrap(), before);
+    assert_eq!(
+        s.commit_installed_observer(&expected, "B", &bp, &[])
+            .unwrap(),
+        saved
+    );
+    assert_eq!(count(&s.connection, "accepted_receipts"), 2);
+}
+
+#[test]
+fn ordered_older_output_metadata_cannot_hide_behind_the_latest_receipt() {
+    let (d, mut s, expected) = fresh();
+    for (n, id, parent) in [(0, "A", "previous"), (1, "B", "A-terminal")] {
+        if n > 0 {
+            let t = turn(&s, id, parent, n, "[{}]");
+            s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
+        }
+        let p = next(&s, &expected);
+        s.commit_installed_observer(&expected, id, &p, &[observed(&p, &format!("{id}-output"))])
+            .unwrap();
+    }
+    let c = db(&d);
+    c.execute_batch("DROP TRIGGER accepted_owner_output_immutable; UPDATE accepted_owner_outputs SET bounds=json_set(bounds,'$.start.item',2) WHERE observer_revision=1").unwrap();
+    let before = std::fs::read(path(&d)).unwrap();
+    deny_bodies(&s.connection);
+    assert!(s
+        .prepare_owner_reflector(&expected, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .is_err());
+    assert_eq!(std::fs::read(path(&d)).unwrap(), before);
+}
+
+#[test]
+fn ordered_complete_candidate_domain_overflow_is_pending_without_body_reads() {
+    let (_d, mut s, expected) = fresh();
+    let ap = next(&s, &expected);
+    s.commit_installed_observer(&expected, "A", &ap, &[])
+        .unwrap();
+    for n in 1..=256 {
+        let id = format!("turn-{n}");
+        let t = turn(&s, &id, &format!("parent-{n}"), n, "[{}]");
+        s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
+    }
+    deny_bodies(&s.connection);
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::UnsupportedPendingDelivery
+    );
+}

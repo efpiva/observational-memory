@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 mod history;
 pub use history::*;
 mod inspection;
@@ -1039,6 +1039,7 @@ CREATE TABLE admission_targets (
     UNIQUE(scope,recorded_revision),
     UNIQUE(scope,advancement_id,recorded_revision)
 ) WITHOUT ROWID;
+CREATE INDEX captured_delivery_metadata ON admission_targets(scope,recorded_revision) WHERE capture_format IS NOT NULL;
 -- One immutable initial cut, referencing rather than copying the saved delivery.
 CREATE TABLE backfill_boundaries (
     locator TEXT NOT NULL,
@@ -1113,11 +1114,52 @@ CREATE TABLE historical_owner_outputs (
 ) WITHOUT ROWID;
 CREATE TRIGGER historical_owner_output_immutable BEFORE UPDATE ON historical_owner_outputs
 BEGIN SELECT RAISE(ABORT,'immutable historical output'); END;
+-- Startup mode and first actual capture are fixed in the capture transaction.
+CREATE TABLE accepted_activations (
+    locator TEXT NOT NULL, window INTEGER NOT NULL CHECK(window=1),
+    scope TEXT NOT NULL, advancement_id TEXT NOT NULL,
+    captured_revision INTEGER NOT NULL CHECK(typeof(captured_revision)='integer' AND captured_revision>0),
+    mode TEXT NOT NULL CHECK(mode IN ('history','live')),
+    setup TEXT NOT NULL CHECK(typeof(setup)='text' AND length(CAST(setup AS BLOB))<=4096),
+    PRIMARY KEY(locator,window), UNIQUE(scope),
+    FOREIGN KEY(locator,window) REFERENCES memory_windows(locator,id),
+    FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(scope,advancement_id,captured_revision) REFERENCES admission_targets(scope,advancement_id,recorded_revision)
+) WITHOUT ROWID;
+CREATE TRIGGER accepted_activation_complete BEFORE INSERT ON accepted_activations
+WHEN NOT EXISTS(SELECT 1 FROM admission_targets WHERE scope=NEW.scope AND advancement_id=NEW.advancement_id AND recorded_revision=NEW.captured_revision AND capture_format='delivered-messages-json-v1' AND typeof(messages_json)='text')
+BEGIN SELECT RAISE(ABORT,'incomplete activation capture'); END;
+CREATE TRIGGER accepted_activation_immutable BEFORE UPDATE ON accepted_activations
+BEGIN SELECT RAISE(ABORT,'immutable accepted activation'); END;
+-- Small examination receipts, including clean-empty. No record or capture bodies.
+CREATE TABLE accepted_receipts (
+    scope TEXT NOT NULL, owner_locator TEXT NOT NULL, window INTEGER NOT NULL CHECK(window=1),
+    ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>0),
+    predecessor INTEGER CHECK(predecessor IS NULL OR predecessor=ordinal-1),
+    advancement_id TEXT NOT NULL, captured_revision INTEGER NOT NULL CHECK(captured_revision>0),
+    delivery_digest TEXT NOT NULL CHECK(length(delivery_digest)=64),
+    batch_id TEXT NOT NULL CHECK(length(CAST(batch_id AS BLOB))<=1024),
+    batch_digest TEXT NOT NULL CHECK(length(batch_digest)=64),
+    result TEXT NOT NULL CHECK(typeof(result)='text' AND length(CAST(result AS BLOB))<=131072),
+    CHECK((ordinal=1 AND predecessor IS NULL) OR (ordinal>1 AND predecessor IS NOT NULL)),
+    PRIMARY KEY(scope,ordinal), UNIQUE(scope,captured_revision), UNIQUE(scope,batch_id),
+    UNIQUE(owner_locator,window,ordinal),
+    FOREIGN KEY(scope) REFERENCES accepted_activations(scope),
+    FOREIGN KEY(owner_locator,window) REFERENCES accepted_activations(locator,window),
+    FOREIGN KEY(scope,predecessor) REFERENCES accepted_receipts(scope,ordinal),
+    FOREIGN KEY(scope,advancement_id,captured_revision) REFERENCES admission_targets(scope,advancement_id,recorded_revision)
+) WITHOUT ROWID;
+CREATE TRIGGER accepted_receipt_immutable BEFORE UPDATE ON accepted_receipts
+BEGIN SELECT RAISE(ABORT,'immutable accepted receipt'); END;
+CREATE TRIGGER accepted_capture_immutable BEFORE UPDATE ON admission_targets
+WHEN EXISTS(SELECT 1 FROM accepted_activations WHERE scope=OLD.scope AND advancement_id=OLD.advancement_id)
+  OR EXISTS(SELECT 1 FROM accepted_receipts WHERE scope=OLD.scope AND advancement_id=OLD.advancement_id)
+BEGIN SELECT RAISE(ABORT,'immutable accepted capture'); END;
 -- Accepted output metadata, not a second source cursor or a payload copy.
 CREATE TABLE accepted_owner_outputs (
     scope TEXT NOT NULL,
     processing_start INTEGER NOT NULL CHECK(processing_start=0),
-    observer_revision INTEGER NOT NULL CHECK(observer_revision=1),
+    observer_revision INTEGER NOT NULL CHECK(typeof(observer_revision)='integer' AND observer_revision>0),
     source_revision INTEGER NOT NULL CHECK(typeof(source_revision)='integer' AND source_revision>captured_revision),
     captured_revision INTEGER NOT NULL CHECK(typeof(captured_revision)='integer' AND captured_revision>0),
     append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal>=0 AND append_ordinal<64),
@@ -1129,7 +1171,7 @@ CREATE TABLE accepted_owner_outputs (
     PRIMARY KEY(scope,processing_start,observer_revision,append_ordinal),
     UNIQUE(graph_scope,id),
     FOREIGN KEY(scope,owner_locator) REFERENCES managed_source_owners(scope,locator),
-    FOREIGN KEY(owner_locator,window) REFERENCES backfill_boundaries(locator,window),
+    FOREIGN KEY(owner_locator,window) REFERENCES accepted_activations(locator,window),
     FOREIGN KEY(scope,captured_revision) REFERENCES admission_targets(scope,recorded_revision),
     FOREIGN KEY(graph_scope,id,owner_locator,window,graph_revision,append_ordinal) REFERENCES records(scope,id,owner_locator,birth_window,created_revision,append_ordinal)
 ) WITHOUT ROWID;

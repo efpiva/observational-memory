@@ -25,7 +25,8 @@ impl Stage {
         }
     }
 }
-/// Durable delivery order only, not a native conversational coordinate.
+/// Durable source coordinate. Legacy uses capture arrival; the installed common
+/// path uses the proven turn's receipt ordinal. Neither is transcript authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
@@ -173,7 +174,7 @@ impl MemoryStore {
         input_bytes(max_bytes, MAX_STAGE_INPUT_BYTES)?;
         let tx = self.connection.unchecked_transaction()?;
         runtime::check_scope(&tx, &self.scope, true)?;
-        installed::require_legacy(&tx, &self.scope, &self.scope_key)?;
+        installed::require_legacy(&tx, &self.scope, &self.scope_key, window)?;
         let progress = read_progress(&tx, &self.scope_key, window, Stage::Observer)?;
         let result = observer_input(&tx, &self.scope_key, &self.scope, &progress, max_bytes)?;
         tx.commit()?;
@@ -249,7 +250,12 @@ impl MemoryStore {
                 input.processing_start,
             )?),
             None => {
-                installed::require_legacy(&tx, &self.scope, &self.scope_key)?;
+                installed::require_legacy(
+                    &tx,
+                    &self.scope,
+                    &self.scope_key,
+                    input.processing_start,
+                )?;
                 None
             }
         };
@@ -259,25 +265,39 @@ impl MemoryStore {
             input.processing_start,
             Stage::Observer,
         )?;
-        if let Some(saved) = reconcile(&progress, batch_id, &digest)? {
+        let replay = if route.is_some() {
+            installed::reconcile_receipt(&tx, &self.scope_key, batch_id, &digest)?
+        } else {
+            reconcile(&progress, batch_id, &digest)?
+        };
+        if let Some(saved) = replay {
             return Ok(saved);
         }
         stage_revision(&progress, input.expected_stage_revision)?;
-        if let Some(link) = &route {
-            installed::ready(&tx, &self.scope, &self.scope_key, expected.unwrap(), link)?;
-        }
-        let current = observer_input(
-            &tx,
-            &self.scope_key,
-            &self.scope,
-            &progress,
-            input.max_bytes,
-        )?;
+        let current = if let Some(link) = &route {
+            match installed::input(
+                &tx,
+                &self.scope,
+                &self.scope_key,
+                expected.unwrap(),
+                link,
+                &progress,
+                input.max_bytes,
+            )? {
+                InstalledObserverPreparation::Ready(input) => Some(input),
+                _ => return Err(StoreError::InvalidCursor),
+            }
+        } else {
+            observer_input(
+                &tx,
+                &self.scope_key,
+                &self.scope,
+                &progress,
+                input.max_bytes,
+            )?
+        };
         if current.as_ref() != Some(input) {
             return Err(StoreError::InvalidCursor);
-        }
-        if let Some(link) = &route {
-            installed::check_first(&progress, input, link)?;
         }
         let verified = VerifiedAccepted(current.as_ref().ok_or(StoreError::InvalidCursor)?);
         let mut positions = Vec::with_capacity(records.len());
@@ -343,14 +363,33 @@ impl MemoryStore {
             cursor,
             records,
         )?;
-        tx.execute(
+        let frontier = if let Some(route) = &route {
+            installed::save_receipt(
+                &tx,
+                &self.scope_key,
+                route,
+                batch_id,
+                &digest,
+                input,
+                &result,
+            )?;
+            installed::arrival_frontier(&tx, &self.scope_key)?
+        } else {
+            input.captured_revision
+        };
+        let updated = tx.execute(
             "UPDATE scopes SET processed_through=?1 WHERE identity=?2 AND processing_start=?3",
             params![
-                input.captured_revision as i64,
+                frontier as i64,
                 self.scope_key,
                 input.processing_start as i64
             ],
         )?;
+        // Legacy archived windows may finish without changing the active pair.
+        // The installed slice is active-initial-window only and must write it.
+        if route.is_some() && updated != 1 {
+            return Err(StoreError::InvalidStoredData);
+        }
         tx.commit()?;
         Ok(result)
     }
@@ -808,14 +847,27 @@ pub(super) fn read_progress(
     {
         return Err(StoreError::InvalidStoredData);
     }
-    if stage == Stage::Observer
-        && window == active_start as u64
-        && cursor
+    if stage == Stage::Observer && window == active_start as u64 {
+        if installed::destination(c, key, window)?.is_some() {
+            let (count, max): (u64, u64) = c.query_row(
+                "SELECT count(*),coalesce(max(ordinal),0) FROM accepted_receipts WHERE scope=?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if rev as u64 > installed::MAX_ORDERED_DELIVERIES as u64
+                || count != rev as u64
+                || max != rev as u64
+                || installed::arrival_frontier(c, key)? != active_current as u64
+            {
+                return Err(StoreError::InvalidStoredData);
+            }
+        } else if cursor
             != (StageCursor::Observer {
                 captured_revision: active_current as u64,
             })
-    {
-        return Err(StoreError::InvalidStoredData);
+        {
+            return Err(StoreError::InvalidStoredData);
+        }
     }
     validate_saved_progress(
         c,
@@ -864,10 +916,11 @@ pub(super) fn validate_saved_progress(
             if *captured_revision >= window && *captured_revision <= actual =>
         {
             if *captured_revision != 0 {
-                let found: bool = if let Some(b) = &destination {
-                    // The immutable saved boundary already proves capture completeness.
-                    // Do not hydrate or even select protected body columns on reopen.
-                    *captured_revision == b.recorded_revision
+                let found: bool = if destination.is_some() {
+                    // Exact per-delivery metadata survives later stage commits.
+                    // No protected capture bodies are needed on reopen.
+                    let receipt = installed::read_receipt(c, key, revision)?;
+                    *captured_revision == receipt.captured_revision
                 } else {
                     c.query_row("SELECT EXISTS(SELECT 1 FROM admission_targets WHERE scope=?1 AND recorded_revision=?2 AND capture_format IS NOT NULL AND messages_json IS NOT NULL)",params![key,*captured_revision as i64],|r|r.get(0))?
                 };
@@ -920,6 +973,12 @@ pub(super) fn validate_saved_progress(
         // Destination validation is separate from the legacy position contract.
         // Never accept a lookup in either namespace as a fallback.
         if destination.is_some() {
+            let receipt = installed::read_receipt(c, key, revision)?;
+            if receipt.batch_id != id.as_deref().unwrap_or("")
+                || receipt.batch_digest != digest.as_deref().unwrap_or("")
+            {
+                return Err(StoreError::InvalidStoredData);
+            }
             installed::validate_outputs(c, key, &saved, revision)?;
         } else {
             for (ordinal, id) in saved.record_ids.iter().enumerate() {
@@ -994,7 +1053,7 @@ fn persisted_source_position_in(
     c: &Connection,
     key: &str,
     source: &SourceReference,
-    boundary: Option<&BackfillBoundary>,
+    boundary: Option<&installed::Activation>,
 ) -> Result<SourcePosition> {
     let (reference, origin): (String, String) = c.query_row("SELECT CASE WHEN length(CAST(s.binding AS BLOB))<=16384 THEN s.binding END, CASE WHEN length(CAST(b.origin AS BLOB))<=16384 THEN b.origin END FROM sources s JOIN source_bindings b ON b.scope=s.scope AND b.id=s.id WHERE s.scope=?1 AND s.id=?2", params![key,source.entry_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(StoreError::InvalidStoredData)?;
     if decode::<SourceReference>(&reference)? != *source {
@@ -1019,8 +1078,7 @@ fn persisted_source_position_in(
     }
     let found: bool = if let Some(b) = boundary {
         scope_key(&b.capture_scope)? == key
-            && b.target.advancement_id == advancement_id
-            && b.recorded_revision == captured_revision
+            && c.query_row("SELECT EXISTS(SELECT 1 FROM accepted_receipts WHERE scope=?1 AND advancement_id=?2 AND captured_revision=?3)",params![key,advancement_id,captured_revision as i64],|r|r.get::<_,bool>(0))?
     } else {
         c.query_row("SELECT EXISTS(SELECT 1 FROM admission_targets WHERE scope=?1 AND advancement_id=?2 AND recorded_revision=?3 AND capture_format IS NOT NULL AND messages_json IS NOT NULL)",params![key,advancement_id,captured_revision as i64],|r|r.get(0))?
     };
@@ -1029,7 +1087,11 @@ fn persisted_source_position_in(
     }
     Ok(SourcePosition {
         segment: 1,
-        item: captured_revision,
+        item: if boundary.is_some() {
+            installed::source_ordinal(c, key, captured_revision)?
+        } else {
+            captured_revision
+        },
         message: message_index,
         fragment: 0,
     })
