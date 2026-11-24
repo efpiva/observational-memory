@@ -52,24 +52,43 @@ export type PreparedSnapshot = Extract<InitialHistorySnapshotResult, { status: "
 declare const acquisitionBrand: unique symbol;
 /** Invocation-owned lazy source, minted only by this acquisition consumer. */
 export type InitialHistorySnapshotAcquisition = (() => Promise<PreparedSnapshot>) & { readonly [acquisitionBrand]: true };
-const acquisitions = new WeakMap<InitialHistorySnapshotAcquisition, NativeHistoryContainerBinding>();
+interface AcquiredHistorySnapshot {
+  readonly kind: "original" | "reacquired";
+  readonly snapshot: PreparedSnapshot;
+}
+const acquisitions = new WeakMap<InitialHistorySnapshotAcquisition, {
+  readonly binding: NativeHistoryContainerBinding;
+  readonly consume: () => Promise<AcquiredHistorySnapshot>;
+}>();
 /** Internal identity check, not an authorization grant. */
 export function historyAcquisitionBinding(acquire: InitialHistorySnapshotAcquisition): NativeHistoryContainerBinding {
-  const binding = acquisitions.get(acquire);
-  if (!binding) return unavailable();
-  return binding;
+  const owned = acquisitions.get(acquire);
+  if (!owned) return unavailable();
+  return owned.binding;
+}
+/** Storage consumes the private acquisition closure, not caller-supplied provenance.
+ * Only the guarded full-array reader can produce the reacquired branch. Supplying even
+ * a genuinely prepared snapshot selects original reuse, never a fresh-read assertion. */
+export function consumeInitialHistorySnapshotAcquisition(acquire: InitialHistorySnapshotAcquisition): Promise<AcquiredHistorySnapshot> {
+  const owned = acquisitions.get(acquire);
+  if (!owned) return unavailable();
+  return owned.consume();
 }
 
 /** A service invocation may reuse its already-owned prepared snapshot. A restarted
  * invocation omits it and must reacquire under fresh container authority. Storage still
- * independently validates the exact descriptor, extent and chunks before any mutation.
+ * independently validates the exact prefix descriptor/chunks before any mutation, and
+ * distinguishes original full-read diagnostics from a newly validated read's diagnostics.
  * Merely constructing this function performs no source read or policy check.
  */
 export function createInitialHistorySnapshotAcquisition(request: HistoryIntakeRequest, capability: NativeHistoryContainerCapability,
   prepared?: PreparedSnapshot, loadModule: HistoryIntakeModuleLoader = specifier => import(specifier)): InitialHistorySnapshotAcquisition {
   const { binding, firstDeliveredMessage } = ownRequest(request);
-  const acquire = (async () => prepared ?? acquireOwnedSnapshot(binding, firstDeliveredMessage, capability, loadModule)) as InitialHistorySnapshotAcquisition;
-  acquisitions.set(acquire, binding);
+  const consume: () => Promise<AcquiredHistorySnapshot> = prepared === undefined
+    ? async () => Object.freeze({ kind: "reacquired", snapshot: await acquireOwnedSnapshot(binding, firstDeliveredMessage, capability, loadModule) })
+    : async () => Object.freeze({ kind: "original", snapshot: prepared });
+  const acquire = (async () => (await consume()).snapshot) as InitialHistorySnapshotAcquisition;
+  acquisitions.set(acquire, Object.freeze({ binding, consume }));
   return Object.freeze(acquire);
 }
 const unavailable = (): never => { throw new Error("OM_HISTORY_INTAKE_UNAVAILABLE"); };

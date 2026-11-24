@@ -6,6 +6,7 @@ import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { HistoricalDescriptor, HistoricalImportStatus } from "@efpiva/observational-memory/runtime-store";
 import { descriptor, ownTurn } from "./capture-data.ts";
 import { HISTORY_INTAKE_LIMITS, prepareInitialHistorySnapshot } from "./history-correspondence.ts";
+import type { HistoryIntakeLimits } from "./history-correspondence.ts";
 import { createInitialHistorySnapshotAcquisition, historyAcquisitionBinding } from "./history-intake.ts";
 import type { HistoryIntakeRequest, NativeHistoryContainerCapability, PreparedSnapshot } from "./history-intake.ts";
 import { storeInitialHistorySnapshot } from "./history-intake-storage.ts";
@@ -17,7 +18,7 @@ function deferred<T>() {
   const promise = new Promise<T>(yes => { resolve = yes; });
   return { promise, resolve };
 }
-function fixture() {
+function fixture(limits: Partial<HistoryIntakeLimits> = {}) {
   const scope = { hostNamespace: "synthetic", persistenceDomain: "local", agentId: "source", nativeStoreId: "/synthetic/native.sqlite",
     sessionKey: "key", sessionId: "session", lineageId: "lineage", nativeGeneration: "generation", pluginScopeEpoch: "epoch" };
   const message = { role: "user", content: "activation" };
@@ -30,12 +31,12 @@ function fixture() {
     captureScope: scope, historicalScope: { ...scope, nativeGeneration: null },
     capture: { recordedRevision: "2", target: descriptor(turn, scope.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: turn.messagesJson },
     windowId: "window", configurationRevision: "a".repeat(64), hostProfile: "openclaw-2026.11.5",
-    sourceFormat: "openclaw-2026.11.5/retained-events-v1", importId: "initial-history", limits: HISTORY_INTAKE_LIMITS };
+    sourceFormat: "openclaw-2026.11.5/retained-events-v1", importId: "initial-history", limits: { ...HISTORY_INTAKE_LIMITS, ...limits } };
   const events = Array.from({ length: 20 }, (_, i) => ({ type: "message", id: `old-${i}`, parentId: i ? `old-${i - 1}` : null,
     timestamp: i, message: { role: "user", content: `earlier café 漢字 ${i}` } }));
   const inventory = [...events, { type: "message", id: "admission", parentId: "old-19", timestamp: 30, message }];
   const snapshot = prepareInitialHistorySnapshot({ events: inventory, captureScope: scope, historicalScope: sourceRequest.historicalScope,
-    target: sourceRequest.capture.target, firstDeliveredMessage: message, importId: sourceRequest.importId });
+    target: sourceRequest.capture.target, firstDeliveredMessage: message, importId: sourceRequest.importId, limits: sourceRequest.limits });
   if (snapshot.status !== "prepared") assert.fail(snapshot.code);
   const request = { databasePath: "/synthetic/om.sqlite", expected: snapshot.descriptor, extent: snapshot.extent };
   const authority = new AsyncLocalStorage<HistoryIntakeStorageBinding>();
@@ -169,6 +170,8 @@ test("fresh -> interrupted issued append -> new invocation reacquires and resume
   await assert.rejects(f.run(f.acquire(regroup(f.snapshot, 3))), unavailable);
   assert.equal(f.state.entries.length, 3); assert.equal(f.state.metadata?.sealed, false);
   f.state.closed = false; f.state.afterNative = () => {}; f.state.calls = [];
+  f.inventory.push({ type: "message", id: "later", parentId: "admission", timestamp: 31,
+    message: { role: "user", content: "a later live turn" } });
   const result = await f.run(f.acquire());
   assert.equal(result.status, "sealed"); assert.equal(f.state.reads, 1);
   assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" },
@@ -176,6 +179,81 @@ test("fresh -> interrupted issued append -> new invocation reacquires and resume
     { operation: "append_historical_entries", start: 3, count: 13 },
     { operation: "append_historical_entries", start: 16, count: 4 },
     { operation: "seal_historical_import" }, { operation: "read_historical_import_status" }]);
+});
+
+test("INTAKE-RESUME-001: saved prefix resumes with a validated newer live suffix, without adopting it", async () => {
+  const f = fixture(); seed(f, 3);
+  f.inventory.push({ type: "message", id: "later", parentId: "admission", timestamp: 31,
+    message: { role: "user", content: "a later live turn" } });
+  const refreshed = prepareInitialHistorySnapshot({ events: f.inventory, captureScope: f.sourceRequest.captureScope,
+    historicalScope: f.sourceRequest.historicalScope, target: f.sourceRequest.capture.target,
+    firstDeliveredMessage: f.inventory[20].message, importId: f.sourceRequest.importId, limits: f.sourceRequest.limits });
+  if (refreshed.status !== "prepared") assert.fail(refreshed.code);
+  assert.deepEqual(refreshed.descriptor, f.snapshot.descriptor); assert.deepEqual(refreshed.chunks, f.snapshot.chunks);
+  assert.equal(f.snapshot.extent.retainedEventCount, 21); assert.equal(refreshed.extent.retainedEventCount, 22);
+  assert.ok(refreshed.extent.retainedEncodedBytes > f.snapshot.extent.retainedEncodedBytes);
+  const result = await f.run(f.acquire());
+  assert.equal(result.status, "sealed"); assert.deepEqual(result.metadata.descriptor, f.snapshot.descriptor);
+  assert.equal(result.metadata.storedEventCount, "20"); assert.equal(f.state.reads, 1);
+  assert.deepEqual(f.state.entries, f.snapshot.chunks.flatMap(c => c.entries));
+  assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" },
+    { operation: "append_historical_entries", start: 0, count: 3 },
+    { operation: "append_historical_entries", start: 3, count: 13 },
+    { operation: "append_historical_entries", start: 16, count: 4 },
+    { operation: "seal_historical_import" }, { operation: "read_historical_import_status" }]);
+});
+
+test("INTAKE-RESUME-001: a supplied preparation cannot assert newer full-read diagnostics", async () => {
+  for (const kind of ["invented-diagnostics", "read-then-supplied"] as const) {
+    const f = fixture(); seed(f, 3);
+    f.inventory.push({ type: "message", id: "later", parentId: "admission", timestamp: 31,
+      message: { role: "user", content: "a later live turn" } });
+    let supplied: PreparedSnapshot;
+    if (kind === "read-then-supplied") supplied = await f.acquire()();
+    else {
+      supplied = structuredClone(f.snapshot);
+      (supplied.extent as any).retainedEventCount++; (supplied.extent as any).retainedEncodedBytes++;
+    }
+    assert.deepEqual(supplied.descriptor, f.snapshot.descriptor); assert.deepEqual(supplied.chunks, f.snapshot.chunks);
+    // Passing a prepared object always means original reuse. Neither invented diagnostics
+    // nor a transferred read result can opt into the storage-owned fresh-read branch.
+    await assert.rejects(f.run(f.acquire(supplied)), unavailable);
+    assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }]);
+    assert.equal(f.state.reads, kind === "read-then-supplied" ? 1 : 0); assert.equal(f.state.entries.length, 3);
+  }
+});
+
+test("INTAKE-RESUME-001: newer reads still refuse malformed/oversize suffixes, changed prefix and mismatched admission", async () => {
+  const originalBytes = fixture().snapshot.extent.retainedEncodedBytes;
+  for (const mode of ["parent", "duplicate-id", "unsupported", "event-cap", "byte-cap", "single-event-cap", "prefix", "admission"] as const) {
+    const f = fixture(mode === "event-cap" ? { maxEvents: 21 } : mode === "byte-cap" ? { maxEncodedBytes: originalBytes }
+      : mode === "single-event-cap" ? { maxEventBytes: 256 } : {});
+    seed(f, 3);
+    f.inventory.push({ type: "message", id: "later", parentId: "admission", timestamp: 31,
+      message: { role: "user", content: "a later live turn" } });
+    const suffix = f.inventory.at(-1)!;
+    if (mode === "parent") suffix.parentId = "old-19";
+    if (mode === "duplicate-id") suffix.id = "old-0";
+    if (mode === "unsupported") suffix.type = "unrecognized";
+    if (mode === "single-event-cap") suffix.message.content = "x".repeat(256);
+    if (mode === "prefix") f.inventory[0].message.content = "changed retained prefix";
+    if (mode === "admission") f.inventory[20].message.content = "changed admission message";
+    await assert.rejects(f.run(f.acquire()), unavailable);
+    assert.equal(f.state.reads, 1, mode); assert.equal(f.state.metadata?.sealed, false, mode);
+    assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }], mode);
+    assert.deepEqual(f.state.entries, f.snapshot.chunks.flatMap(c => c.entries).slice(0, 3), mode);
+  }
+});
+
+test("INTAKE-RESUME-001: a newer valid suffix never bypasses saved-prefix duplicate comparison", async () => {
+  const f = fixture(); seed(f, 3);
+  f.inventory.push({ type: "message", id: "later", parentId: "admission", timestamp: 31,
+    message: { role: "user", content: "a later live turn" } });
+  (f.state.entries[2].native as any).timestamp = { kind: "unknown" };
+  await assert.rejects(f.run(f.acquire()), unavailable);
+  assert.equal(f.state.reads, 1); assert.equal(f.state.entries.length, 3); assert.equal(f.state.metadata?.sealed, false);
+  assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" },
+    { operation: "append_historical_entries", start: 0, count: 3 }]);
 });
 
 test("forged/changed snapshots and source bounds refuse before any mutation or suffix", async () => {

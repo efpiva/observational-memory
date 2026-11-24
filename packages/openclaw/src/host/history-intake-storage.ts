@@ -6,7 +6,7 @@ import { historicalDescriptor } from "@efpiva/observational-memory/historical-so
 import { captureRuntimeRequest } from "@efpiva/observational-memory/runtime-store-wire";
 import type { HistoricalDescriptor, HistoricalImportStatus, HistoricalInputEntry, RuntimeResult, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { HistoricalAppendChunk, HistoryPrefixExtent } from "./history-correspondence.ts";
-import { historyAcquisitionBinding } from "./history-intake.ts";
+import { consumeInitialHistorySnapshotAcquisition, historyAcquisitionBinding } from "./history-intake.ts";
 import type { InitialHistorySnapshotAcquisition, NativeHistoryContainerBinding } from "./history-intake.ts";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 
@@ -17,6 +17,9 @@ export interface HistoryIntakeStorageRequest {
   /** Already durably bound by the future owner to THIS installed intake and source cut.
    * Import IDs, equal counts and this consumer's validation cannot establish that link. */
   readonly expected: HistoricalDescriptor;
+  /** Original preparation's extent. endOrdinalExclusive/boundaryEntryId/prefixEncodedBytes
+   * freeze the cut. retained* diagnose that full read, not the durable source identity;
+   * only an internally validated reacquisition can supply different read diagnostics. */
   readonly extent: HistoryPrefixExtent;
 }
 type IntakeOperation = "lookup" | "validate_snapshot" | "begin" | "verify_prefix" | "append" | "seal";
@@ -55,6 +58,10 @@ function ownExtent(value: unknown): HistoryPrefixExtent {
   return Object.freeze({ endOrdinalExclusive: e.endOrdinalExclusive as number, boundaryEntryId: text(e.boundaryEntryId, 4096),
     prefixEncodedBytes: e.prefixEncodedBytes as number, retainedEventCount: e.retainedEventCount as number, retainedEncodedBytes: e.retainedEncodedBytes as number });
 }
+function checkReadLimits(extent: HistoryPrefixExtent, source: NativeHistoryContainerBinding): void {
+  if (extent.retainedEventCount <= extent.endOrdinalExclusive || extent.retainedEventCount > source.limits.maxEvents
+    || extent.retainedEncodedBytes <= extent.prefixEncodedBytes || extent.retainedEncodedBytes > source.limits.maxEncodedBytes) unavailable();
+}
 function array(value: unknown, max: number): readonly unknown[] {
   if (!Array.isArray(value) || types.isProxy(value) || value.length > max || Reflect.ownKeys(value).length !== value.length + 1) return unavailable();
   return value;
@@ -69,11 +76,17 @@ function member(values: readonly unknown[], i: number): unknown {
  * LF framing; never encode/concatenate a second full source, or retain parsed event bodies.
  * The native codec also owns/validates metadata and the <=16 / 2MiB command bounds.
  */
-function ownChunks(value: unknown, request: HistoryIntakeStorageRequest, storedCount: number, storedBytes: number, maxEventBytes: number): readonly HistoricalAppendChunk[] {
+function ownChunks(value: unknown, request: HistoryIntakeStorageRequest, storedCount: number, storedBytes: number,
+  source: NativeHistoryContainerBinding, kind: "original" | "reacquired"): readonly HistoricalAppendChunk[] {
   const s = plainData(value, ["status", "extent", "descriptor", "chunks"]);
   if (s.status !== "prepared") return unavailable();
   equal(historicalDescriptor(s.descriptor, request.expected.scope), request.expected);
-  equal(ownExtent(s.extent), request.extent);
+  const extent = ownExtent(s.extent);
+  checkReadLimits(extent, source);
+  if (kind === "original") equal(extent, request.extent);
+  else for (const k of ["endOrdinalExclusive", "boundaryEntryId", "prefixEncodedBytes"] as const) {
+    if (extent[k] !== request.extent[k]) return unavailable();
+  }
   const groups = array(s.chunks, Number(request.expected.expectedEventCount));
   const result: HistoricalAppendChunk[] = [], seen = new Set<string>(), hash = createHash("sha256");
   let count = 0, bytes = 0, prefixBytes = 0, previous: string | null = null;
@@ -86,7 +99,7 @@ function ownChunks(value: unknown, request: HistoryIntakeStorageRequest, storedC
       scope: request.expected.scope, descriptor: request.expected, startOrdinal: group.startOrdinal,
       entries: Array.from({ length: values.length }, (_, j) => member(values, j)) }).command.entries as readonly HistoricalInputEntry[];
     for (const entry of entries) {
-      if (Buffer.byteLength(entry.rawJson) > maxEventBytes) return unavailable();
+      if (Buffer.byteLength(entry.rawJson) > source.limits.maxEventBytes) return unavailable();
       const raw = JSON.parse(entry.rawJson) as Record<string, unknown>;
       if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.id !== entry.native.entryId || seen.has(entry.native.entryId)) return unavailable();
       const header = raw.type === "session";
@@ -120,9 +133,8 @@ export async function storeInitialHistorySnapshot(input: HistoryIntakeStorageReq
     const expected = historicalDescriptor(r.expected, source.historicalScope), extent = ownExtent(r.extent);
     if (expected.importId !== source.importId || expected.sourceFormat !== source.sourceFormat
       || extent.boundaryEntryId !== source.boundary.target.admission.anchor.entryId
-      || String(extent.endOrdinalExclusive) !== expected.expectedEventCount || String(extent.prefixEncodedBytes) !== expected.expectedEncodedBytes
-      || extent.retainedEventCount <= extent.endOrdinalExclusive || extent.retainedEventCount > source.limits.maxEvents
-      || extent.retainedEncodedBytes <= extent.prefixEncodedBytes || extent.retainedEncodedBytes > source.limits.maxEncodedBytes) return unavailable();
+      || String(extent.endOrdinalExclusive) !== expected.expectedEventCount || String(extent.prefixEncodedBytes) !== expected.expectedEncodedBytes) return unavailable();
+    checkReadLimits(extent, source);
     const request = Object.freeze({ databasePath, expected, extent });
     if (!capability || typeof capability.assertLive !== "function" || typeof capability.checkCurrent !== "function" || typeof capability.guard !== "function") return unavailable();
     const live = capability.assertLive.bind(capability), check = capability.checkCurrent.bind(capability), guard = capability.guard.bind(capability);
@@ -171,8 +183,8 @@ export async function storeInitialHistorySnapshot(input: HistoryIntakeStorageReq
     if (initial?.sealed) return confirmed(initial); // No acquisition, model or writes.
     const savedCount = Number(initial?.storedEventCount ?? "0"), savedBytes = Number(initial?.storedEncodedBytes ?? "0");
     // Capture/validate synchronously at acquisition delivery, before another authority await.
-    const chunks = await run(binding("validate_snapshot"), () => acquire().then(snapshot =>
-      ownChunks(snapshot, request, savedCount, savedBytes, source.limits.maxEventBytes)));
+    const chunks = await run(binding("validate_snapshot"), () => consumeInitialHistorySnapshotAcquisition(acquire).then(({ snapshot, kind }) =>
+      ownChunks(snapshot, request, savedCount, savedBytes, source, kind)));
     if (!initial && ok(await run(binding("begin"), () => begin(described))).outcome !== "stored") return unavailable();
     async function send(group: HistoricalAppendChunk, from: number, to: number, duplicate: boolean): Promise<void> {
       if (from === to) return;
