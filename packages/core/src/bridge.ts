@@ -43,16 +43,16 @@ export type { AdmissionReadRequest, AdmissionReadResult, AdmissionDescriptor, Ad
 
 /** Development shape only. No authorization, native ACK or runnable work. */
 export interface BindingInfo {
-  apiVersion: 28;
+  apiVersion: 29;
   historicalFragmentWireVersion: 1;
   memoryViewWireVersion: 1;
-  runtimeStoreWireVersion: 2;
+  runtimeStoreWireVersion: 3;
   workWireVersion: 1;
   stageWireVersion: 1;
   sourceWireVersion: 1;
   jsonWireVersion: 1;
   coreVersion: string;
-  storeSchemaVersion: 15;
+  storeSchemaVersion: 19;
   admissionWireVersion: 1;
   recordingWireVersion: 1;
 }
@@ -78,10 +78,10 @@ const require = createRequire(import.meta.url);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 function bindingInfo(value: unknown): BindingInfo {
   const info = plainData(value, ["apiVersion", "historicalFragmentWireVersion", "coreVersion", "storeSchemaVersion", "admissionWireVersion", "recordingWireVersion", "jsonWireVersion", "sourceWireVersion", "stageWireVersion", "runtimeStoreWireVersion", "workWireVersion", "memoryViewWireVersion"]);
-  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 28 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 2 || info.stageWireVersion !== 1 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 15 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
+  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 29 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 1 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 19 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
     || typeof info.coreVersion !== "string" || info.coreVersion.length > 256
     || info.coreVersion.trim() !== info.coreVersion || !semver.test(info.coreVersion)) throw new Error("INCOMPATIBLE_BINDING");
-  return { apiVersion: 28, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 2, stageWireVersion: 1, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 15, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+  return { apiVersion: 29, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 1, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 19, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 }
 
 /** Load only the explicit development addon. Never builds/downloads or falls back. */

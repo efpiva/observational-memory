@@ -16,7 +16,7 @@ const addon = fileURLToPath(new URL("../../../.native/om-node.node", import.meta
 const store = loadNativeBinding(addon).runtimeStore;
 const raw = createRequire(import.meta.url)(addon) as { runtimeStoreCommand(s: string): Promise<string> };
 const sha = (domain: string, s: string) => createHash("sha256").update(domain).update(s).digest("hex");
-const error = (code: string) => ({ wireVersion: 2, status: "error", code });
+const error = (code: string) => ({ wireVersion: 3, status: "error", code });
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") throw Error("persistence refused"); return r.result; }
 function nonnull<T>(v: T | null): T { assert.notEqual(v, null); return v!; }
 async function fixture(count = 3) {
@@ -50,7 +50,7 @@ async function seal(f: Awaited<ReturnType<typeof fixture>>) {
 test("actual historical addon routes retain exact source bytes and confirmed commits across reopen/replay/cuts/reset/retirement", async () => {
   const f = await fixture();
   try {
-    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 28); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 15);
+    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 29); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 19);
     assert.equal(ok(await store.readHistoricalImportStatus({ ...f.scoped, importId: "history" })), null);
     // Seed independent accepted delivery and clean-empty ordinary progress, not a historical adoption.
     const s = f.scoped.scope, messagesJson = '[{"role":"user","content":"ordinary"}]';
@@ -123,8 +123,8 @@ test("actual historical addon routes retain exact source bytes and confirmed com
 test("actual raw transport rejects malformed/duplicate/unknown commands and nested scopes without implicit acquisition", async () => {
   const f = await fixture(1);
   try {
-    const command = { operation: "begin_historical_import", scope: f.scoped.scope, descriptor: f.descriptor }, wire = { wireVersion: 2, databasePath: f.databasePath, command };
-    for (const input of ["{", '{"wireVersion":2,"wireVersion":2}', JSON.stringify(wire).replace('"operation":"begin_historical_import"', '"operation":"begin_historical_import","operation":"begin_historical_import"'), JSON.stringify({ ...wire, command: { ...command, operation: "unknown" } }), JSON.stringify({ ...wire, extra: true }), JSON.stringify({ ...wire, command: { ...command, extra: true } }), JSON.stringify({ ...wire, command: { ...command, descriptor: { ...f.descriptor, expectedEventCount: "01" } } })]) assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(input)), error("INVALID_REQUEST"));
+    const command = { operation: "begin_historical_import", scope: f.scoped.scope, descriptor: f.descriptor }, wire = { wireVersion: 3, databasePath: f.databasePath, command };
+    for (const input of ["{", '{"wireVersion":3,"wireVersion":3}', JSON.stringify(wire).replace('"operation":"begin_historical_import"', '"operation":"begin_historical_import","operation":"begin_historical_import"'), JSON.stringify({ ...wire, command: { ...command, operation: "unknown" } }), JSON.stringify({ ...wire, extra: true }), JSON.stringify({ ...wire, command: { ...command, extra: true } }), JSON.stringify({ ...wire, command: { ...command, descriptor: { ...f.descriptor, expectedEventCount: "01" } } })]) assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(input)), error("INVALID_REQUEST"));
     const before = readFileSync(f.databasePath);
     for (const key of Object.keys(f.scoped.scope)) {
       const descriptor = { ...f.descriptor, scope: { ...f.scoped.scope, [key]: "foreign" } };
@@ -164,7 +164,7 @@ test("record-bound reads do not hydrate raw historical sources; explicit source 
     assert.equal(nonnull(ok(await store.prepareHistoricalReflector({ ...f.request, limit: 64, maxBytes: 2097152 }))).observations[0].record.id, "observation");
     assert.deepEqual(await store.readSealedHistoricalEntries({ ...f.request, startOrdinal: "0", limit: 16, maxBytes: 2097152 }), error("INVALID_STORED_DATA"));
     const malformed = { ...body, record: { ...body.record, text: "altered" } };
-    const transport = createRuntimeStore(() => JSON.stringify({ wireVersion: 2, status: "ok", operation: "read_historical_record_body", scope: f.scoped.scope, result: malformed }));
+    const transport = createRuntimeStore(() => JSON.stringify({ wireVersion: 3, status: "ok", operation: "read_historical_record_body", scope: f.scoped.scope, result: malformed }));
     assert.deepEqual(await transport.readHistoricalRecordBody(request), error("INVALID_REPLY"));
   } finally { f.clean(); }
 });
@@ -215,7 +215,7 @@ test("actual bound source reads check all headers before raw hydration and never
     assert.deepEqual(ok(await store.readHistoricalSourceHeaders(request)), page, "same-byte raw corruption is invisible to metadata");
     const bound = { ...f.request, headers: page.headers.slice(0, 2), maxBytes: 2097152 };
     const changed = bound.headers.map((h, i) => i === 1 ? { ...h, native: { ...h.native, entryId: "mutated" } } : h);
-    const command = { operation: "read_historical_entries_bound", scope: f.scoped.scope, descriptor: f.descriptor, headers: changed, maxBytes: 2097152 }, wire = { wireVersion: 2, databasePath: f.databasePath, command };
+    const command = { operation: "read_historical_entries_bound", scope: f.scoped.scope, descriptor: f.descriptor, headers: changed, maxBytes: 2097152 }, wire = { wireVersion: 3, databasePath: f.databasePath, command };
     assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(wire))), error("READ_BINDING_MISMATCH"), "later header mismatch precedes earlier body corruption");
     assert.deepEqual(await store.readHistoricalEntriesBound(bound), error("INVALID_STORED_DATA"));
     const later = ok(await store.readHistoricalEntriesBound({ ...f.request, headers: page.headers.slice(1, 2), maxBytes: 2097152 })); assert.equal(later.entries[0].rawJson, f.entries[1].rawJson);

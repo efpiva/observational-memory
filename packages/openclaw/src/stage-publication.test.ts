@@ -28,7 +28,7 @@ function fixture(stage: "observer" | "reflector" = "observer") {
     dispose() { disposed++; } } as unknown as PolicyBoundary;
   return { controller, context, request, result, get writes() { return writes; }, get disposed() { return disposed; },
     async run(output: NativeStageResult = result, beforeReturn?: () => void) { return publishStage({ context, request, runStage: async () => { beforeReturn?.(); return output; }, createPolicy: () => policy,
-      async commit() { writes++; return { wireVersion: 2, status: "ok", scope, result: {} }; }, confirmed: () => true }); } };
+      async commit() { writes++; return { wireVersion: 3, status: "ok", scope, result: {} }; }, confirmed: () => true }); } };
 }
 async function refusal(h: ReturnType<typeof fixture>, result: NativeStageResult, beforeReturn?: () => void) {
   let error: unknown;

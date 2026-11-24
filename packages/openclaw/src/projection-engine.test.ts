@@ -254,7 +254,7 @@ async function fixture(options: { recentTokens?: number; memoryText?: string; st
 test("ALPHA-CONTEXT-001 first-addition-only consumer retains exact S1 through later success and refusal", async () => {
   let refuseRead = false;
   const f = await fixture({ store: s => ({ ...s, async readSelectedProjection(r) {
-    if (refuseRead) return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" };
+    if (refuseRead) return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" };
     return s.readSelectedProjection(r);
   } }) });
   try {
@@ -512,8 +512,8 @@ for (const mode of ["selected", "body", "render", "rebuilding", "tail", "invalid
     const f = await fixture({ sinkThrows: true,
       view: { ...binding, async renderCurrentMemory(r) { if (failing && mode === "render") throw Error("SECRET render body"); return binding.renderCurrentMemory(r); } },
       store: s => ({ ...s,
-        async readSelectedProjection(r) { if (failing && mode === "selected") return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }; return s.readSelectedProjection(r); },
-        async readRecordBound(r) { if (failing && mode === "body") return { wireVersion: 2, status: "error", code: "READ_BINDING_MISMATCH" }; return s.readRecordBound(r); },
+        async readSelectedProjection(r) { if (failing && mode === "selected") return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }; return s.readSelectedProjection(r); },
+        async readRecordBound(r) { if (failing && mode === "body") return { wireVersion: 3, status: "error", code: "READ_BINDING_MISMATCH" }; return s.readRecordBound(r); },
       }),
       page(page, request) {
         if (!failing) return page;
@@ -539,7 +539,7 @@ test("concurrent projection callbacks keep independent first-failure evidence", 
   let failing = false, calls = 0;
   const entered = gate(), release = gate();
   const f = await fixture({ store: s => ({ ...s, async readSelectedProjection(r) {
-    if (failing && ++calls === 1) { entered.release(); await release.promise; return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }; }
+    if (failing && ++calls === 1) { entered.release(); await release.promise; return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }; }
     return s.readSelectedProjection(r);
   } }) });
   try {

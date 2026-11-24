@@ -51,7 +51,7 @@ test("capture scheduling follows verified save, never holds ACK, and refuses sta
       const c = createAcceptedCapture({ host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk,
         loadStore: async () => ({ ...store, async capture(request) {
           const saved = await store.capture(request); issued.release(); await release.promise;
-          return mode === "uncertain" ? { wireVersion: 2, status: "error", code: "INVALID_REPLY" } : saved;
+          return mode === "uncertain" ? { wireVersion: 3, status: "error", code: "INVALID_REPLY" } : saved;
         } }), diagnostic: code => { diagnostics.push(code); },
         onCaptured(activation) {
           assert.equal(acknowledged, false); assert.ok(Object.isFrozen(activation)); wakes.push(activation);
@@ -203,9 +203,9 @@ test("refused acquisition and unconfirmed writes withhold ACK; later delivery sa
       const c = f.consumer({ ...store,
         async acquire(request) {
           attempts++;
-          return kind === "refused-acquire" ? { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" } : store.acquire(request);
+          return kind === "refused-acquire" ? { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" } : store.acquire(request);
         },
-        async capture(request) { await store.capture(request); return { wireVersion: 2, status: "error", code: "INVALID_REPLY" }; },
+        async capture(request) { await store.capture(request); return { wireVersion: 3, status: "error", code: "INVALID_REPLY" }; },
       });
       await assert.rejects(c.commitTurn(f.turn())); assert.equal(attempts, 1, "no internal retry"); await c.dispose();
       const resumed = f.consumer();
@@ -253,7 +253,7 @@ test("reserved writer refuses capture without ACK and identical redelivery commi
     // Existing-scope acquisition is read-only and can succeed under a reserved
     // writer. The first actual capture must still refuse without ACK or wake.
     assert.equal(replies.length, 1); assert.equal(replies[0].status, "ok");
-    assert.deepEqual(captureReplies, [{ wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }]);
+    assert.deepEqual(captureReplies, [{ wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }]);
     assert.equal(captureCalls, 1); assert.equal(acknowledgments, 0); assert.equal(wakes, 0);
     assert.equal(child.exitCode, null); assert.equal(child.signalCode, null);
     const absent = await store.read({ ...scoped, advancementId: turn.advancementKey });
@@ -323,7 +323,7 @@ test("obstruction starts at first actual capture after acquisition, withholding 
       }), onCaptured() { wakes++; } });
     await assert.rejects(consumer.commitTurn(turn).then(reply => { acknowledgments++; return reply; }), /^Error: OM_CAPTURE_REFUSED$/);
     assert.equal(acquireCalls, 1); assert.equal(captureCalls, 1, "no internal retry");
-    assert.deepEqual(replies, [{ wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }]);
+    assert.deepEqual(replies, [{ wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }]);
     assert.equal(acknowledgments, 0); assert.equal(wakes, 0);
     assert.deepEqual(diagnostics, [
       { version: 1, layer: "native", operation: "capture", site: "capture_store_acquisition", sqliteCode: 5 },

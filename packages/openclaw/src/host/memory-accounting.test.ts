@@ -329,7 +329,7 @@ test("projection revalidates and owns strict scope/window/frontier/cut metadata 
   }
   let bodies = 0;
   const f = await fixture({ store: s => ({ ...s,
-    async readProjectionState() { return { wireVersion: 2, status: "error", code: "TOO_LARGE" }; },
+    async readProjectionState() { return { wireVersion: 3, status: "error", code: "TOO_LARGE" }; },
     async readRecordBound(r) { bodies++; return s.readRecordBound(r); },
   }) });
   try { await assert.rejects(() => f.scoped.prepareProjectionMemory(), tooLarge); assert.equal(bodies, 0); }
@@ -392,7 +392,7 @@ test("snapshot size exhaustion maps to accounting too-large; malformed snapshots
     let bodies = 0;
     const f = await fixture({ store: s => ({ ...s,
       async readActiveMemorySnapshot(r) {
-        if (variant === "too_large") return { wireVersion: 2, status: "error", code: "TOO_LARGE" };
+        if (variant === "too_large") return { wireVersion: 3, status: "error", code: "TOO_LARGE" };
         const reply = await s.readActiveMemorySnapshot(r); if (reply.status !== "ok") return reply;
         return { ...reply, result: { ...reply.result, processingStart: "99" } };
       },

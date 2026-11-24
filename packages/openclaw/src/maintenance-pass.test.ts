@@ -298,7 +298,7 @@ for (const phase of ["withheld", "revoked", "absent_readback"] as const) test(`p
       if (phase === "withheld") return saved;
       throw Error("lost result");
     }, ...(phase === "absent_readback" ? { async readMaintenanceBatch(r) {
-      return { wireVersion: 2 as const, status: "ok" as const, scope: r.scope, result: null };
+      return { wireVersion: 3 as const, status: "ok" as const, scope: r.scope, result: null };
     } } : {}) } });
     const result = await h.run();
     assert.equal(result.status, phase === "withheld" ? "no_progress" : "unconfirmed", JSON.stringify(result));

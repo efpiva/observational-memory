@@ -241,19 +241,19 @@ test("registration forwards sanitized checkpoint and capture diagnostics through
         const site = operation === "capture" ? "capture_execution" : "reader_acquisition";
         callback?.(JSON.stringify({ version: 1, layer: "native", operation, site, sqliteCode: 5, private: "SQL/path/content" }));
         callback?.(JSON.stringify({ version: 1, layer: "native", operation, site, sqliteCode: null }));
-        return JSON.stringify({ wireVersion: 2, status: "error", code: "STORAGE_FAILURE" });
+        return JSON.stringify({ wireVersion: 3, status: "error", code: "STORAGE_FAILURE" });
       }, sink);
       runtime = runtimeStore;
       return { ...actualBinding(), runtimeStore };
     } });
     const request = { databasePath: "/synthetic/memory.sqlite", scope: { hostNamespace: "host", persistenceDomain: "domain", agentId: "agent", nativeStoreId: "native", sessionKey: "key", sessionId: "session", lineageId: "lineage", nativeGeneration: null, pluginScopeEpoch: "epoch" } };
-    assert.deepEqual(await runtime!.readCheckpoint(request), { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" });
+    assert.deepEqual(await runtime!.readCheckpoint(request), { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" });
     const { agentId, nativeStoreId, sessionKey, sessionId, nativeGeneration } = request.scope;
     const anchor = { agentId, nativeStoreId, sessionKey, sessionId, nativeGeneration, entryId: "entry", sequence: null, effectiveParentId: null, messagePosition: null, idempotencyKey: null };
     assert.deepEqual(await runtime!.capture({ ...request, captureFormat: "delivered-messages-json-v1", messagesJson: "[]", target: {
       advancementId: "A", owner: { engineId: "engine", pluginId: null }, admission: { anchor, logicalTurnId: "turn", role: "user" }, terminal: anchor,
       deliveredMessagesDigest: { scheme: "delivered-messages-json-v1-sha256", value: "0".repeat(64) },
-    } }), { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" });
+    } }), { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" });
     assert.deepEqual(warnings.map(line => { assert.ok(line.startsWith("OM_STORE_DIAGNOSTIC ")); return JSON.parse(line.slice("OM_STORE_DIAGNOSTIC ".length)); }), [
       { version: 1, layer: "native", operation: "read_checkpoint", site: "reader_acquisition", sqliteCode: null },
       { version: 1, layer: "typescript", operation: "read_checkpoint", site: "reply_refused", code: "STORAGE_FAILURE" },

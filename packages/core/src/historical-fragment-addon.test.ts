@@ -13,14 +13,14 @@ import type { HistoricalFragmentResult } from "./historical-fragment.ts";
 const addon = fileURLToPath(new URL("../../../.native/om-node.node", import.meta.url)), binding = loadNativeBinding(addon), store = binding.runtimeStore;
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 function ok<T>(r: RuntimeResult<T> | HistoricalFragmentResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") assert.fail(); return r.result; }
-const error = (code: string) => ({ wireVersion: 2, status: "error", code });
+const error = (code: string) => ({ wireVersion: 3, status: "error", code });
 function observation(id: string, entry: HistoricalEntry, entryId = entry.source.entryId, contentDigest = entry.source.contentDigest): MemoryRecord {
   return { id, text: "synthetic fragment evidence", metadata: { sourceTime: entry.source.timestamp, eventTime: { kind: "unix_millis", value: "9223372036854775807" }, importance: "high", proposedClassification: { kind: "not_configured" }, admittedClassification: { kind: "not_configured" }, policyRevision: null, explanation: null }, derivation: { kind: "observation", sources: [{ ...entry.source, entryId, contentDigest }] } };
 }
 test("actual addon plans/renders and persists fragments through fresh-process reopen, replay, conflict and completion with stable E(C)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "om-fragment-addon-")), databasePath = join(dir, "memory.sqlite");
   try {
-    assert.equal(binding.getBindingInfo().apiVersion, 28); assert.equal(binding.getBindingInfo().storeSchemaVersion, 15); assert.equal(binding.getBindingInfo().historicalFragmentWireVersion, 1);
+    assert.equal(binding.getBindingInfo().apiVersion, 29); assert.equal(binding.getBindingInfo().storeSchemaVersion, 19); assert.equal(binding.getBindingInfo().historicalFragmentWireVersion, 1);
     const acquired = await store.acquire({ databasePath, locator: { hostNamespace: "host", agentId: "agent", nativeStoreId: "store", sessionKey: "key", sessionId: "session" }, nativeGeneration: null }); assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
     const scope = acquired.scope, scoped = { databasePath, scope };
     const entries = Array.from({ length: 5 }, (_, i) => ({ rawJson: i < 4 ? ` {"text":"small ${i}"} ` : ` {"context":"\\u96ea","text":"${"x".repeat(135000)}\\uD83D\\uDE00é"} `, native: { entryId: `native-${i}`, parentEntryId: null, timestamp: { kind: "unix_millis" as const, value: "-9223372036854775808" } } }));

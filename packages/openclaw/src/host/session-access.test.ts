@@ -257,7 +257,7 @@ test("private orientation uses protected exact bodies and old prepared windows s
     const store=actualStore();let reads=0,bodies=0,metadata=0,tooLarge=false;
     const access=await attach(f,{...store,
       async readCheckpoint(r){metadata++;return store.readCheckpoint(r);},
-      async readActiveMemorySnapshot(r){reads++;assert.ok(metadata>0);return tooLarge?{wireVersion:2,status:"error",code:"TOO_LARGE"}:store.readActiveMemorySnapshot(r);},
+      async readActiveMemorySnapshot(r){reads++;assert.ok(metadata>0);return tooLarge?{wireVersion:3,status:"error",code:"TOO_LARGE"}:store.readActiveMemorySnapshot(r);},
       async readRecordBound(r){bodies++;assert.ok(metadata>0);assert.equal(r.maxBytes,2097152);return store.readRecordBound(r);},
       async readWindowMemory(){assert.fail("no bulk orientation hydration");},
       async readSourceBound(){assert.fail("no source hydration");},

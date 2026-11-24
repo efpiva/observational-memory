@@ -13,12 +13,12 @@ function state(): ProjectionState {
     snapshot: { scope, processingStart: "9007199254740993", cut: "9007199254740993", viewVersion: "0", active: [] },
   };
 }
-const wire = (result: unknown) => JSON.stringify({ wireVersion: 2, status: "ok", operation: "read_projection_state", scope, result });
-const invalid = { wireVersion: 2, status: "error", code: "INVALID_REPLY" };
+const wire = (result: unknown) => JSON.stringify({ wireVersion: 3, status: "ok", operation: "read_projection_state", scope, result });
+const invalid = { wireVersion: 3, status: "error", code: "INVALID_REPLY" };
 
 test("projection consumer strictly binds scope, active window, frontier, cut, progress and lossless integers", async () => {
   const good = state();
-  assert.deepEqual(await createRuntimeStore(() => wire(good)).readProjectionState(scoped), { wireVersion: 2, status: "ok", scope, result: good });
+  assert.deepEqual(await createRuntimeStore(() => wire(good)).readProjectionState(scoped), { wireVersion: 3, status: "ok", scope, result: good });
   const mutations: ((s: any) => void)[] = [
     s => { s.extra = true; }, s => { s.checkpoint.extra = true; },
     s => { s.checkpoint.start = 9007199254740992; }, s => { s.checkpoint.current = "09007199254740993"; },
@@ -51,7 +51,7 @@ test("projection consumer refuses an oversized complete metadata reply, not a su
     birthWindow: "0", bounds: { start: { segment: "1", item: "1", message: "0", fragment: "0" }, end: { segment: "1", item: "1", message: "0", fragment: "0" } }, origin: "observer",
   }));
   const result = { ...bundle, scope: largeScope, snapshot: { ...bundle.snapshot, scope: largeScope, active } };
-  const reply = JSON.stringify({ wireVersion: 2, status: "ok", operation: "read_projection_state", scope: largeScope, result });
+  const reply = JSON.stringify({ wireVersion: 3, status: "ok", operation: "read_projection_state", scope: largeScope, result });
   assert.ok(Buffer.byteLength(JSON.stringify(result)) > 8 * 1024 * 1024);
   assert.ok(Buffer.byteLength(reply) < 12 * 1024 * 1024);
   assert.deepEqual(await createRuntimeStore(() => reply).readProjectionState({ ...scoped, scope: largeScope }), invalid);
@@ -62,12 +62,12 @@ test("projection request is copied before native await and rejects model-selecte
   const store = createRuntimeStore(request => { captured = request; return new Promise<string>(resolve => { release = resolve; }); });
   const request = structuredClone(scoped), pending = store.readProjectionState(request);
   request.scope.sessionId = "mutated"; request.databasePath = "/changed";
-  assert.deepEqual(JSON.parse(captured), { wireVersion: 2, databasePath: scoped.databasePath, command: { operation: "read_projection_state", scope } });
+  assert.deepEqual(JSON.parse(captured), { wireVersion: 3, databasePath: scoped.databasePath, command: { operation: "read_projection_state", scope } });
   release(wire(state())); assert.equal((await pending).status, "ok");
   let called = false;
   const refusing = createRuntimeStore(() => { called = true; throw Error(); });
   for (const request of [{ ...scoped, cut: "0" }, { ...scoped, processingStart: "0" }, { ...scoped, scope: { ...scope, extra: true } }]) {
-    assert.deepEqual(await refusing.readProjectionState(request), { wireVersion: 2, status: "error", code: "INVALID_REQUEST" });
+    assert.deepEqual(await refusing.readProjectionState(request), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
   }
   assert.equal(called, false);
 });

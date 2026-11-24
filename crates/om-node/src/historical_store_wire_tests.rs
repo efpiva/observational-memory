@@ -39,13 +39,13 @@ impl Fixture {
     }
     fn envelope(&self, mut command: Value) -> Value {
         command["scope"] = self.scope.clone();
-        json!({"wireVersion":2,"databasePath":self.path.to_str().unwrap(),"command":command})
+        json!({"wireVersion":3,"databasePath":self.path.to_str().unwrap(),"command":command})
     }
     fn run(&self, command: Value) -> std::result::Result<Value, &'static str> {
         let request = self.envelope(command);
         let reply = execute(&request.to_string(), &mut None)?;
         let reply: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(reply["wireVersion"], 2);
+        assert_eq!(reply["wireVersion"], 3);
         assert_eq!(reply["status"], "ok");
         assert_eq!(reply["scope"], self.scope);
         assert_eq!(reply["operation"], request["command"]["operation"]);
@@ -416,7 +416,7 @@ fn historical_wire_refuses_malformed_envelopes_scopes_nulls_and_decimal_loss() {
     let command = json!({"operation":"read_historical_record_headers","descriptor":d,"kind":"observation","cut":null,"after":null,"limit":16});
     let valid = f.envelope(command.clone()).to_string();
     for malformed in [
-        valid.replacen("\"wireVersion\":2", "\"wireVersion\":2,\"wireVersion\":2", 1),
+        valid.replacen("\"wireVersion\":3", "\"wireVersion\":3,\"wireVersion\":3", 1),
         valid.replacen("\"operation\":\"read_historical_record_headers\"", "\"operation\":\"read_historical_record_headers\",\"operation\":\"read_historical_record_headers\"", 1),
         valid.replacen("\"expectedEventCount\":\"1\"", "\"expectedEventCount\":\"1\",\"expectedEventCount\":\"1\"", 1),
         valid.replacen("\"command\":", "\"unknown\":null,\"command\":", 1),

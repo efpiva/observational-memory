@@ -416,7 +416,7 @@ test("unsupported and oversized complete captures or orientation overflow refuse
     const messages = kind === "unsupported" ? [{ role: "user", content: "keep all or refuse", opaque: true }]
       : kind === "count" ? Array.from({ length: 17 }, () => ({ role: "user", content: "not a fragment" }))
       : kind === "bytes" ? [{ role: "user", content: "x".repeat(2 * 1024 * 1024) }] : undefined;
-    const h = await fixture({ messages, store: s => kind === "orientation" ? { ...s, async readActiveMemorySnapshot() { return { wireVersion: 2, status: "error", code: "TOO_LARGE" }; } } : s });
+    const h = await fixture({ messages, store: s => kind === "orientation" ? { ...s, async readActiveMemorySnapshot() { return { wireVersion: 3, status: "error", code: "TOO_LARGE" }; } } : s });
     try {
       assert.equal(await h.driver(h.context()), "failed", kind); assert.equal(h.calls.length, 0); assert.equal((await h.memory()).length, 0);
       assert.equal((await h.progress("observer")).revision, "0"); assert.ok(await h.access.prepareObserver());

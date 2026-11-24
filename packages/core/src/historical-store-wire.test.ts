@@ -21,8 +21,8 @@ const header = { id: record.id, kind: "observation" as const, coordinate: { stag
 const reflector: HistoricalReflectorInput = { descriptor, expectedStageRevision: "0", after: null, upperObserverRevision: "1", limit: 64, maxBytes: 2097152, observations: [{ header, record }] };
 const scoped = { databasePath: "/tmp/historical-wire.sqlite", scope };
 const requested = { ...scoped, descriptor, limit: 16, maxBytes: 2097152 };
-const error = (code: string) => ({ wireVersion: 2, status: "error", code });
-function reply(operation: string, result: unknown) { return JSON.stringify({ wireVersion: 2, status: "ok", operation, scope, result }); }
+const error = (code: string) => ({ wireVersion: 3, status: "error", code });
+function reply(operation: string, result: unknown) { return JSON.stringify({ wireVersion: 3, status: "ok", operation, scope, result }); }
 function parse(operation: Parameters<typeof captureRuntimeRequest>[0], request: unknown, result: unknown) { return validateRuntimeReply(reply(operation, result), captureRuntimeRequest(operation, request)); }
 
 test("historical entry/prepared correspondence preserves opaque bytes, digest domains, timestamp and explicit nulls", () => {

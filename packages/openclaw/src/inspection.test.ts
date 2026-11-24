@@ -98,7 +98,7 @@ for (const change of ["authority", "admin-removed", "unchanged-admin", "session"
     registered(f, { ...binding.runtimeStore, async readInspection(r) {
       const result = await binding.runtimeStore.readInspection(r);
       if (++reads === 1) { issued.release(); await release.promise; }
-      if (change === "second-scope-refusal" && reads === 2) return { wireVersion: 2, status: "error", code: "TOO_LARGE" };
+      if (change === "second-scope-refusal" && reads === 2) return { wireVersion: 3, status: "error", code: "TOO_LARGE" };
       return result;
     } });
     const engine = f.registrations.engine.factory(); await engine.commitTurn(f.turn());

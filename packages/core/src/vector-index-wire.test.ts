@@ -10,8 +10,8 @@ const space: VectorSpace = { formatVersion: 1, protocol: "openai-compatible", pr
 const inputDigest = `om-embedding-input-v1-sha256:${"b".repeat(64)}`;
 function header(id: string, createdRevision = "9007199254740993", appendOrdinal = "0"): RecordHeader { return { scope, id, kind: "observation", createdRevision, appendOrdinal, admittedClassification: { kind: "not_configured" }, payloadDigest: `om-record-payload-v1-sha256:${"c".repeat(64)}` }; }
 const a = header("z"), b = header("a", a.createdRevision, "1"), cut = "9007199254740995";
-const failure = (code: string) => ({ wireVersion: 2, status: "error", code });
-function reply<T>(operation: string, result: T) { return { wireVersion: 2, status: "ok", operation, scope, result }; }
+const failure = (code: string) => ({ wireVersion: 3, status: "error", code });
+function reply<T>(operation: string, result: T) { return { wireVersion: 3, status: "ok", operation, scope, result }; }
 function metadata(h = a) { return { payloadDigest: h.payloadDigest, inputDigest, byteDigest: `om-vector-bytes-v1-sha256:${"d".repeat(64)}`, createdRevision: "9007199254740994" }; }
 
 test("vector requests strictly own nested data without getters, proxies, sparse or duplicate arrays", async () => {
@@ -104,5 +104,5 @@ test("pending vector calls validate against owned commands, not caller mutations
   finish(JSON.stringify(reply("rank_vectors", { upperRevision: cut, hits: [{ header: a, score: 1 }], missingIds: [] })));
   assert.equal((await ranking).status, "ok");
   const owned = captureRuntimeRequest("rank_vectors", { ...scoped, space, candidateHeaders: [a], queryValues: [1, 0], upperRevision: cut, limit: 1, maxBytes: 2097152 });
-  assert.equal(JSON.parse(owned.json).wireVersion, 2);
+  assert.equal(JSON.parse(owned.json).wireVersion, 3);
 });

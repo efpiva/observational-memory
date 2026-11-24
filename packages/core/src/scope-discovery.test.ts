@@ -8,8 +8,8 @@ const scope: RuntimeScope = { ...locator, persistenceDomain: "domain", lineageId
 const request: DiscoverScopesRequest = { databasePath: "/tmp/protected.sqlite", locator, maxScopes: 64, maxBytes: 1048576 };
 const entry = { scope, checkpoint: { start: "9007199254740993", current: "9223372036854775807" } };
 const result = { status: "found", scopes: [entry, { scope: { ...scope, nativeGeneration: null }, checkpoint: { start: "0", current: "0" } }] };
-const reply = { wireVersion: 2, status: "ok", operation: "discover_scopes", locator, result };
-const error = (code: string) => ({ wireVersion: 2, status: "error", code });
+const reply = { wireVersion: 3, status: "ok", operation: "discover_scopes", locator, result };
+const error = (code: string) => ({ wireVersion: 3, status: "error", code });
 const fake = (value: unknown) => createRuntimeStore(() => JSON.stringify(value));
 
 test("discovery copies owned locator/limits before await and preserves ordered full scopes, explicit nulls and decimal checkpoints", async () => {
@@ -17,10 +17,10 @@ test("discovery copies owned locator/limits before await and preserves ordered f
   let release!: (v: string) => void;
   const pending = createRuntimeStore(json => { wire = JSON.parse(json); return new Promise<string>(resolve => { release = resolve; }); }).discoverScopes(input);
   input.locator.sessionId = "mutated"; input.maxScopes = 1; input.maxBytes = 1; input.databasePath = "/wrong";
-  assert.deepEqual(wire, { wireVersion: 2, databasePath: request.databasePath, command: { operation: "discover_scopes", locator, maxScopes: 64, maxBytes: 1048576 } });
+  assert.deepEqual(wire, { wireVersion: 3, databasePath: request.databasePath, command: { operation: "discover_scopes", locator, maxScopes: 64, maxBytes: 1048576 } });
   release(JSON.stringify(reply));
-  assert.deepEqual(await pending, { wireVersion: 2, status: "ok", locator, result });
-  assert.deepEqual(await fake({ ...reply, result: { status: "not_found" } }).discoverScopes(request), { wireVersion: 2, status: "ok", locator, result: { status: "not_found" } });
+  assert.deepEqual(await pending, { wireVersion: 3, status: "ok", locator, result });
+  assert.deepEqual(await fake({ ...reply, result: { status: "not_found" } }).discoverScopes(request), { wireVersion: 3, status: "ok", locator, result: { status: "not_found" } });
 });
 
 test("discovery rejects unowned or invalid inputs before invoking native work", async () => {

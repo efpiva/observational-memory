@@ -12,8 +12,8 @@ const snapshot:ActiveMemorySnapshot={scope,processingStart:"0",cut:"900719925474
 // Independent fixed serde shape witness for the captured snapshot commitment.
 function snapshotDigest(){const raw=(v:string)=>(JSON as typeof JSON & {rawJSON(v:string):unknown}).rawJSON(v);const value={scope:coreScope(scope),processing_start:0,cut:raw(snapshot.cut),view_version:raw(snapshot.viewVersion),active:[{header:{...coreHeader(header),created_revision:raw(header.createdRevision),append_ordinal:0},birth_window:0,bounds:{start:{segment:1,item:raw(p.item),message:0,fragment:0},end:{segment:1,item:raw(p.item),message:0,fragment:0}},origin:"observer"}]};const h=createHash("sha256");for(const v of ["om-maintenance-snapshot-v1",JSON.stringify(value)]){const b=Buffer.from(v),n=Buffer.alloc(8);n.writeBigUInt64BE(BigInt(b.length));h.update(n).update(b);}return h.digest("hex");}
 const attempt:MaintenanceAttempt={scope,processingStart:"0",kind:"observation",id:"attempt",revision:"9007199254740993",triggerDigest:"b".repeat(64),snapshotDigest:snapshotDigest(),viewVersion:snapshot.viewVersion,cut:snapshot.cut};
-const error=(code:string)=>({wireVersion:2,status:"error",code});
-function wire(operation:string,result:unknown,s=scope){return JSON.stringify({wireVersion:2,status:"ok",operation,scope:s,result});}
+const error=(code:string)=>({wireVersion:3,status:"error",code});
+function wire(operation:string,result:unknown,s=scope){return JSON.stringify({wireVersion:3,status:"ok",operation,scope:s,result});}
 const identity={pressure:"9007199254740995",target:"9007199254740993",renderer:"r",estimator:"e",policy:"p",operatorRetry:null};
 
 test("membership wire captures exact ordered headers, scopes, nulls, bounded canonical integers and immutable snapshots",async()=>{

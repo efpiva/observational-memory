@@ -1,4 +1,6 @@
 import { isAbsolute } from "node:path";
+import { INSTALLED_OPERATIONS, installedRequestFields, captureInstalledCommand, validateInstalledReply } from "./installed-intake-wire.ts";
+import type { InstalledOperation, InstalledReply, InstalledOwnerRequest, InstalledCaptureRequest, BindBackfillImportRequest, MemoryOwnerBinding, BackfillBoundary, BackfillImportBinding, BackfillImportOutcome, BackfillCaptureOutcome } from "./installed-intake-wire.ts";
 import type { HistoricalFragmentPlan } from "./historical-fragment-wire.ts";
 import type { HistoricalFragmentPlanRequest, CommitHistoricalObserverFragmentRequest } from "./historical-store-wire.ts";
 import { HISTORICAL_OPERATIONS, captureHistoricalCommand, historicalRequestFields, validateHistoricalReply } from "./historical-store-wire.ts";
@@ -20,6 +22,7 @@ import type { WindowMemoryRequest, WindowMemory, StageOperation, StageProgressRe
 import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, text } from "./admission-wire.ts";
 import type { AdmissionDescriptor } from "./admission-wire.ts";
 
+export { backfillBoundary, memoryOwnerBinding } from "./installed-intake-wire.ts";
 /** Persistence identity only, not host policy authority. All nine fields required. */
 export interface RuntimeScope {
   hostNamespace: string; persistenceDomain: string; agentId: string; nativeStoreId: string;
@@ -40,7 +43,7 @@ export interface ProjectionState {
 export interface DiscoverScopesRequest extends RetireLocatorRequest { maxScopes: number; maxBytes: number }
 export interface DiscoveredScope { scope: RuntimeScope; checkpoint: ProcessingCheckpoint }
 export type ScopeDiscovery = { status: "not_found" } | { status: "found"; scopes: DiscoveredScope[] };
-export type DiscoverScopesResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; result: ScopeDiscovery } | RuntimeFailure;
+export type DiscoverScopesResult = { wireVersion: 3; status: "ok"; locator: NativeSessionLocator; result: ScopeDiscovery } | RuntimeFailure;
 export interface AcquireRequest extends RetireLocatorRequest { nativeGeneration: string | null }
 export interface ScopedStoreRequest { databasePath: string; scope: RuntimeScope }
 export interface CaptureRequest extends ScopedStoreRequest { target: AdmissionDescriptor; captureFormat: "delivered-messages-json-v1"; messagesJson: string }
@@ -52,11 +55,17 @@ export interface CaptureRead { advancementId: string; revision: string; target: 
 export interface CapturePage { upperRevision: string; afterRevision: string; hasMore: boolean; targets: CapturedTurn[] }
 export const RUNTIME_ERROR_CODES = ["INVALID_REQUEST", "INVALID_REPLY", "INCOMPATIBLE_WIRE", "UNSUPPORTED_SCHEMA", "UNRELATED_DATABASE", "SCOPE_NOT_FOUND", "RETIRED_SCOPE", "CAPTURE_CONFLICT", "STALE_PROGRESS", "INVALID_CURSOR", "BATCH_CONFLICT", "UNEXAMINED_OBSERVATION", "UNCHANGED_MAINTENANCE_TRIGGER", "MAINTENANCE_CONFLICT", "PROJECTION_CONFLICT", "READ_BINDING_MISMATCH", "VECTOR_BINDING_CONFLICT", "TOO_LARGE", "INVALID_STORED_DATA", "STORAGE_FAILURE", "NATIVE_FAILURE"] as const;
 export type RuntimeErrorCode = typeof RUNTIME_ERROR_CODES[number];
-export type RuntimeFailure = { wireVersion: 2; status: "error"; code: RuntimeErrorCode };
-export type RuntimeResult<T> = { wireVersion: 2; status: "ok"; scope: RuntimeScope; result: T } | RuntimeFailure;
-export type RetireLocatorResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
-export type ResetLocatorResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
+export type RuntimeFailure = { wireVersion: 3; status: "error"; code: RuntimeErrorCode };
+export type RuntimeResult<T> = { wireVersion: 3; status: "ok"; scope: RuntimeScope; result: T } | RuntimeFailure;
+export type RetireLocatorResult = { wireVersion: 3; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
+export type ResetLocatorResult = { wireVersion: 3; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
 export interface RuntimeStore {
+  readMemoryOwnerBinding(input: ScopedStoreRequest): Promise<RuntimeResult<MemoryOwnerBinding>>;
+  captureTurnWithBackfill(input: InstalledCaptureRequest): Promise<RuntimeResult<BackfillCaptureOutcome>>;
+  captureTurnInstalledLive(input: InstalledCaptureRequest): Promise<RuntimeResult<CaptureSaved>>;
+  readBackfillBoundary(input: InstalledOwnerRequest): Promise<RuntimeResult<BackfillBoundary | null>>;
+  bindBackfillImport(input: BindBackfillImportRequest): Promise<RuntimeResult<BackfillImportOutcome>>;
+  readBackfillImport(input: InstalledOwnerRequest): Promise<RuntimeResult<BackfillImportBinding | null>>;
   /** Isolated historical persistence only. No implicit acquisition or source hydration. */
   readHistoricalFragmentPlan(input: HistoricalFragmentPlanRequest): Promise<RuntimeResult<HistoricalFragmentPlan | null>>;
   commitHistoricalObserverFragment(input: CommitHistoricalObserverFragmentRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
@@ -119,7 +128,7 @@ export interface RuntimeStore {
   page(input: CapturePageRequest): Promise<RuntimeResult<CapturePage>>;
   retire(input: ScopedStoreRequest): Promise<RuntimeResult<null>>;
 }
-export type Operation = HistoricalOperation | ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
+export type Operation = InstalledOperation | HistoricalOperation | ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
 const MAX_WIRE = 12 * 1024 * 1024;
 const I64_MAX = "9223372036854775807";
 const locatorKeys = ["hostNamespace", "agentId", "nativeStoreId", "sessionKey", "sessionId"] as const;
@@ -175,6 +184,7 @@ function bounded(input: unknown, max: number): number {
 export interface CapturedRequest { json: string; command: Data; operation: Operation }
 /** Copies every field before invoking native work. No getters, proxies or toJSON. */
 export function captureRuntimeRequest(operation: Operation, input: unknown): CapturedRequest {
+  const isInstalled = INSTALLED_OPERATIONS.includes(operation as InstalledOperation);
   const isHistorical = HISTORICAL_OPERATIONS.includes(operation as HistoricalOperation);
   const isProjection = PROJECTION_OPERATIONS.includes(operation as ProjectionOperation);
   const isMembership = MEMBERSHIP_OPERATIONS.includes(operation as MembershipOperation);
@@ -182,7 +192,7 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
   const isStage = STAGE_OPERATIONS.includes(operation as StageOperation);
   const isExact = EXACT_RECORD_OPERATIONS.includes(operation as ExactRecordOperation);
   const isSource = EXACT_SOURCE_OPERATIONS.includes(operation as ExactSourceOperation);
-  const fields = isHistorical ? ["scope", ...historicalRequestFields(operation as HistoricalOperation)] : isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
+  const fields = isInstalled ? ["scope", ...installedRequestFields(operation as InstalledOperation)] : isHistorical ? ["scope", ...historicalRequestFields(operation as HistoricalOperation)] : isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
   const r = plainData(input, ["databasePath", ...fields]);
   const databasePath = text(r.databasePath, 4096);
   if (!isAbsolute(databasePath) || databasePath.includes("\0")) invalid();
@@ -195,7 +205,8 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
     }
   } else {
     const s = scope(r.scope); command.scope = s;
-    if (isHistorical) Object.assign(command, captureHistoricalCommand(operation as HistoricalOperation, r, s));
+    if (isInstalled) Object.assign(command, captureInstalledCommand(operation as InstalledOperation, r, s));
+    else if (isHistorical) Object.assign(command, captureHistoricalCommand(operation as HistoricalOperation, r, s));
     else if (isProjection) Object.assign(command, captureProjectionCommand(operation as ProjectionOperation, r, s));
     else if (isMembership) Object.assign(command, captureMembershipCommand(operation as MembershipOperation, r, s));
     else if (isVector) Object.assign(command, captureVectorCommand(operation as VectorOperation, r, s));
@@ -217,7 +228,7 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
       command.limit = bounded(r.limit, 64); command.maxBytes = bounded(r.maxBytes, 8 * 1024 * 1024);
     }
   }
-  const json = JSON.stringify({ wireVersion: 2, databasePath, command });
+  const json = JSON.stringify({ wireVersion: 3, databasePath, command });
   if (Buffer.byteLength(json) > MAX_WIRE) invalid();
   return { json, command, operation };
 }
@@ -229,11 +240,11 @@ function captured(input: unknown, s: RuntimeScope, revision: string, expectedId?
   if (Buffer.byteLength(JSON.stringify(target)) > 32 * 1024) invalid();
   return { recordedRevision, target, captureFormat: r.captureFormat, messagesJson: text(r.messagesJson, 4 * 1024 * 1024) };
 }
-export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: 2, status: "error", code }; }
-export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
+export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: 3, status: "error", code }; }
+export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | InstalledReply | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
   const parsed: unknown = JSON.parse(text(input, MAX_WIRE));
   const p = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result", "code", "locator", "outcome"], ["operation", "scope", "result", "code", "locator", "outcome"]);
-  if (p.wireVersion !== 2) invalid();
+  if (p.wireVersion !== 3) invalid();
   if (p.status === "error") {
     const e = plainData(parsed, ["wireVersion", "status", "code"]);
     if (!RUNTIME_ERROR_CODES.includes(e.code as RuntimeErrorCode) || e.code === "INVALID_REPLY") invalid();
@@ -247,7 +258,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     const v = plainData(r.result, ["status", "scopes"], ["scopes"]);
     if (v.status === "not_found") {
       plainData(r.result, ["status"]);
-      return { wireVersion: 2, status: "ok", locator, result: { status: "not_found" } };
+      return { wireVersion: 3, status: "ok", locator, result: { status: "not_found" } };
     }
     if (v.status !== "found" || !Array.isArray(v.scopes) || v.scopes.length === 0 || v.scopes.length > (request.command.maxScopes as number)) invalid();
     let previous: Buffer | undefined;
@@ -265,7 +276,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     // Same canonical core JSON byte budget, numeric checkpoints without Number conversion.
     const core = { status: "found", scopes: scopes.map(s => ({ scope: coreScope(s.scope), checkpoint: s.checkpoint })) };
     if (Buffer.byteLength(JSON.stringify(core)) - 4 * scopes.length > (request.command.maxBytes as number)) invalid();
-    return { wireVersion: 2, status: "ok", locator, result: { status: "found", scopes } };
+    return { wireVersion: 3, status: "ok", locator, result: { status: "found", scopes } };
   }
   if (request.operation === "retire_locator" || request.operation === "reset_locator") {
     const r = plainData(parsed, ["wireVersion", "status", "operation", "locator", "outcome"]);
@@ -276,7 +287,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     const locator = nativeLocator(r.locator);
     const expected = request.command.locator as NativeSessionLocator;
     for (const key of locatorKeys) if (locator[key] !== expected[key]) invalid();
-    return { wireVersion: 2, status: "ok", locator, outcome: r.outcome } as RetireLocatorResult | ResetLocatorResult;
+    return { wireVersion: 3, status: "ok", locator, outcome: r.outcome } as RetireLocatorResult | ResetLocatorResult;
   }
   const r = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result"]);
   if (r.status !== "ok" || r.operation !== request.operation) invalid();
@@ -287,7 +298,8 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     for (const key of locatorKeys) if (s[key] !== locator[key]) invalid();
     if (s.nativeGeneration !== c.nativeGeneration) invalid();
   } else for (const key of scopeKeys) if (s[key] !== (c.scope as Data)[key]) invalid();
-  const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: 2, status: "ok", scope: s, result });
+  const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: 3, status: "ok", scope: s, result });
+  if (INSTALLED_OPERATIONS.includes(request.operation as InstalledOperation)) return success(validateInstalledReply(request.operation as InstalledOperation, r.result, c, s));
   if (HISTORICAL_OPERATIONS.includes(request.operation as HistoricalOperation)) return success(validateHistoricalReply(request.operation as HistoricalOperation, r.result, c, s));
   if (PROJECTION_OPERATIONS.includes(request.operation as ProjectionOperation)) return success(validateProjectionReply(request.operation as ProjectionOperation, r.result, c, s));
   if (MEMBERSHIP_OPERATIONS.includes(request.operation as MembershipOperation)) return success(validateMembershipReply(request.operation as MembershipOperation, r.result, c, s));

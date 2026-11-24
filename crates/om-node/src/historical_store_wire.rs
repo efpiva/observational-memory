@@ -487,6 +487,9 @@ pub(crate) enum Command {
         limit: u32,
     },
 }
+pub(crate) fn status(v: &HistoricalImportStatus) -> Value {
+    json!({"descriptor":descriptor(&v.descriptor),"origin":v.origin,"storedEventCount":Decimal(v.stored_event_count),"storedEncodedBytes":Decimal(v.stored_encoded_bytes),"sealed":v.sealed})
+}
 fn outcome(o: HistoricalIntakeOutcome) -> Value {
     json!({"outcome":match o { HistoricalIntakeOutcome::Stored => "stored", HistoricalIntakeOutcome::Duplicate => "duplicate" }})
 }
@@ -515,7 +518,7 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
             let v = s
                 .read_historical_import_status(&import_id)
                 .map_err(stage_code)?;
-            ("read_historical_import_status", scope_value(s.scope()), v.as_ref().map(|v|json!({"descriptor":descriptor(&v.descriptor),"origin":v.origin,"storedEventCount":Decimal(v.stored_event_count),"storedEncodedBytes":Decimal(v.stored_encoded_bytes),"sealed":v.sealed})).unwrap_or(Value::Null))
+            ("read_historical_import_status", scope_value(s.scope()), v.as_ref().map(status).unwrap_or(Value::Null))
         }
         Command::AppendHistoricalEntries {
             scope,
@@ -818,6 +821,6 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
         }
     };
     crate::runtime_store::reply(
-        json!({"wireVersion":2,"status":"ok","operation":operation,"scope":scope,"result":value}),
+        json!({"wireVersion":3,"status":"ok","operation":operation,"scope":scope,"result":value}),
     )
 }

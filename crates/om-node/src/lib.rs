@@ -6,6 +6,7 @@ use napi_derive::napi;
 mod admission_read;
 mod historical_fragment_wire;
 mod historical_store_wire;
+mod installed_intake_wire;
 mod maintenance_recording_wire;
 mod membership_store_wire;
 #[cfg_attr(test, allow(dead_code))]
@@ -54,7 +55,7 @@ pub fn get_binding_info() -> BindingInfo {
         json_wire_version: 1,
         source_wire_version: 1,
         stage_wire_version: 1,
-        runtime_store_wire_version: 2,
+        runtime_store_wire_version: 3,
         work_wire_version: 1,
         memory_view_wire_version: 1,
         historical_fragment_wire_version: 1,

@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
-import type { HistoricalDescriptor, HistoricalImportStatus } from "@efpiva/observational-memory/runtime-store";
+import type { HistoricalDescriptor, HistoricalImportStatus, BackfillBoundary } from "@efpiva/observational-memory/runtime-store";
 import { descriptor, ownTurn } from "./capture-data.ts";
 import { HISTORY_INTAKE_LIMITS, prepareInitialHistorySnapshot } from "./history-correspondence.ts";
 import type { HistoryIntakeLimits } from "./history-correspondence.ts";
@@ -30,7 +30,7 @@ function fixture(limits: Partial<HistoryIntakeLimits> = {}) {
     physicalStore: { stateRoot: "/synthetic/state", agentId: scope.agentId, nativeStoreId: scope.nativeStoreId },
     captureScope: scope, historicalScope: { ...scope, nativeGeneration: null },
     capture: { recordedRevision: "2", target: descriptor(turn, scope.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: turn.messagesJson },
-    windowId: "window", configurationRevision: "a".repeat(64), hostProfile: "openclaw-2026.11.5",
+    windowId: "1", configurationRevision: "a".repeat(64), hostProfile: "openclaw-2026.11.5",
     sourceFormat: "openclaw-2026.11.5/retained-events-v1", importId: "initial-history", limits: { ...HISTORY_INTAKE_LIMITS, ...limits } };
   const events = Array.from({ length: 20 }, (_, i) => ({ type: "message", id: `old-${i}`, parentId: i ? `old-${i - 1}` : null,
     timestamp: i, message: { role: "user", content: `earlier café 漢字 ${i}` } }));
@@ -38,7 +38,12 @@ function fixture(limits: Partial<HistoryIntakeLimits> = {}) {
   const snapshot = prepareInitialHistorySnapshot({ events: inventory, captureScope: scope, historicalScope: sourceRequest.historicalScope,
     target: sourceRequest.capture.target, firstDeliveredMessage: message, importId: sourceRequest.importId, limits: sourceRequest.limits });
   if (snapshot.status !== "prepared") assert.fail(snapshot.code);
-  const request = { databasePath: "/synthetic/om.sqlite", expected: snapshot.descriptor, extent: snapshot.extent };
+  const { nativeGeneration: _generation, ...owner } = scope;
+  const ownerBinding = { owner, activeWindow: "1" };
+  const boundary: BackfillBoundary = { owner, window: "1", captureScope: scope, recordedRevision: sourceRequest.capture.recordedRevision,
+    target: sourceRequest.capture.target, captureFormat: sourceRequest.capture.captureFormat, importId: sourceRequest.importId,
+    setup: { setupId: "setup", profileId: "profile", configId: "config", sourceFormat: sourceRequest.sourceFormat, lookbackCutoffMs: null } };
+  const request = { databasePath: "/synthetic/om.sqlite", ownerBinding, boundary, expected: snapshot.descriptor, extent: snapshot.extent };
   const authority = new AsyncLocalStorage<HistoryIntakeStorageBinding>();
   const sourceAuthority = new AsyncLocalStorage<boolean>();
   const state = { closed: false, denied: false, reads: 0, loads: 0, checks: [] as HistoryIntakeStorageBinding[],
@@ -86,16 +91,19 @@ function fixture(limits: Partial<HistoryIntakeLimits> = {}) {
     const { databasePath, command: c } = JSON.parse(json), b = authority.getStore();
     assert.ok(b); assert.equal(databasePath, request.databasePath); assert.deepEqual(c.scope, request.expected.scope);
     const operation = c.operation as string;
-    const expectedOperation = operation === "read_historical_import_status" ? "lookup" : operation === "begin_historical_import" ? "begin"
+    if (operation === "read_backfill_boundary") return JSON.stringify({ wireVersion: 3, status: "ok", operation, scope: c.scope, result: boundary });
+    const expectedOperation = operation === "read_backfill_import" ? "lookup" : operation === "bind_backfill_import" ? "begin"
       : operation === "seal_historical_import" ? "seal" : b.operation;
     assert.equal(b.operation, expectedOperation);
     state.calls.push({ operation, ...(operation === "append_historical_entries" ? { start: Number(c.startOrdinal), count: c.entries.length } : {}) });
     let result: unknown;
-    if (operation === "read_historical_import_status") result = state.metadata ? metadata() : null;
-    else if (operation === "begin_historical_import") {
+    const association = () => ({ boundary, prefix: { endOrdinalExclusive: String(snapshot.extent.endOrdinalExclusive), boundaryEntryId: snapshot.extent.boundaryEntryId,
+      prefixEncodedBytes: String(snapshot.extent.prefixEncodedBytes) }, originalRead: { retainedEventCount: String(snapshot.extent.retainedEventCount), retainedEncodedBytes: String(snapshot.extent.retainedEncodedBytes) }, storage: metadata() });
+    if (operation === "read_backfill_import") result = state.metadata ? association() : null;
+    else if (operation === "bind_backfill_import") {
       if (state.metadata) result = { outcome: "duplicate" };
       else { state.metadata = { descriptor: c.descriptor, origin: { kind: "historical_snapshot", acceptance: "acceptance_unknown" },
-        storedEventCount: "0", storedEncodedBytes: "0", sealed: false }; result = { outcome: "stored" }; }
+        storedEventCount: "0", storedEncodedBytes: "0", sealed: false }; result = { outcome: "stored", binding: association() }; }
     } else if (operation === "append_historical_entries") {
       assert.ok(state.metadata); assert.deepEqual(c.descriptor, state.metadata.descriptor);
       const start = Number(c.startOrdinal), end = start + c.entries.length;
@@ -105,7 +113,7 @@ function fixture(limits: Partial<HistoryIntakeLimits> = {}) {
       if (start < state.entries.length) {
         assert.equal(b.operation, "verify_prefix");
         if (JSON.stringify(state.entries.slice(start, end)) !== JSON.stringify(c.entries)) {
-          return JSON.stringify({ wireVersion: 2, status: "error", code: "CAPTURE_CONFLICT" });
+          return JSON.stringify({ wireVersion: 3, status: "error", code: "CAPTURE_CONFLICT" });
         }
         result = { outcome: "duplicate" };
       } else {
@@ -122,7 +130,7 @@ function fixture(limits: Partial<HistoryIntakeLimits> = {}) {
     if (state.delay) await state.delay(operation);
     state.afterNative(operation);
     const replaced = state.override(operation, result);
-    return JSON.stringify({ wireVersion: 2, status: "ok", operation, scope: c.scope, result: replaced === undefined ? result : replaced });
+    return JSON.stringify({ wireVersion: 3, status: "ok", operation, scope: c.scope, result: replaced === undefined ? result : replaced });
   });
   const run = (acquisition = initialAcquisition, capability = cap) => storeInitialHistorySnapshot(request, acquisition, store, capability);
   return { request, snapshot, sourceRequest, inventory, state, cap, sourceCap, store, acquire, run, authority, initialAcquisition };
@@ -144,12 +152,12 @@ test("fresh service reuses prepared snapshot; later sealed reopen reads metadata
   assert.equal(result.status, "sealed"); assert.equal(result.metadata.sealed, true);
   assert.deepEqual(result.metadata.descriptor, f.request.expected); assert.equal(f.state.entries.length, 20);
   assert.equal(f.state.loads, 0); assert.equal(f.state.reads, 0);
-  assert.deepEqual(f.state.calls.map(c => c.operation), ["read_historical_import_status", "begin_historical_import", "append_historical_entries",
-    "append_historical_entries", "seal_historical_import", "read_historical_import_status"]);
+  assert.deepEqual(f.state.calls.map(c => c.operation), ["read_backfill_import", "bind_backfill_import", "read_backfill_import", "append_historical_entries",
+    "append_historical_entries", "seal_historical_import", "read_backfill_import"]);
   assert.ok(!JSON.stringify(result).includes("earlier"));
   f.state.calls = []; f.state.sourceResult = async () => { assert.fail("sealed source read"); };
   assert.deepEqual(await f.run(f.acquire()), result);
-  assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }]); assert.equal(f.state.loads, 0);
+  assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" }]); assert.equal(f.state.loads, 0);
 });
 
 test("sealed metadata is fenced again after the supervised lookup awaits unwrap", async () => {
@@ -161,7 +169,7 @@ test("sealed metadata is fenced again after the supervised lookup awaits unwrap"
     if (++checks === 4) queueMicrotask(() => queueMicrotask(() => { f.state.closed = true; }));
   };
   await assert.rejects(f.run(), unavailable); assert.equal(f.state.closed, true);
-  assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }]); assert.equal(f.state.reads, 0);
+  assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" }]); assert.equal(f.state.reads, 0);
 });
 
 test("fresh -> interrupted issued append -> new invocation reacquires and resumes via exact split duplicate verification", async () => {
@@ -174,11 +182,11 @@ test("fresh -> interrupted issued append -> new invocation reacquires and resume
     message: { role: "user", content: "a later live turn" } });
   const result = await f.run(f.acquire());
   assert.equal(result.status, "sealed"); assert.equal(f.state.reads, 1);
-  assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" },
+  assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" },
     { operation: "append_historical_entries", start: 0, count: 3 },
     { operation: "append_historical_entries", start: 3, count: 13 },
     { operation: "append_historical_entries", start: 16, count: 4 },
-    { operation: "seal_historical_import" }, { operation: "read_historical_import_status" }]);
+    { operation: "seal_historical_import" }, { operation: "read_backfill_import" }]);
 });
 
 test("INTAKE-RESUME-001: saved prefix resumes with a validated newer live suffix, without adopting it", async () => {
@@ -196,11 +204,11 @@ test("INTAKE-RESUME-001: saved prefix resumes with a validated newer live suffix
   assert.equal(result.status, "sealed"); assert.deepEqual(result.metadata.descriptor, f.snapshot.descriptor);
   assert.equal(result.metadata.storedEventCount, "20"); assert.equal(f.state.reads, 1);
   assert.deepEqual(f.state.entries, f.snapshot.chunks.flatMap(c => c.entries));
-  assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" },
+  assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" },
     { operation: "append_historical_entries", start: 0, count: 3 },
     { operation: "append_historical_entries", start: 3, count: 13 },
     { operation: "append_historical_entries", start: 16, count: 4 },
-    { operation: "seal_historical_import" }, { operation: "read_historical_import_status" }]);
+    { operation: "seal_historical_import" }, { operation: "read_backfill_import" }]);
 });
 
 test("INTAKE-RESUME-001: a supplied preparation cannot assert newer full-read diagnostics", async () => {
@@ -218,7 +226,7 @@ test("INTAKE-RESUME-001: a supplied preparation cannot assert newer full-read di
     // Passing a prepared object always means original reuse. Neither invented diagnostics
     // nor a transferred read result can opt into the storage-owned fresh-read branch.
     await assert.rejects(f.run(f.acquire(supplied)), unavailable);
-    assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }]);
+    assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" }]);
     assert.equal(f.state.reads, kind === "read-then-supplied" ? 1 : 0); assert.equal(f.state.entries.length, 3);
   }
 });
@@ -240,7 +248,7 @@ test("INTAKE-RESUME-001: newer reads still refuse malformed/oversize suffixes, c
     if (mode === "admission") f.inventory[20].message.content = "changed admission message";
     await assert.rejects(f.run(f.acquire()), unavailable);
     assert.equal(f.state.reads, 1, mode); assert.equal(f.state.metadata?.sealed, false, mode);
-    assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }], mode);
+    assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" }], mode);
     assert.deepEqual(f.state.entries, f.snapshot.chunks.flatMap(c => c.entries).slice(0, 3), mode);
   }
 });
@@ -252,7 +260,7 @@ test("INTAKE-RESUME-001: a newer valid suffix never bypasses saved-prefix duplic
   (f.state.entries[2].native as any).timestamp = { kind: "unknown" };
   await assert.rejects(f.run(f.acquire()), unavailable);
   assert.equal(f.state.reads, 1); assert.equal(f.state.entries.length, 3); assert.equal(f.state.metadata?.sealed, false);
-  assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" },
+  assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" },
     { operation: "append_historical_entries", start: 0, count: 3 }]);
 });
 
@@ -276,11 +284,11 @@ test("forged/changed snapshots and source bounds refuse before any mutation or s
   ]) {
     const f = fixture(); seed(f, 3); const snapshot = structuredClone(f.snapshot); mutate(snapshot);
     await assert.rejects(f.run(f.acquire(snapshot)), unavailable);
-    assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }]); assert.equal(f.state.entries.length, 3);
+    assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" }]); assert.equal(f.state.entries.length, 3);
   }
   const f = fixture(); seed(f, 3); f.inventory[0].message.content = "changed retained prefix";
   await assert.rejects(f.run(f.acquire()), unavailable);
-  assert.equal(f.state.reads, 1); assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }]);
+  assert.equal(f.state.reads, 1); assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" }]);
 });
 
 test("pre-existing descriptor mismatches refuse even when sealed, without reading source or writing", async () => {
@@ -294,7 +302,7 @@ test("pre-existing descriptor mismatches refuse even when sealed, without readin
     mutate(f.state.metadata!.descriptor);
     await assert.rejects(f.run(f.acquire()), unavailable);
     assert.equal(f.state.reads, 0); assert.equal(f.state.loads, 0);
-    assert.deepEqual(f.state.calls, [{ operation: "read_historical_import_status" }]);
+    assert.deepEqual(f.state.calls, [{ operation: "read_backfill_import" }]);
   }
 });
 
@@ -303,11 +311,11 @@ test("equal counts do not excuse changed stored raw bytes/native metadata or inc
     const f = fixture(); seed(f, count);
     if (mode === "raw") f.state.entries[count - 1].rawJson = f.state.entries[count - 1].rawJson.replace("earlier", "forged!");
     if (mode === "native") (f.state.entries[count - 1].native as any).timestamp = { kind: "unknown" };
-    if (mode === "bytes") f.state.override = (op, r: any) => op === "read_historical_import_status" ? { ...r, storedEncodedBytes: String(Number(r.storedEncodedBytes) - count) } : undefined;
+    if (mode === "bytes") f.state.override = (op, r: any) => op === "read_backfill_import" ? { ...r, storage: { ...r.storage, storedEncodedBytes: String(Number(r.storage.storedEncodedBytes) - count) } } : undefined;
     await assert.rejects(f.run(), unavailable);
-    assert.deepEqual(f.state.calls, mode === "bytes" ? [{ operation: "read_historical_import_status" }]
-      : count === 3 ? [{ operation: "read_historical_import_status" }, { operation: "append_historical_entries", start: 0, count: 3 }]
-        : [{ operation: "read_historical_import_status" }, { operation: "append_historical_entries", start: 0, count: 16 },
+    assert.deepEqual(f.state.calls, mode === "bytes" ? [{ operation: "read_backfill_import" }]
+      : count === 3 ? [{ operation: "read_backfill_import" }, { operation: "append_historical_entries", start: 0, count: 3 }]
+        : [{ operation: "read_backfill_import" }, { operation: "append_historical_entries", start: 0, count: 16 },
           { operation: "append_historical_entries", start: 16, count: 3 }]);
     assert.equal(f.state.entries.length, count); assert.equal(f.state.metadata?.sealed, false);
   }
@@ -344,7 +352,7 @@ test("every native operation renews exact authority and refuses changed owner/bo
 });
 
 test("unexpected receipts and uncertain write replies stop with no retry, next call or sealed success", async () => {
-  for (const operation of ["begin_historical_import", "append_historical_entries", "seal_historical_import"]) {
+  for (const operation of ["bind_backfill_import", "append_historical_entries", "seal_historical_import"]) {
     for (const outcome of ["duplicate", "ambiguous", "native-failure"]) {
       const f = fixture(); f.state.override = (op, _r) => {
         if (op !== operation) return undefined;
@@ -359,8 +367,25 @@ test("unexpected receipts and uncertain write replies stop with no retry, next c
   const f = fixture(); seed(f, 3);
   f.state.override = (op, _r) => op === "append_historical_entries" ? { outcome: "stored" } : undefined;
   await assert.rejects(f.run(), unavailable); assert.equal(f.state.calls.length, 2); assert.equal(f.state.entries.length, 3);
-  const g = fixture(); g.state.override = (op, r: any) => op === "read_historical_import_status" && r?.sealed ? { ...r, sealed: false } : undefined;
+  const g = fixture(); g.state.override = (op, r: any) => op === "read_backfill_import" && r?.storage.sealed ? { ...r, storage: { ...r.storage, sealed: false } } : undefined;
   await assert.rejects(g.run(), unavailable); assert.equal(g.state.metadata?.sealed, true, "failed readback never claims rollback");
+});
+
+test("first durable binding remains supervised through uncertain settlement and is not retried", async () => {
+  const f = fixture(), started = deferred<void>(), native = deferred<void>(), revoke = deferred<void>(), exited = deferred<void>();
+  f.state.delay = async op => { if (op === "bind_backfill_import") { started.resolve(); await native.promise; } };
+  const guard = f.cap.guard.bind(f.cap);
+  f.cap.guard = async (binding, issue) => {
+    if (binding.operation !== "begin") return guard(binding, issue);
+    const running = f.authority.run(binding, issue); void running.catch(() => {});
+    await revoke.promise; exited.resolve(); throw Error("revoked before binding settled");
+  };
+  const pending = f.run(); let settled = false;
+  void pending.then(() => { settled = true; }, () => { settled = true; });
+  await started.promise; f.state.closed = true; revoke.resolve(); await exited.promise;
+  await Promise.resolve(); assert.equal(settled, false); assert.ok(f.state.metadata); assert.equal(f.state.entries.length, 0);
+  native.resolve(); await assert.rejects(pending, unavailable);
+  assert.deepEqual(f.state.calls.map(c => c.operation), ["read_backfill_import", "bind_backfill_import"]);
 });
 
 test("closure and early guard revocation retain issued effect settlement, withhold results and make no new calls", async () => {
@@ -382,7 +407,7 @@ test("closure and early guard revocation retain issued effect settlement, withho
     await Promise.resolve(); assert.equal(settled, false);
     assert.equal(f.state.entries.length, operation === "append_historical_entries" ? 16 : 20, "issued write already took effect");
     native.resolve(); await assert.rejects(pending, unavailable);
-    assert.equal(f.state.calls.length, operation === "append_historical_entries" ? 3 : 5);
+    assert.equal(f.state.calls.length, operation === "append_historical_entries" ? 4 : 6);
     assert.equal(f.state.metadata?.sealed, operation === "seal_historical_import", "closure must not imply rollback or sealed success");
   }
 });

@@ -4,6 +4,7 @@ import type { DiagnosticSink, RuntimeCommand } from "./diagnostics.ts";
 import type { CapturedRequest, Operation, RetireLocatorResult, ResetLocatorResult, DiscoverScopesResult, RuntimeResult, RuntimeStore } from "./runtime-store-wire.ts";
 export type { DiscoverScopesRequest, DiscoverScopesResult, DiscoveredScope, ScopeDiscovery, RuntimeStore, ResetLocatorRequest, ResetLocatorResult, ProcessingCheckpoint, ProjectionState, RuntimeScope, NativeSessionLocator, AcquireRequest, RetireLocatorRequest, RetireLocatorResult, RuntimeFailure, ScopedStoreRequest, CaptureRequest, CaptureReadRequest, CapturePageRequest, CapturedTurn, CaptureSaved, CaptureRead, CapturePage, RuntimeResult, RuntimeErrorCode } from "./runtime-store-wire.ts";
 
+export type * from "./installed-intake-wire.ts";
 export type * from "./historical-store-wire.ts";
 export type * from "./historical-fragment-wire.ts";
 export type * from "./inspection-wire.ts";
@@ -47,6 +48,12 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     } catch { return runtimeFailure("INVALID_REPLY"); }
   }
   return {
+    readMemoryOwnerBinding: input => invoke("read_memory_owner_binding", input),
+    captureTurnWithBackfill: input => invoke("capture_turn_with_backfill", input),
+    captureTurnInstalledLive: input => invoke("capture_turn_installed_live", input),
+    readBackfillBoundary: input => invoke("read_backfill_boundary", input),
+    bindBackfillImport: input => invoke("bind_backfill_import", input),
+    readBackfillImport: input => invoke("read_backfill_import", input),
     readHistoricalFragmentPlan: input => invoke("read_historical_fragment_plan", input),
     commitHistoricalObserverFragment: input => invoke("commit_historical_observer_fragment", input),
     beginHistoricalImport: input => invoke("begin_historical_import", input),

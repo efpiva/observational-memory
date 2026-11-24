@@ -438,6 +438,6 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
         }
     };
     crate::runtime_store::reply(
-        json!({"wireVersion":2,"status":"ok","operation":operation,"scope":scope,"result":result}),
+        json!({"wireVersion":3,"status":"ok","operation":operation,"scope":scope,"result":result}),
     )
 }

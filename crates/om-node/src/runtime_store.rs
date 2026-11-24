@@ -444,6 +444,7 @@ enum RoutedCommand {
     Membership(crate::membership_store_wire::Command),
     Projection(crate::projection_store_wire::Command),
     Historical(crate::historical_store_wire::Command),
+    Installed(crate::installed_intake_wire::Command),
 }
 pub(crate) fn scope_value(s: &ScopeIdentity) -> Value {
     json!({"hostNamespace":s.host_namespace,"persistenceDomain":s.persistence_domain,"agentId":s.agent_id,"nativeStoreId":s.native_store_id,"sessionKey":s.session_key,"sessionId":s.session_id,"lineageId":s.lineage_id,"nativeGeneration":s.native_generation,"pluginScopeEpoch":s.plugin_scope_epoch})
@@ -571,7 +572,7 @@ fn execute(
     diagnostic: &mut Option<OwnedDiagnostic>,
 ) -> std::result::Result<String, &'static str> {
     let r: Request = serde_json::from_str(input).map_err(|_| "INVALID_REQUEST")?;
-    if r.wire_version != 2 {
+    if r.wire_version != 3 {
         return Err("INCOMPATIBLE_WIRE");
     }
     let path = Path::new(&r.database_path);
@@ -583,6 +584,7 @@ fn execute(
         RoutedCommand::Membership(c) => return crate::membership_store_wire::execute(path, c),
         RoutedCommand::Projection(c) => return crate::projection_store_wire::execute(path, c),
         RoutedCommand::Historical(c) => return crate::historical_store_wire::execute(path, c),
+        RoutedCommand::Installed(c) => return crate::installed_intake_wire::execute(path, c),
     };
     let open = |s: ScopeWire| MemoryStore::open_managed(path, s.into()).map_err(code);
     let read = |s: ScopeWire| MemoryStore::open_managed_read_only(path, s.into()).map_err(code);
@@ -777,7 +779,7 @@ fn execute(
                 }
             };
             return reply(
-                json!({"wireVersion":2,"status":"ok","operation":"discover_scopes","locator":locator_value(&locator),"result":result}),
+                json!({"wireVersion":3,"status":"ok","operation":"discover_scopes","locator":locator_value(&locator),"result":result}),
             );
         }
         Command::ReadStageProgress {
@@ -912,7 +914,7 @@ fn execute(
                 LocatorReset::NotFound => "not_found",
             };
             return reply(
-                json!({"wireVersion":2,"status":"ok","operation":"reset_locator","locator":{
+                json!({"wireVersion":3,"status":"ok","operation":"reset_locator","locator":{
                 "hostNamespace":locator.host_namespace,"agentId":locator.agent_id,
                 "nativeStoreId":locator.native_store_id,"sessionKey":locator.session_key,"sessionId":locator.session_id
             },"outcome":outcome}),
@@ -982,7 +984,7 @@ fn execute(
                 LocatorRetirement::AlreadyRetired => "already_retired",
             };
             return reply(
-                json!({"wireVersion":2,"status":"ok","operation":"retire_locator","locator":{
+                json!({"wireVersion":3,"status":"ok","operation":"retire_locator","locator":{
                 "hostNamespace":locator.host_namespace,"agentId":locator.agent_id,
                 "nativeStoreId":locator.native_store_id,"sessionKey":locator.session_key,"sessionId":locator.session_id
             },"outcome":outcome}),
@@ -1076,7 +1078,7 @@ fn execute(
         }
     };
     reply(
-        json!({"wireVersion":2,"status":"ok","operation":operation,"scope":scope,"result":result}),
+        json!({"wireVersion":3,"status":"ok","operation":operation,"scope":scope,"result":result}),
     )
 }
 // Bound the translated wire result too, not only the core serde result.
@@ -1118,7 +1120,7 @@ impl Task for RuntimeStoreTask {
         .unwrap_or((Err("NATIVE_FAILURE"), None));
         Ok(RuntimeStoreOutput {
             reply: result.unwrap_or_else(|code| {
-                format!("{{\"wireVersion\":2,\"status\":\"error\",\"code\":\"{code}\"}}")
+                format!("{{\"wireVersion\":3,\"status\":\"error\",\"code\":\"{code}\"}}")
             }),
             diagnostic,
         })

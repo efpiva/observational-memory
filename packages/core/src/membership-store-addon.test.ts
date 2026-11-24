@@ -16,7 +16,7 @@ const addonPath=fileURLToPath(new URL("../../../.native/om-node.node",import.met
 const fixturePath=fileURLToPath(new URL("../../../target/debug/examples/native_admission_fixture",import.meta.url));
 const raw=createRequire(import.meta.url)(addonPath) as {runtimeStoreCommand(r:string):Promise<string>};
 const store=loadNativeBinding(addonPath).runtimeStore;
-const error=(code:string)=>({wireVersion:2,status:"error",code});
+const error=(code:string)=>({wireVersion:3,status:"error",code});
 function ok<T>(r:RuntimeResult<T>):T{assert.equal(r.status,"ok",JSON.stringify(r));if(r.status!=="ok")throw Error("expected success");return r.result;}
 function nonnull<T>(r:T|null):T{assert.notEqual(r,null);return r!;}
 const identity={pressure:"9007199254740995",target:"9007199254740993",renderer:"renderer",estimator:"estimator",policy:"policy",operatorRetry:null};
@@ -56,8 +56,8 @@ test("actual addon projection state binds fresh, captured, clean-empty, large-cu
   const corrupt=new DatabaseSync(databasePath);corrupt.exec("UPDATE records SET payload='not json'; UPDATE admission_targets SET messages_json='not json',payload='not json'; UPDATE sources SET binding='not json'; UPDATE source_bindings SET origin='not json'; UPDATE vectors SET vector_bytes=x'ff'");corrupt.close();
   const bytes=readFileSync(databasePath);assert.deepEqual(ok(await store.readProjectionState(scoped)),before);assert.deepEqual(readFileSync(databasePath),bytes);assert.equal((await store.readWindowMemory({...scoped,processingStart:"0",maxRecords:64,maxTextBytes:65536,maxBytes:2097152})).status,"error");
   assert.equal((await store.resetLocator({databasePath,locator})).status,"ok");const reset=ok(await store.readProjectionState(scoped));assert.deepEqual(reset.checkpoint,{start:later.snapshot.cut,current:later.snapshot.cut});assert.deepEqual(reset.snapshot.active,[]);assert.equal(reset.observer.revision,"0");assert.equal(reset.reflector.revision,"0");assert.deepEqual(ok(await store.readStageProgress({...scoped,processingStart:"0",stage:"reflector"})),state.reflector);assert.deepEqual(ok(await store.readActiveMemorySnapshot({...scoped,processingStart:"0"})).active,state.snapshot.active);
-  for(const key of Object.keys(scope)){const foreign={...scope,[key]:"foreign"};assert.equal((await store.readProjectionState({databasePath,scope:foreign})).status,"error");const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath,command:{operation:"read_projection_state",scope:foreign}})));assert.equal(reply.status,"error");}
-  for(const extra of [{processingStart:"0"},{cut:"0"}])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath,command:{operation:"read_projection_state",scope,...extra}}))),error("INVALID_REQUEST"));
+  for(const key of Object.keys(scope)){const foreign={...scope,[key]:"foreign"};assert.equal((await store.readProjectionState({databasePath,scope:foreign})).status,"error");const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath,command:{operation:"read_projection_state",scope:foreign}})));assert.equal(reply.status,"error");}
+  for(const extra of [{processingStart:"0"},{cut:"0"}])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath,command:{operation:"read_projection_state",scope,...extra}}))),error("INVALID_REQUEST"));
   ok(await store.retire(scoped));assert.deepEqual(await store.readProjectionState(scoped),error("RETIRED_SCOPE"));
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
@@ -151,9 +151,9 @@ test("actual addon rejects nested foreign scope before database opening and call
   const request={...f.scoped,scope:{...f.scope},proposal:structuredClone(p)},pending=store.publishMaintenance(request);(request.proposal.additions[0] as any).text="mutated";(request.proposal.attempt.scope as any).sessionId="foreign";request.scope.lineageId="foreign";assert.equal(ok(await pending).digest,digest);
   for(const key of Object.keys(f.scope)){
    const bad=structuredClone(saved) as any;bad.snapshot.scope[key]="foreign";
-   const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath:join(f.dir,"absent","never-open.sqlite"),command:{operation:"publish_maintenance",scope:f.scope,proposal:bad}})));assert.deepEqual(reply,error("INVALID_REQUEST"));
+   const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath:join(f.dir,"absent","never-open.sqlite"),command:{operation:"publish_maintenance",scope:f.scope,proposal:bad}})));assert.deepEqual(reply,error("INVALID_REQUEST"));
   }
-  const wire={wireVersion:2,databasePath:f.databasePath,command:{operation:"begin_maintenance",scope:f.scope,snapshot:base.snapshot,kind:"observation",attemptId:"bad",identity}};
+  const wire={wireVersion:3,databasePath:f.databasePath,command:{operation:"begin_maintenance",scope:f.scope,snapshot:base.snapshot,kind:"observation",attemptId:"bad",identity}};
   for(const mutate of [(r:any)=>{delete r.command.identity.operatorRetry;},(r:any)=>{r.command.identity.target=1;},(r:any)=>{r.command.snapshot.active[0].birthWindow="01";},(r:any)=>{delete r.command.snapshot.scope.nativeGeneration;},(r:any)=>{r.command.snapshot.active[0].header.extra=true;}]){const bad=structuredClone(wire);mutate(bad);assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(bad))),error("INVALID_REQUEST"));}
   const exact=ok(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"}));assert.ok(exact.active.some(r=>r.header.id==="owned"));
  }finally{f.clean();}

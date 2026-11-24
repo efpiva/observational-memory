@@ -180,7 +180,7 @@ for (const kind of ["storage", "throw", "null", "corruption", "scope", "window",
   let reads = 0;
   const f = await fixture({ store: s => ({ ...s,
     async readSelectedProjection(r) {
-      if (kind === "storage") return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" };
+      if (kind === "storage") return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" };
       if (kind === "throw") throw Error("private storage diagnostic");
       const reply = structuredClone(await s.readSelectedProjection(r)); if (reply.status !== "ok") return reply;
       if (kind === "null") (reply as any).result = null;
@@ -336,7 +336,7 @@ for (const kind of ["partial", "empty", "corrupt", "scope", "error"] as const) t
     if (kind === "empty") { reply.result.targets = []; reply.result.afterRevision = "0"; }
     if (kind === "corrupt") reply.result.targets[0].messagesJson = "[]";
     if (kind === "scope") reply.scope.sessionId = "other";
-    if (kind === "error") return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" };
+    if (kind === "error") return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" };
     return reply;
   } }) });
   try {
@@ -398,7 +398,7 @@ for (const kind of ["digest", "parent", "ordinal", "owner", "cursor"] as const) 
       bodies: p2.input.bodies, source, policyBinding: sha(JSON.stringify(f.config)) } });
     if (kind === "parent" || kind === "owner") {
       // The real store already binds these descriptors to its accepted containers.
-      assert.deepEqual(savedReply, { wireVersion: 2, status: "error", code: "INVALID_REQUEST" });
+      assert.deepEqual(savedReply, { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
       assert.equal(ok(await store.readSelectedProjection(f.native)).selected, null); return;
     }
     ok(savedReply);

@@ -62,7 +62,7 @@ test("facade captures owned paths and refuses getters, inheritance, proxies, mal
   assert.equal(touched, false);
   const good = { capturedJson: "null", objectPaths: [], valuePaths: [[]] };
   for (const reply of ["{", "\ud800", JSON.stringify({ wireVersion: 1, status: "ok", values: [] }), JSON.stringify({ wireVersion: 1, status: "ok", values: ["{"] }),
-    JSON.stringify({ wireVersion: 1, status: "ok", values: ["null"], extra: true }), JSON.stringify({ wireVersion: 2, status: "ok", values: ["null"] }),
+    JSON.stringify({ wireVersion: 1, status: "ok", values: ["null"], extra: true }), JSON.stringify({ wireVersion: 3, status: "ok", values: ["null"] }),
     JSON.stringify({ wireVersion: 1, status: "error", code: "SECRET" }), "x".repeat(5*1024*1024+1)]) {
     assert.deepEqual(await inspectJson(() => reply, good), { wireVersion: 1, status: "error", code: "INVALID_REPLY" });
   }
