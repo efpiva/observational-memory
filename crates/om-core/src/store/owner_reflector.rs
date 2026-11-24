@@ -254,6 +254,7 @@ fn page(
         (limit + 1) as i64
     ])?;
     let mut body_bytes = 0usize;
+    let mut body_sizes = Vec::new();
     let mut validated = HashSet::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
@@ -276,22 +277,29 @@ fn page(
             return Err(StoreError::InvalidStoredData);
         }
         out.headers.push(h);
-        if encode(&out)?
-            .len()
-            .saturating_add(body_bytes)
-            .saturating_add(bytes)
-            > max_bytes
-        {
-            out.headers.pop();
-            if out.headers.is_empty() {
-                return Err(invalid(ValidationError::RequestTooLarge));
-            }
+        body_sizes.push(bytes);
+        body_bytes += bytes;
+        if encode(&out)?.len().saturating_add(body_bytes) > max_bytes {
             out.frontier = OwnerReflectorFrontier::PageLimit;
             break;
         }
-        body_bytes += bytes;
     }
-    encoded_size(&out, max_bytes)?;
+    // The final frontier is part of the budget too. In particular, a blocked
+    // coordinate can be larger than the provisional end-of-cut marker. Retain
+    // the oldest fitting nonempty prefix and charge only its actual bodies.
+    if encode(&out)?.len().saturating_add(body_bytes) > max_bytes {
+        if out.headers.is_empty() {
+            return Err(invalid(ValidationError::RequestTooLarge));
+        }
+        out.frontier = OwnerReflectorFrontier::PageLimit;
+        while encode(&out)?.len().saturating_add(body_bytes) > max_bytes {
+            out.headers.pop().ok_or(StoreError::InvalidStoredData)?;
+            body_bytes -= body_sizes.pop().ok_or(StoreError::InvalidStoredData)?;
+            if out.headers.is_empty() {
+                return Err(invalid(ValidationError::RequestTooLarge));
+            }
+        }
+    }
     Ok(out)
 }
 impl MemoryStore {

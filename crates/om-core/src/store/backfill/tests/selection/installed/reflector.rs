@@ -184,6 +184,137 @@ fn owner_reflector_fragment_barrier_and_frozen_prefix_survive_clean_empty_comple
 }
 
 #[test]
+fn owner_reflector_partial_frontier_keeps_final_page_and_actual_bodies_within_budget() {
+    let (mut f, mut input) = fragment_fixture_at(true, 1);
+    let records = vec![fragment_record(&input, "partial")];
+    fragment_commit(&mut f, &mut input, &records);
+    let full = page(&f, 64);
+    assert_eq!(ids(&full), vec!["prefix"]);
+    assert!(matches!(
+        full.frontier(),
+        OwnerReflectorFrontier::Blocked { .. }
+    ));
+    // Measure real encoded bodies through their separately bound headers before
+    // denying payload access. Production preparation must use metadata only.
+    let bodies: Vec<_> = full
+        .headers()
+        .iter()
+        .map(|h| {
+            let body = f
+                .historical
+                .read_owner_record_bound(h, full.upper_graph_revision(), MAX_OWNER_BODY_BYTES)
+                .unwrap()
+                .unwrap();
+            (
+                h.id.clone(),
+                serde_json::to_vec(&body.record).unwrap().len(),
+            )
+        })
+        .collect();
+    let body_bytes: usize = bodies.iter().map(|(_, bytes)| bytes).sum();
+    let measured = |frontier: &OwnerReflectorFrontier, limit: usize| {
+        let mut value = serde_json::to_value(&full).unwrap();
+        value["max_bytes"] = serde_json::json!(limit);
+        value["frontier"] = serde_json::to_value(frontier).unwrap();
+        serde_json::to_vec(&value).unwrap().len() + body_bytes
+    };
+    // Include the limit's own decimal encoding, not an approximate magic budget.
+    let exact_limit = |frontier: &OwnerReflectorFrontier| {
+        let mut limit = MAX_REFLECTOR_INPUT_BYTES;
+        loop {
+            let next = measured(frontier, limit);
+            if next == limit {
+                break limit;
+            }
+            limit = next;
+        }
+    };
+    let blocked_limit = exact_limit(full.frontier());
+    let prefix_limit = exact_limit(&OwnerReflectorFrontier::PageLimit);
+    let tight = blocked_limit - 1;
+    assert!(measured(&OwnerReflectorFrontier::EndOfCut, tight) <= tight);
+    assert!(prefix_limit < tight); // The former interim check accepts this prefix.
+    f.historical
+        .connection
+        .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name,
+                column_name,
+            } if (["records", "historical_records"].contains(&table_name)
+                && column_name == "payload")
+                || (table_name == "admission_targets" && column_name == "messages_json") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+    for limit in [
+        tight,
+        prefix_limit - 1,
+        prefix_limit,
+        blocked_limit,
+        blocked_limit + 1,
+    ] {
+        match f.historical.prepare_owner_reflector(&f.expected, 64, limit) {
+            Ok(p) => {
+                let actual_bodies: usize = p
+                    .headers()
+                    .iter()
+                    .map(|h| bodies.iter().find(|(id, _)| id == &h.id).unwrap().1)
+                    .sum();
+                let actual = serde_json::to_vec(&p).unwrap().len() + actual_bodies;
+                assert!(
+                    actual <= limit,
+                    "final page and actual bodies use {actual} bytes with limit {limit}"
+                );
+                assert_eq!(ids(&p), vec!["prefix"]);
+                assert_eq!(
+                    p.frontier(),
+                    if limit < blocked_limit {
+                        &OwnerReflectorFrontier::PageLimit
+                    } else {
+                        full.frontier()
+                    }
+                );
+            }
+            Err(error) => {
+                assert_eq!(limit, prefix_limit - 1);
+                assert_eq!(error, invalid(ValidationError::RequestTooLarge));
+            }
+        }
+    }
+    assert_eq!(
+        f.historical
+            .read_owner_reflector_progress(&f.expected)
+            .unwrap()
+            .revision,
+        0
+    );
+    let fitting = f
+        .historical
+        .prepare_owner_reflector(&f.expected, 64, tight)
+        .unwrap();
+    examine(&mut f, "tight-prefix", &fitting, &[]);
+    let blocked = page(&f, 64);
+    assert!(blocked.headers().is_empty());
+    assert!(matches!(
+        blocked.frontier(),
+        OwnerReflectorFrontier::Blocked { .. }
+    ));
+    let revision = graph_revision(&f);
+    fragment_commit(&mut f, &mut input, &[]);
+    fragment_commit(&mut f, &mut input, &[]);
+    assert_eq!(graph_revision(&f), revision);
+    let released = page(&f, 64);
+    assert_eq!(ids(&released), vec!["partial"]); // The next original was not skipped.
+    let released_body_bytes = serde_json::to_vec(&records[0]).unwrap().len();
+    assert!(
+        serde_json::to_vec(&released).unwrap().len() + released_body_bytes
+            <= MAX_REFLECTOR_INPUT_BYTES
+    );
+}
+
+#[test]
 fn owner_reflector_partial_first_is_blocked_not_exhausted_and_later_work_cannot_pass() {
     let (mut f, mut input) = fragment_fixture();
     let record = fragment_record(&input, "partial");

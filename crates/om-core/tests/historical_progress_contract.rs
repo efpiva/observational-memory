@@ -1048,7 +1048,7 @@ fn schema_twelve_is_refused_without_mutating_existing_state() {
     drop(c);
     let path = dir.path().join("memory.sqlite");
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 16);
+    assert_eq!(SCHEMA_VERSION, 17);
     assert!(matches!(
         MemoryStore::acquire(&path, &locator(), None),
         Err(StoreError::UnsupportedSchema { version: 12 })
@@ -1981,35 +1981,57 @@ fn header_continuations_and_restarts_keep_the_saved_cut() {
 }
 
 #[test]
-fn schema_fourteen_is_refused_without_mutation_and_current_reopens() {
-    let (dir, s) = fixture();
-    let scope = s.scope().clone();
-    let path = dir.path().join("memory.sqlite");
-    drop(s);
-    let s = MemoryStore::open_managed(&path, scope.clone()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 16);
-    assert_eq!(
-        db(&dir)
-            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-            .unwrap(),
-        16
-    );
-    drop(s);
-    db(&dir).pragma_update(None, "user_version", 14).unwrap();
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(matches!(
-        MemoryStore::acquire(&path, &locator(), None),
-        Err(StoreError::UnsupportedSchema { version: 14 })
-    ));
-    assert!(matches!(
-        MemoryStore::open_managed(&path, scope.clone()),
-        Err(StoreError::UnsupportedSchema { version: 14 })
-    ));
-    assert!(matches!(
-        MemoryStore::open_managed_read_only(&path, scope),
-        Err(StoreError::UnsupportedSchema { version: 14 })
-    ));
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+fn schemas_fourteen_and_sixteen_are_refused_without_mutation_and_current_reopens() {
+    assert_eq!(SCHEMA_VERSION, 17);
+    for version in [14, 16] {
+        let (dir, s) = fixture();
+        let scope = s.scope().clone();
+        let path = dir.path().join("memory.sqlite");
+        drop(s);
+        let s = MemoryStore::open_managed(&path, scope.clone()).unwrap();
+        assert_eq!(
+            db(&dir)
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        drop(s);
+        let c = db(&dir);
+        if version == 16 {
+            // Synthetic actual pre-Reflector shape, not just a version stamp.
+            c.execute_batch(
+                "DROP TABLE owner_reflector_examinations;
+                DROP TABLE owner_reflector_progress;
+                ALTER TABLE historical_owner_outputs DROP COLUMN encoded_bytes;",
+            )
+            .unwrap();
+        }
+        c.pragma_update(None, "user_version", version).unwrap();
+        drop(c);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            MemoryStore::acquire(&path, &locator(), None),
+            Err(StoreError::UnsupportedSchema { version: v }) if v == version
+        ));
+        assert!(matches!(
+            MemoryStore::open_managed(&path, scope.clone()),
+            Err(StoreError::UnsupportedSchema { version: v }) if v == version
+        ));
+        assert!(matches!(
+            MemoryStore::open_managed_read_only(&path, scope),
+            Err(StoreError::UnsupportedSchema { version: v }) if v == version
+        ));
+        assert_eq!(
+            MemoryStore::reset_locator(&path, &locator()),
+            Err(StoreError::UnsupportedSchema { version })
+        );
+        assert_eq!(
+            MemoryStore::retire_locator(&path, &locator()),
+            Err(StoreError::UnsupportedSchema { version })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }
 
 #[test]
