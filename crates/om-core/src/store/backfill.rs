@@ -78,6 +78,8 @@ protected_debug!(
     BackfillSetupOutcome,
     BackfillCaptureOutcome
 );
+mod selection;
+pub use selection::*;
 
 pub(super) struct Request<'a> {
     pub expected: &'a MemoryOwnerBinding,

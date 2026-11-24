@@ -1,6 +1,7 @@
 use super::*;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use tempfile::TempDir;
+mod selection;
 
 fn locator() -> NativeSessionLocator {
     NativeSessionLocator {

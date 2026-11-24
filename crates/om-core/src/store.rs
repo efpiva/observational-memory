@@ -1037,6 +1037,7 @@ CREATE TABLE backfill_boundaries (
     import_id TEXT NOT NULL UNIQUE CHECK(typeof(import_id)='text' AND length(CAST(import_id AS BLOB))<=128),
     integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
     PRIMARY KEY(locator,window),
+    UNIQUE(locator,window,integrity_digest),
     FOREIGN KEY(locator,window) REFERENCES memory_windows(locator,id),
     FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
     FOREIGN KEY(scope,advancement_id,captured_revision) REFERENCES admission_targets(scope,advancement_id,recorded_revision)
@@ -1049,6 +1050,28 @@ BEGIN SELECT RAISE(ABORT,'immutable backfill boundary'); END;
 CREATE TRIGGER backfill_capture_immutable BEFORE UPDATE ON admission_targets
 WHEN EXISTS(SELECT 1 FROM backfill_boundaries WHERE scope=OLD.scope AND advancement_id=OLD.advancement_id)
 BEGIN SELECT RAISE(ABORT,'immutable boundary capture'); END;
+-- Immutable prefix selection and original full-read diagnostics. Source bytes,
+-- progress and mutable intake status remain solely in the historical store.
+CREATE TABLE backfill_import_bindings (
+    locator TEXT NOT NULL,
+    window INTEGER NOT NULL CHECK(typeof(window)='integer' AND window=1),
+    boundary_digest TEXT NOT NULL CHECK(typeof(boundary_digest)='text' AND length(CAST(boundary_digest AS BLOB))=64),
+    scope TEXT NOT NULL,
+    import_id TEXT NOT NULL,
+    prefix TEXT NOT NULL CHECK(typeof(prefix)='text' AND length(CAST(prefix AS BLOB))<=8192),
+    original_read TEXT NOT NULL CHECK(typeof(original_read)='text' AND length(CAST(original_read AS BLOB))<=256),
+    integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
+    PRIMARY KEY(locator,window),
+    UNIQUE(scope,import_id),
+    FOREIGN KEY(locator,window,boundary_digest) REFERENCES backfill_boundaries(locator,window,integrity_digest),
+    FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+CREATE TRIGGER backfill_import_binding_immutable BEFORE UPDATE ON backfill_import_bindings
+BEGIN SELECT RAISE(ABORT,'immutable backfill import binding'); END;
+CREATE TRIGGER backfill_import_descriptor_immutable BEFORE UPDATE OF scope,import_id,descriptor ON historical_imports
+WHEN EXISTS(SELECT 1 FROM backfill_import_bindings WHERE scope=OLD.scope AND import_id=OLD.import_id)
+BEGIN SELECT RAISE(ABORT,'immutable backfill import descriptor'); END;
 CREATE TABLE source_bindings (
     scope TEXT NOT NULL, id TEXT NOT NULL, origin TEXT NOT NULL,
     PRIMARY KEY(scope,id),

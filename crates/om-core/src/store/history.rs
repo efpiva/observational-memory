@@ -133,7 +133,6 @@ impl MemoryStore {
     ) -> Result<HistoricalIntakeOutcome> {
         self.require_managed()?;
         validate_descriptor(descriptor, &self.scope)?;
-        let payload = encode(descriptor)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -145,11 +144,7 @@ impl MemoryStore {
             tx.commit()?;
             return Ok(HistoricalIntakeOutcome::Duplicate);
         }
-        let inserted = tx.execute("INSERT INTO historical_imports(scope,import_id,descriptor,stored_event_count,stored_encoded_bytes,sealed) VALUES (?1,?2,?3,0,0,0)", params![self.scope_key, descriptor.import_id, payload])?;
-        if inserted != 1 {
-            return Err(StoreError::InvalidStoredData);
-        }
-        stages::initialize(&tx, &self.scope_key, descriptor)?;
+        initialize_import(&tx, &self.scope_key, descriptor)?;
         tx.commit()?;
         Ok(HistoricalIntakeOutcome::Stored)
     }
@@ -337,6 +332,20 @@ impl MemoryStore {
     }
 }
 
+/// Caller validates the exact descriptor/scope and proves absence in this same
+/// transaction. Shared by standalone intake and the explicit backfill attachment.
+pub(super) fn initialize_import(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    descriptor: &HistoricalImportDescriptor,
+) -> Result<()> {
+    let inserted = tx.execute("INSERT INTO historical_imports(scope,import_id,descriptor,stored_event_count,stored_encoded_bytes,sealed) VALUES (?1,?2,?3,0,0,0)", params![key, descriptor.import_id, encode(descriptor)?])?;
+    if inserted != 1 {
+        return Err(StoreError::InvalidStoredData);
+    }
+    stages::initialize(tx, key, descriptor)
+}
+
 fn sealed_page(
     c: &Connection,
     key: &str,
@@ -405,7 +414,10 @@ fn check_scope(c: &Connection, scope: &ScopeIdentity, key: &str) -> Result<()> {
     }
     Ok(())
 }
-fn validate_descriptor(d: &HistoricalImportDescriptor, scope: &ScopeIdentity) -> Result<()> {
+pub(super) fn validate_descriptor(
+    d: &HistoricalImportDescriptor,
+    scope: &ScopeIdentity,
+) -> Result<()> {
     if d.scope != *scope {
         return Err(invalid(ValidationError::InvalidScope));
     }
@@ -522,7 +534,7 @@ fn required_status(
     match_descriptor(&status, d)?;
     Ok(status)
 }
-fn read_status(
+pub(super) fn read_status(
     c: &Connection,
     key: &str,
     id: &str,

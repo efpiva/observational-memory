@@ -982,6 +982,11 @@ pub(super) fn locator_retired(c: &Connection, key: &str) -> Result<bool> {
     }
 }
 fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
+    // Import attachments precede both their boundary and historical source.
+    c.execute(
+        "DELETE FROM backfill_import_bindings WHERE locator=?1",
+        [key],
+    )?;
     // Boundary references must go before their immutable capture/window owners.
     c.execute("DELETE FROM backfill_boundaries WHERE locator=?1", [key])?;
     // Common graph dependencies must go before any terminal source association.
