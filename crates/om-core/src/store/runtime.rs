@@ -595,10 +595,24 @@ impl MemoryStore {
         messages_json: &str,
         phase: &mut Option<CaptureSqlPhase>,
     ) -> Result<AdmissionOutcome> {
+        self.capture_turn_inner(target, capture_format, messages_json, None, phase)
+            .map(|(capture, _)| capture)
+    }
+    pub(super) fn capture_turn_inner(
+        &mut self,
+        target: &AdmissionTarget,
+        capture_format: &str,
+        messages_json: &str,
+        backfill: Option<super::backfill::Request<'_>>,
+        phase: &mut Option<CaptureSqlPhase>,
+    ) -> Result<(AdmissionOutcome, Option<BackfillSetupOutcome>)> {
         *phase = None;
         let result = (|| {
             self.require_managed()?;
             validate_capture(target, &self.scope, capture_format, messages_json)?;
+            if let Some(request) = &backfill {
+                request.validate()?;
+            }
             let payload = encode(target)?;
             *phase = Some(CaptureSqlPhase::BeginImmediate);
             let tx = self
@@ -606,6 +620,9 @@ impl MemoryStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             *phase = Some(CaptureSqlPhase::ScopeCheck);
             check_scope(&tx, &self.scope, true)?;
+            if let Some(request) = &backfill {
+                super::backfill::check_request(&tx, &self.scope, &self.scope_key, request)?;
+            }
             *phase = Some(CaptureSqlPhase::ReadRevision);
             let actual = admission_revision(&tx, &self.scope_key)?;
             *phase = Some(CaptureSqlPhase::ReadExisting);
@@ -622,11 +639,28 @@ impl MemoryStore {
                 {
                     return Err(invalid(ValidationError::AdmissionConflict));
                 }
+                let setup = backfill
+                    .as_ref()
+                    .map(|request| {
+                        super::backfill::capture_effect(
+                            &tx,
+                            &self.scope,
+                            &self.scope_key,
+                            target,
+                            existing.recorded_revision,
+                            false,
+                            request,
+                        )
+                    })
+                    .transpose()?;
                 *phase = Some(CaptureSqlPhase::CommitDuplicate);
                 tx.commit()?;
-                return Ok(AdmissionOutcome::Duplicate {
-                    recorded_revision: existing.recorded_revision,
-                });
+                return Ok((
+                    AdmissionOutcome::Duplicate {
+                        recorded_revision: existing.recorded_revision,
+                    },
+                    setup,
+                ));
             }
             let next = actual
                 .checked_add(1)
@@ -646,11 +680,28 @@ impl MemoryStore {
             if admission_revision(&tx, &self.scope_key)? != next {
                 return Err(StoreError::InvalidStoredData);
             }
+            let setup = backfill
+                .as_ref()
+                .map(|request| {
+                    super::backfill::capture_effect(
+                        &tx,
+                        &self.scope,
+                        &self.scope_key,
+                        target,
+                        next,
+                        true,
+                        request,
+                    )
+                })
+                .transpose()?;
             *phase = Some(CaptureSqlPhase::CommitCapture);
             tx.commit()?;
-            Ok(AdmissionOutcome::Recorded {
-                recorded_revision: next,
-            })
+            Ok((
+                AdmissionOutcome::Recorded {
+                    recorded_revision: next,
+                },
+                setup,
+            ))
         })();
         if !matches!(&result, Err(StoreError::Storage { .. })) {
             *phase = None;
@@ -931,6 +982,8 @@ pub(super) fn locator_retired(c: &Connection, key: &str) -> Result<bool> {
     }
 }
 fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
+    // Boundary references must go before their immutable capture/window owners.
+    c.execute("DELETE FROM backfill_boundaries WHERE locator=?1", [key])?;
     // Common graph dependencies must go before any terminal source association.
     let graph_key = format!("owner:{key}");
     c.execute("DELETE FROM edges WHERE scope=?1", [&graph_key])?;

@@ -38,7 +38,9 @@ pub(crate) use progress::valid_position;
 mod owner;
 mod result_graph;
 pub use result_graph::*;
+mod backfill;
 mod runtime;
+pub use backfill::*;
 pub use owner::MemoryOwnerBinding;
 mod window_memory;
 pub use discovery::*;
@@ -1021,8 +1023,32 @@ CREATE TABLE admission_targets (
     capture_format TEXT,
     messages_json TEXT,
     PRIMARY KEY(scope,advancement_id),
-    UNIQUE(scope,recorded_revision)
+    UNIQUE(scope,recorded_revision),
+    UNIQUE(scope,advancement_id,recorded_revision)
 ) WITHOUT ROWID;
+-- One immutable initial cut, referencing rather than copying the saved delivery.
+CREATE TABLE backfill_boundaries (
+    locator TEXT NOT NULL,
+    window INTEGER NOT NULL CHECK(typeof(window)='integer' AND window=1),
+    scope TEXT NOT NULL,
+    advancement_id TEXT NOT NULL,
+    captured_revision INTEGER NOT NULL CHECK(typeof(captured_revision)='integer' AND captured_revision>0),
+    setup TEXT NOT NULL CHECK(typeof(setup)='text' AND length(CAST(setup AS BLOB))<=4096),
+    import_id TEXT NOT NULL UNIQUE CHECK(typeof(import_id)='text' AND length(CAST(import_id AS BLOB))<=128),
+    integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
+    PRIMARY KEY(locator,window),
+    FOREIGN KEY(locator,window) REFERENCES memory_windows(locator,id),
+    FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(scope,advancement_id,captured_revision) REFERENCES admission_targets(scope,advancement_id,recorded_revision)
+) WITHOUT ROWID;
+CREATE TRIGGER backfill_boundary_complete BEFORE INSERT ON backfill_boundaries
+WHEN NOT EXISTS(SELECT 1 FROM admission_targets WHERE scope=NEW.scope AND advancement_id=NEW.advancement_id AND recorded_revision=NEW.captured_revision AND capture_format='delivered-messages-json-v1' AND typeof(messages_json)='text')
+BEGIN SELECT RAISE(ABORT,'incomplete boundary capture'); END;
+CREATE TRIGGER backfill_boundary_immutable BEFORE UPDATE ON backfill_boundaries
+BEGIN SELECT RAISE(ABORT,'immutable backfill boundary'); END;
+CREATE TRIGGER backfill_capture_immutable BEFORE UPDATE ON admission_targets
+WHEN EXISTS(SELECT 1 FROM backfill_boundaries WHERE scope=OLD.scope AND advancement_id=OLD.advancement_id)
+BEGIN SELECT RAISE(ABORT,'immutable boundary capture'); END;
 CREATE TABLE source_bindings (
     scope TEXT NOT NULL, id TEXT NOT NULL, origin TEXT NOT NULL,
     PRIMARY KEY(scope,id),
