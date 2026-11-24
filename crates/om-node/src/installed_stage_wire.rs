@@ -1,0 +1,613 @@
+//! Installed checkpoints only. Every operation is protected persistence, not authority.
+use crate::{
+    admission_read::ScopeWire,
+    historical_store_wire::{self as historical, DescriptorIn},
+    installed_intake_wire::{owner, BindingIn, OwnerIn},
+    recording_wire::{source_out, SourceIn},
+    runtime_store::{scope_value, stage_code},
+    source_json::Bounded,
+    stage_store_wire::{self as stage, Decimal, RecordIn},
+};
+use om_core::{records::*, store::*};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use std::path::Path;
+type Result<T> = std::result::Result<T, &'static str>;
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(d)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Coordinate {
+    revision: Decimal,
+    ordinal: Decimal,
+}
+impl Coordinate {
+    fn core(self) -> Result<CreationCoordinate> {
+        Ok(CreationCoordinate {
+            revision: self.revision.0,
+            ordinal: usize::try_from(self.ordinal.0).map_err(|_| "INVALID_REQUEST")?,
+        })
+    }
+}
+fn coordinate(c: &CreationCoordinate) -> Value {
+    json!({"revision":Decimal(c.revision),"ordinal":c.ordinal.to_string()})
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Observation,
+    Reflection,
+}
+impl From<Kind> for RecordKind {
+    fn from(k: Kind) -> Self {
+        match k {
+            Kind::Observation => Self::Observation,
+            Kind::Reflection => Self::Reflection,
+        }
+    }
+}
+fn kind(k: RecordKind) -> &'static str {
+    match k {
+        RecordKind::Observation => "observation",
+        RecordKind::Reflection => "reflection",
+    }
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Origin {
+    Accepted {
+        delivery: stage::BindingIn,
+    },
+    #[serde(rename_all = "camelCase")]
+    HistoricalEvent {
+        import_id: String,
+        snapshot_digest: String,
+        ordinal: Decimal,
+    },
+    #[serde(rename_all = "camelCase")]
+    HistoricalFragment {
+        import_id: String,
+        snapshot_digest: String,
+        ordinal: Decimal,
+        manifest_digest: String,
+        fragment_index: Decimal,
+    },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Terminal {
+    scope: ScopeWire,
+    source: SourceIn,
+    origin: Origin,
+}
+impl Terminal {
+    fn core(self) -> Result<TerminalSourceReference> {
+        let source = self.source.into_core()?;
+        let origin = match self.origin {
+            Origin::Accepted { delivery } => {
+                let b = delivery.core()?;
+                if b.source != source {
+                    return Err("INVALID_REQUEST");
+                }
+                TerminalSourceOrigin::Accepted { delivery: b.origin }
+            }
+            Origin::HistoricalEvent {
+                import_id,
+                snapshot_digest,
+                ordinal,
+            } => TerminalSourceOrigin::HistoricalEvent {
+                import_id,
+                snapshot_digest,
+                ordinal: ordinal.0,
+            },
+            Origin::HistoricalFragment {
+                import_id,
+                snapshot_digest,
+                ordinal,
+                manifest_digest,
+                fragment_index,
+            } => TerminalSourceOrigin::HistoricalFragment {
+                import_id,
+                snapshot_digest,
+                ordinal: ordinal.0,
+                manifest_digest,
+                fragment_index: usize::try_from(fragment_index.0).map_err(|_| "INVALID_REQUEST")?,
+            },
+        };
+        Ok(TerminalSourceReference {
+            scope: self.scope.into(),
+            source,
+            origin,
+        })
+    }
+}
+fn terminal(r: &TerminalSourceReference) -> Value {
+    let origin = match &r.origin {
+        TerminalSourceOrigin::Accepted { delivery } => {
+            json!({"kind":"accepted","delivery":stage::binding(&AcceptedSourceBinding{source:r.source.clone(),origin:delivery.clone()})})
+        }
+        TerminalSourceOrigin::HistoricalEvent {
+            import_id,
+            snapshot_digest,
+            ordinal,
+        } => {
+            json!({"kind":"historical_event","importId":import_id,"snapshotDigest":snapshot_digest,"ordinal":Decimal(*ordinal)})
+        }
+        TerminalSourceOrigin::HistoricalFragment {
+            import_id,
+            snapshot_digest,
+            ordinal,
+            manifest_digest,
+            fragment_index,
+        } => {
+            json!({"kind":"historical_fragment","importId":import_id,"snapshotDigest":snapshot_digest,"ordinal":Decimal(*ordinal),"manifestDigest":manifest_digest,"fragmentIndex":fragment_index.to_string()})
+        }
+    };
+    json!({"scope":scope_value(&r.scope),"source":source_out(&r.source),"origin":origin})
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Edge {
+    Terminal {
+        reference: Terminal,
+    },
+    #[serde(rename_all = "camelCase")]
+    Memory {
+        id: String,
+        record_kind: Kind,
+        created_revision: Decimal,
+        append_ordinal: Decimal,
+    },
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Header {
+    owner: OwnerIn,
+    birth_window: Decimal,
+    created_at_ms: String,
+    id: String,
+    kind: Kind,
+    created_revision: Decimal,
+    append_ordinal: Decimal,
+    admitted_classification: stage::ClassificationIn,
+    payload_digest: String,
+    lineage: Bounded<Edge, 4096>,
+    integrity_digest: String,
+}
+impl Header {
+    fn core(self) -> Result<OwnerRecordHeader> {
+        let time = self
+            .created_at_ms
+            .parse::<i64>()
+            .map_err(|_| "INVALID_REQUEST")?;
+        if time.to_string() != self.created_at_ms {
+            return Err("INVALID_REQUEST");
+        }
+        Ok(OwnerRecordHeader {
+            owner: self.owner.core(),
+            birth_window: MemoryWindowId::try_from(self.birth_window.0)
+                .map_err(|_| "INVALID_REQUEST")?,
+            created_at_ms: time,
+            id: self.id,
+            kind: self.kind.into(),
+            created_revision: self.created_revision.0,
+            append_ordinal: usize::try_from(self.append_ordinal.0)
+                .map_err(|_| "INVALID_REQUEST")?,
+            admitted_classification: self.admitted_classification.into(),
+            payload_digest: self.payload_digest,
+            lineage: self
+                .lineage
+                .0
+                .into_iter()
+                .map(|e| {
+                    Ok(match e {
+                        Edge::Terminal { reference } => OwnerRecordEdge::Terminal {
+                            reference: reference.core()?,
+                        },
+                        Edge::Memory {
+                            id,
+                            record_kind,
+                            created_revision,
+                            append_ordinal,
+                        } => OwnerRecordEdge::Memory {
+                            id,
+                            record_kind: record_kind.into(),
+                            created_revision: created_revision.0,
+                            append_ordinal: usize::try_from(append_ordinal.0)
+                                .map_err(|_| "INVALID_REQUEST")?,
+                        },
+                    })
+                })
+                .collect::<Result<_>>()?,
+            integrity_digest: self.integrity_digest,
+        })
+    }
+}
+fn header(h: &OwnerRecordHeader) -> Value {
+    json!({"owner":owner(&h.owner),"birthWindow":Decimal(h.birth_window.get()),"createdAtMs":h.created_at_ms.to_string(),"id":h.id,"kind":kind(h.kind),"createdRevision":Decimal(h.created_revision),"appendOrdinal":h.append_ordinal.to_string(),"admittedClassification":crate::recording_wire::classification_out(&h.admitted_classification),"payloadDigest":h.payload_digest,"lineage":h.lineage.iter().map(|e|match e{OwnerRecordEdge::Terminal{reference}=>json!({"kind":"terminal","reference":terminal(reference)}),OwnerRecordEdge::Memory{id,record_kind,created_revision,append_ordinal}=>json!({"kind":"memory","id":id,"recordKind":kind(*record_kind),"createdRevision":Decimal(*created_revision),"appendOrdinal":append_ordinal.to_string()})}).collect::<Vec<_>>(),"integrityDigest":h.integrity_digest})
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Cut {
+    descriptor: DescriptorIn,
+    observer_revision: Decimal,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Frontier {
+    EndOfCut,
+    PageLimit,
+    Blocked { at: Coordinate },
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Page {
+    binding: BindingIn,
+    expected_revision: Decimal,
+    #[serde(deserialize_with = "nullable")]
+    after: Option<Coordinate>,
+    upper_graph_revision: Decimal,
+    #[serde(deserialize_with = "nullable")]
+    source_cut: Option<Cut>,
+    limit: u32,
+    max_bytes: u32,
+    headers: Bounded<Header, 64>,
+    frontier: Frontier,
+}
+impl Page {
+    fn core(self, scope: &ScopeIdentity) -> Result<OwnerReflectorPage> {
+        let binding = self.binding.core()?;
+        let source_cut = self
+            .source_cut
+            .map(|c| {
+                let historical = ScopeIdentity {
+                    native_generation: None,
+                    ..scope.clone()
+                };
+                Ok((c.descriptor.core(&historical)?, c.observer_revision.0))
+            })
+            .transpose()?;
+        OwnerReflectorPage::from_checkpoint_transport(OwnerReflectorCheckpoint {
+            binding,
+            expected_revision: self.expected_revision.0,
+            after: self.after.map(Coordinate::core).transpose()?,
+            upper_graph_revision: self.upper_graph_revision.0,
+            source_cut,
+            limit: self.limit as usize,
+            max_bytes: self.max_bytes as usize,
+            headers: self
+                .headers
+                .0
+                .into_iter()
+                .map(Header::core)
+                .collect::<Result<_>>()?,
+            frontier: match self.frontier {
+                Frontier::EndOfCut => OwnerReflectorFrontier::EndOfCut,
+                Frontier::PageLimit => OwnerReflectorFrontier::PageLimit,
+                Frontier::Blocked { at } => OwnerReflectorFrontier::Blocked { at: at.core()? },
+            },
+        })
+        .map_err(stage_code)
+    }
+}
+fn page(p: &OwnerReflectorPage) -> Value {
+    let c = p.checkpoint_transport();
+    json!({"binding":{"owner":owner(&c.binding.owner),"activeWindow":Decimal(c.binding.active_window.get())},"expectedRevision":Decimal(c.expected_revision),"after":c.after.as_ref().map(coordinate),"upperGraphRevision":Decimal(c.upper_graph_revision),"sourceCut":c.source_cut.as_ref().map(|(d,r)|json!({"descriptor":historical::descriptor(d),"observerRevision":Decimal(*r)})),"limit":c.limit,"maxBytes":c.max_bytes,"headers":c.headers.iter().map(header).collect::<Vec<_>>(),"frontier":match &c.frontier{OwnerReflectorFrontier::EndOfCut=>json!({"kind":"end_of_cut"}),OwnerReflectorFrontier::PageLimit=>json!({"kind":"page_limit"}),OwnerReflectorFrontier::Blocked{at}=>json!({"kind":"blocked","at":coordinate(at)})}})
+}
+fn result(r: &OwnerReflectorCommitResult) -> Value {
+    json!({"reflectorRevision":Decimal(r.reflector_revision),"graphRevision":Decimal(r.graph_revision),"after":coordinate(&r.after),"recordIds":r.record_ids})
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Disposition {
+    ordinal: Decimal,
+    disposition: InstalledHistoricalDisposition,
+}
+#[derive(Deserialize)]
+#[serde(
+    tag = "operation",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum Command {
+    ReadInstalledHistoricalObserverProgress {
+        scope: ScopeWire,
+        expected: BindingIn,
+        descriptor: DescriptorIn,
+    },
+    ReadInstalledHistoricalDispositions {
+        scope: ScopeWire,
+        expected: BindingIn,
+        descriptor: DescriptorIn,
+        start_ordinal: Decimal,
+        limit: u32,
+    },
+    CommitInstalledHistoricalObserver {
+        scope: ScopeWire,
+        expected: BindingIn,
+        batch_id: String,
+        input: historical::ObserverIn,
+        dispositions: Bounded<Disposition, 16>,
+        records: Bounded<RecordIn, 64>,
+    },
+    CommitInstalledHistoricalObserverFragment {
+        scope: ScopeWire,
+        expected: BindingIn,
+        batch_id: String,
+        input: crate::historical_fragment_wire::ObserverIn,
+        records: Bounded<RecordIn, 64>,
+    },
+    PrepareInstalledObserver {
+        scope: ScopeWire,
+        expected: BindingIn,
+        max_bytes: u32,
+    },
+    ReadInstalledObserverProgress {
+        scope: ScopeWire,
+        expected: BindingIn,
+    },
+    CommitInstalledObserver {
+        scope: ScopeWire,
+        expected: BindingIn,
+        batch_id: String,
+        input: stage::ObserverIn,
+        records: Bounded<RecordIn, 64>,
+    },
+    ReadOwnerReflectorProgress {
+        scope: ScopeWire,
+        expected: BindingIn,
+    },
+    PrepareOwnerReflector {
+        scope: ScopeWire,
+        expected: BindingIn,
+        limit: u32,
+        max_bytes: u32,
+    },
+    CommitOwnerReflector {
+        scope: ScopeWire,
+        batch_id: String,
+        input: Page,
+        records: Bounded<RecordIn, 64>,
+    },
+    ReadOwnerRecordBound {
+        scope: ScopeWire,
+        header: Header,
+        upper_revision: Decimal,
+        max_bytes: u32,
+    },
+}
+fn records(r: Bounded<RecordIn, 64>) -> Result<Vec<MemoryRecord>> {
+    r.0.into_iter().map(RecordIn::core).collect()
+}
+pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
+    macro_rules! read {
+        ($s:expr) => {
+            MemoryStore::open_managed_read_only(path, $s.into()).map_err(stage_code)?
+        };
+    }
+    macro_rules! write {
+        ($s:expr) => {
+            MemoryStore::open_managed(path, $s.into()).map_err(stage_code)?
+        };
+    }
+    let (op, s, v) = match c {
+        Command::ReadInstalledHistoricalObserverProgress {
+            scope,
+            expected,
+            descriptor,
+        } => {
+            let s = read!(scope);
+            let e = expected.core()?;
+            let d = descriptor.core(s.scope())?;
+            let v = s
+                .read_installed_historical_observer_progress(&e, &d)
+                .map_err(stage_code)?;
+            (
+                "read_installed_historical_observer_progress",
+                scope_value(s.scope()),
+                historical::progress(&v),
+            )
+        }
+        Command::ReadInstalledHistoricalDispositions {
+            scope,
+            expected,
+            descriptor,
+            start_ordinal,
+            limit,
+        } => {
+            let s = read!(scope);
+            let e = expected.core()?;
+            let d = descriptor.core(s.scope())?;
+            let v = s
+                .read_installed_historical_dispositions(&e, &d, start_ordinal.0, limit as usize)
+                .map_err(stage_code)?;
+            (
+                "read_installed_historical_dispositions",
+                scope_value(s.scope()),
+                json!(v
+                    .iter()
+                    .map(|d| json!({"ordinal":Decimal(d.ordinal),"disposition":d.disposition}))
+                    .collect::<Vec<_>>()),
+            )
+        }
+        Command::CommitInstalledHistoricalObserver {
+            scope,
+            expected,
+            batch_id,
+            input,
+            dispositions,
+            records: r,
+        } => {
+            let scope: ScopeIdentity = scope.into();
+            let e = expected.core()?;
+            let i = input.core(&scope)?;
+            let d = dispositions
+                .0
+                .into_iter()
+                .map(|d| InstalledHistoricalEntryDisposition {
+                    ordinal: d.ordinal.0,
+                    disposition: d.disposition,
+                })
+                .collect::<Vec<_>>();
+            let r = records(r)?;
+            let mut s = write!(scope);
+            let v = s
+                .commit_installed_historical_observer(&e, &batch_id, &i, &d, &r)
+                .map_err(stage_code)?;
+            (
+                "commit_installed_historical_observer",
+                scope_value(s.scope()),
+                historical::result(&v),
+            )
+        }
+        Command::CommitInstalledHistoricalObserverFragment {
+            scope,
+            expected,
+            batch_id,
+            input,
+            records: r,
+        } => {
+            let scope: ScopeIdentity = scope.into();
+            let e = expected.core()?;
+            let i = input.core(&scope)?;
+            let r = records(r)?;
+            let mut s = write!(scope);
+            let v = s
+                .commit_installed_historical_observer_fragment(&e, &batch_id, &i, &r)
+                .map_err(stage_code)?;
+            (
+                "commit_installed_historical_observer_fragment",
+                scope_value(s.scope()),
+                historical::result(&v),
+            )
+        }
+        Command::PrepareInstalledObserver {
+            scope,
+            expected,
+            max_bytes,
+        } => {
+            let s = read!(scope);
+            let e = expected.core()?;
+            let v = s
+                .prepare_installed_observer(&e, max_bytes as usize)
+                .map_err(stage_code)?;
+            let v = match v {
+                InstalledObserverPreparation::Ready(i) => {
+                    json!({"status":"ready","input":stage::observer(&i)})
+                }
+                InstalledObserverPreparation::PendingHistory => json!({"status":"pending_history"}),
+                InstalledObserverPreparation::PendingReflector => {
+                    json!({"status":"pending_reflector"})
+                }
+                InstalledObserverPreparation::UnsupportedPendingDelivery => {
+                    json!({"status":"unsupported_pending_delivery"})
+                }
+                InstalledObserverPreparation::Drained => json!({"status":"drained"}),
+            };
+            ("prepare_installed_observer", scope_value(s.scope()), v)
+        }
+        Command::ReadInstalledObserverProgress { scope, expected } => {
+            let s = read!(scope);
+            let e = expected.core()?;
+            if s.read_memory_owner_binding().map_err(stage_code)? != e {
+                return Err("READ_BINDING_MISMATCH");
+            }
+            let p = s
+                .read_stage_progress(0, Stage::Observer)
+                .map_err(stage_code)?;
+            (
+                "read_installed_observer_progress",
+                scope_value(s.scope()),
+                stage::progress(&p),
+            )
+        }
+        Command::CommitInstalledObserver {
+            scope,
+            expected,
+            batch_id,
+            input,
+            records: r,
+        } => {
+            let scope: ScopeIdentity = scope.into();
+            let e = expected.core()?;
+            let i = input.core()?;
+            if i.scope != scope {
+                return Err("INVALID_REQUEST");
+            }
+            let r = records(r)?;
+            let mut s = write!(scope);
+            let v = s
+                .commit_installed_observer(&e, &batch_id, &i, &r)
+                .map_err(stage_code)?;
+            (
+                "commit_installed_observer",
+                scope_value(s.scope()),
+                stage::result(&v),
+            )
+        }
+        Command::ReadOwnerReflectorProgress { scope, expected } => {
+            let s = read!(scope);
+            let e = expected.core()?;
+            let p = s.read_owner_reflector_progress(&e).map_err(stage_code)?;
+            (
+                "read_owner_reflector_progress",
+                scope_value(s.scope()),
+                json!({"revision":Decimal(p.revision),"after":p.after.as_ref().map(coordinate),"lastBatchId":p.last_batch_id,"lastBatchDigest":p.last_batch_digest,"lastResult":p.last_result.as_ref().map(result)}),
+            )
+        }
+        Command::PrepareOwnerReflector {
+            scope,
+            expected,
+            limit,
+            max_bytes,
+        } => {
+            let s = read!(scope);
+            let e = expected.core()?;
+            let p = s
+                .prepare_owner_reflector(&e, limit as usize, max_bytes as usize)
+                .map_err(stage_code)?;
+            ("prepare_owner_reflector", scope_value(s.scope()), page(&p))
+        }
+        Command::CommitOwnerReflector {
+            scope,
+            batch_id,
+            input,
+            records: r,
+        } => {
+            let scope: ScopeIdentity = scope.into();
+            let p = input.core(&scope)?;
+            let r = records(r)?;
+            let mut s = write!(scope);
+            let v = s
+                .commit_owner_reflector(&batch_id, &p, &r)
+                .map_err(stage_code)?;
+            ("commit_owner_reflector", scope_value(s.scope()), result(&v))
+        }
+        Command::ReadOwnerRecordBound {
+            scope,
+            header: h,
+            upper_revision,
+            max_bytes,
+        } => {
+            let h = h.core()?;
+            let s = read!(scope);
+            let v = s
+                .read_owner_record_bound(&h, upper_revision.0, max_bytes as usize)
+                .map_err(stage_code)?;
+            (
+                "read_owner_record_bound",
+                scope_value(s.scope()),
+                v.as_ref()
+                    .map(|v| json!({"header":header(&v.header),"record":stage::record(&v.record)}))
+                    .unwrap_or(Value::Null),
+            )
+        }
+    };
+    crate::runtime_store::reply(
+        json!({"wireVersion":3,"status":"ok","operation":op,"scope":s,"result":v}),
+    )
+}

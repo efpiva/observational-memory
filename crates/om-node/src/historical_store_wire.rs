@@ -204,10 +204,10 @@ fn cursor(c: &HistoricalCursor) -> Value {
         }
     }
 }
-fn result(r: &HistoricalCommitResult) -> Value {
+pub(crate) fn result(r: &HistoricalCommitResult) -> Value {
     json!({"stageRevision":Decimal(r.stage_revision),"cursor":cursor(&r.cursor),"recordIds":r.record_ids})
 }
-fn progress(p: &HistoricalStageProgress) -> Value {
+pub(crate) fn progress(p: &HistoricalStageProgress) -> Value {
     json!({"stage":p.stage,"revision":Decimal(p.revision),"cursor":cursor(&p.cursor),"lastBatchId":p.last_batch_id,"lastBatchDigest":p.last_batch_digest,"lastResult":p.last_result.as_ref().map(result)})
 }
 #[derive(Deserialize)]
@@ -298,7 +298,7 @@ pub(crate) struct ObserverIn {
     max_bytes: u32,
 }
 impl ObserverIn {
-    fn core(self, s: &ScopeIdentity) -> Result<HistoricalObserverInput> {
+    pub(crate) fn core(self, s: &ScopeIdentity) -> Result<HistoricalObserverInput> {
         Ok(HistoricalObserverInput {
             descriptor: self.descriptor.core(s)?,
             expected_stage_revision: self.expected_stage_revision.0,

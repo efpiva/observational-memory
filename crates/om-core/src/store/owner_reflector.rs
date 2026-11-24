@@ -52,7 +52,61 @@ impl fmt::Debug for OwnerReflectorPage {
         f.write_str("OwnerReflectorPage(<protected>)")
     }
 }
+/// Bounded transport claims, not eligibility or authorization. The effect
+/// transaction independently rederives this exact page under both saved cuts.
+#[derive(Clone)]
+pub struct OwnerReflectorCheckpoint {
+    pub binding: MemoryOwnerBinding,
+    pub expected_revision: u64,
+    pub after: Option<CreationCoordinate>,
+    pub upper_graph_revision: u64,
+    pub source_cut: Option<(HistoricalImportDescriptor, u64)>,
+    pub limit: usize,
+    pub max_bytes: usize,
+    pub headers: Vec<OwnerRecordHeader>,
+    pub frontier: OwnerReflectorFrontier,
+}
 impl OwnerReflectorPage {
+    pub fn checkpoint_transport(&self) -> OwnerReflectorCheckpoint {
+        OwnerReflectorCheckpoint {
+            binding: self.binding.clone(),
+            expected_revision: self.expected_revision,
+            after: self.after,
+            upper_graph_revision: self.upper_graph_revision,
+            source_cut: self
+                .source_cut
+                .as_ref()
+                .map(|c| (c.descriptor.clone(), c.observer_revision)),
+            limit: self.limit,
+            max_bytes: self.max_bytes,
+            headers: self.headers.clone(),
+            frontier: self.frontier.clone(),
+        }
+    }
+    pub fn from_checkpoint_transport(c: OwnerReflectorCheckpoint) -> Result<Self> {
+        progress::reflector_limits(c.limit, c.max_bytes)?;
+        if c.headers.len() > c.limit {
+            return Err(StoreError::InvalidCursor);
+        }
+        let page = Self {
+            binding: c.binding,
+            expected_revision: c.expected_revision,
+            after: c.after,
+            upper_graph_revision: c.upper_graph_revision,
+            source_cut: c
+                .source_cut
+                .map(|(descriptor, observer_revision)| SourceCut {
+                    descriptor,
+                    observer_revision,
+                }),
+            limit: c.limit,
+            max_bytes: c.max_bytes,
+            headers: c.headers,
+            frontier: c.frontier,
+        };
+        encoded_size(&page, page.max_bytes)?;
+        Ok(page)
+    }
     pub fn headers(&self) -> &[OwnerRecordHeader] {
         &self.headers
     }

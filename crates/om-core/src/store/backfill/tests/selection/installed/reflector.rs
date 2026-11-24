@@ -42,6 +42,42 @@ fn fragment_commit(
 }
 
 #[test]
+fn owner_reflector_checkpoint_transport_preserves_private_cut_and_rederives_claims() {
+    let (mut f, mut input) = fragment_fixture_at(true, 1);
+    let records = vec![fragment_record(&input, "partial")];
+    fragment_commit(&mut f, &mut input, &records);
+    let original = page(&f, 64);
+    let checkpoint = original.checkpoint_transport();
+    fragment_commit(&mut f, &mut input, &[]);
+    fragment_commit(&mut f, &mut input, &[]);
+    let fresh = page(&f, 64);
+    assert_eq!(ids(&fresh), vec!["prefix", "partial"]);
+    let mut promoted = checkpoint.clone();
+    promoted.headers = fresh.headers().to_vec();
+    promoted.frontier = fresh.frontier().clone();
+    let promoted = OwnerReflectorPage::from_checkpoint_transport(promoted).unwrap();
+    let before = std::fs::read(path(&f.dir)).unwrap();
+    assert!(f
+        .historical
+        .commit_owner_reflector("promoted", &promoted, &[])
+        .is_err());
+    assert_eq!(std::fs::read(path(&f.dir)).unwrap(), before);
+    let mut oversized = checkpoint.clone();
+    oversized.limit = MAX_REFLECTOR_RECORDS + 1;
+    assert!(OwnerReflectorPage::from_checkpoint_transport(oversized).is_err());
+    reopen(&mut f);
+    let restored = OwnerReflectorPage::from_checkpoint_transport(checkpoint).unwrap();
+    let saved = examine(&mut f, "restored", &restored, &[]);
+    assert_eq!(ids(&page(&f, 64)), vec!["partial"]);
+    assert_eq!(examine(&mut f, "restored", &restored, &[]), saved);
+    MemoryStore::reset_locator(&path(&f.dir), &locator()).unwrap();
+    assert!(f
+        .historical
+        .commit_owner_reflector("restored", &restored, &[])
+        .is_err());
+}
+
+#[test]
 fn owner_reflector_reopens_once_with_uncited_witnesses_and_no_source_effects() {
     let mut f = Fixture::new();
     install(&mut f);

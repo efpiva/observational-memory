@@ -27,7 +27,7 @@ pub(crate) struct OwnerIn {
     plugin_scope_epoch: String,
 }
 impl OwnerIn {
-    fn core(self) -> MemoryOwnerIdentity {
+    pub(crate) fn core(self) -> MemoryOwnerIdentity {
         MemoryOwnerIdentity {
             host_namespace: self.host_namespace,
             persistence_domain: self.persistence_domain,
@@ -47,7 +47,7 @@ pub(crate) struct BindingIn {
     active_window: Decimal,
 }
 impl BindingIn {
-    fn core(self) -> Result<MemoryOwnerBinding> {
+    pub(crate) fn core(self) -> Result<MemoryOwnerBinding> {
         Ok(MemoryOwnerBinding {
             owner: self.owner.core(),
             active_window: MemoryWindowId::try_from(self.active_window.0)
@@ -170,7 +170,7 @@ pub(crate) enum Command {
         original_read: DiagnosticsIn,
     },
 }
-fn owner(o: &MemoryOwnerIdentity) -> Value {
+pub(crate) fn owner(o: &MemoryOwnerIdentity) -> Value {
     json!({"hostNamespace":o.host_namespace,"persistenceDomain":o.persistence_domain,"agentId":o.agent_id,"nativeStoreId":o.native_store_id,"sessionKey":o.session_key,"sessionId":o.session_id,"lineageId":o.lineage_id,"pluginScopeEpoch":o.plugin_scope_epoch})
 }
 fn setup(s: &BackfillSetup) -> Value {

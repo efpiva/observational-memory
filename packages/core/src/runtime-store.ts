@@ -5,6 +5,7 @@ import type { CapturedRequest, Operation, RetireLocatorResult, ResetLocatorResul
 export type { DiscoverScopesRequest, DiscoverScopesResult, DiscoveredScope, ScopeDiscovery, RuntimeStore, ResetLocatorRequest, ResetLocatorResult, ProcessingCheckpoint, ProjectionState, RuntimeScope, NativeSessionLocator, AcquireRequest, RetireLocatorRequest, RetireLocatorResult, RuntimeFailure, ScopedStoreRequest, CaptureRequest, CaptureReadRequest, CapturePageRequest, CapturedTurn, CaptureSaved, CaptureRead, CapturePage, RuntimeResult, RuntimeErrorCode } from "./runtime-store-wire.ts";
 
 export type * from "./installed-intake-wire.ts";
+export type * from "./installed-stage-wire.ts";
 export type * from "./historical-store-wire.ts";
 export type * from "./historical-fragment-wire.ts";
 export type * from "./inspection-wire.ts";
@@ -48,6 +49,17 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     } catch { return runtimeFailure("INVALID_REPLY"); }
   }
   return {
+    readInstalledHistoricalObserverProgress: input => invoke("read_installed_historical_observer_progress", input),
+    readInstalledHistoricalDispositions: input => invoke("read_installed_historical_dispositions", input),
+    commitInstalledHistoricalObserver: input => invoke("commit_installed_historical_observer", input),
+    commitInstalledHistoricalObserverFragment: input => invoke("commit_installed_historical_observer_fragment", input),
+    readInstalledObserverProgress: input => invoke("read_installed_observer_progress", input),
+    prepareInstalledObserver: input => invoke("prepare_installed_observer", input),
+    commitInstalledObserver: input => invoke("commit_installed_observer", input),
+    readOwnerReflectorProgress: input => invoke("read_owner_reflector_progress", input),
+    prepareOwnerReflector: input => invoke("prepare_owner_reflector", input),
+    commitOwnerReflector: input => invoke("commit_owner_reflector", input),
+    readOwnerRecordBound: input => invoke("read_owner_record_bound", input),
     readMemoryOwnerBinding: input => invoke("read_memory_owner_binding", input),
     captureTurnWithBackfill: input => invoke("capture_turn_with_backfill", input),
     captureTurnInstalledLive: input => invoke("capture_turn_installed_live", input),
