@@ -41,7 +41,7 @@ async function fixture(options: {
   const consumer = f.consumer(); await consumer.commitTurn(turn(f, "A", options.messages));
   f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: true };
   const attached = await createSessionAccess({ agentId: "main", sessionKey: "agent:main:main", sessionId: "old" }, {
-    host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store,
+    host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store, loadMemoryView: async () => native,
   });
   assert.equal(attached.status, "attached"); if (attached.status !== "attached") assert.fail();
   const binding = attached.binding, [scope] = await binding.discoverScopes();
@@ -139,12 +139,33 @@ test("accepted turn -> real workers -> independent saves -> reopened provenance 
     h.finish("yield"); assert.equal(await h.driver(h.context()), "caught_up"); h.finish("caught_up");
     await h.binding.dispose();
     const reopened = await createSessionAccess({ agentId: "main", sessionKey: "agent:main:main", sessionId: "old" }, {
-      host: h.f.host, config: h.f.config, environment: target, loadSdk: async () => h.f.sdk, loadStore: async () => native.runtimeStore,
+      host: h.f.host, config: h.f.config, environment: target, loadSdk: async () => h.f.sdk, loadStore: async () => native.runtimeStore, loadMemoryView: async () => native,
     });
     assert.equal(reopened.status, "attached"); if (reopened.status !== "attached") assert.fail();
     const [s] = await reopened.binding.discoverScopes(), scoped = reopened.binding.forScope(s);
     assert.equal(await scoped.prepareObserver(), null); assert.equal(await scoped.prepareReflector(), null);
     assert.deepEqual((await scoped.readOrientation("0")).map(o => o.id), records.map(r => r.id)); await reopened.binding.dispose();
+  } finally { await h.close(); }
+});
+
+test("extraction progresses with bounded orientation from 66 active records", async () => {
+  const h = await fixture();
+  try {
+    const scoped = { databasePath: h.binding.identity.databasePath, scope: h.scope }, input = await h.access.prepareObserver(); assert.ok(input);
+    const records: MemoryRecord[] = Array.from({ length: 64 }, (_, i) => ({ id: `seed-${i}`, text: `Whole observation ${i}`, metadata: {
+      sourceTime: { kind: "unknown" }, eventTime: { kind: "unknown" }, importance: "high",
+      proposedClassification: { kind: "not_configured" }, admittedClassification: { kind: "not_configured" }, policyRevision: "fixture", explanation: null,
+    }, derivation: { kind: "observation", sources: input.messages.map(m => m.binding.source) } }));
+    assert.equal((await h.store.commitObserver({ ...scoped, input, batchId: "seed-observer", records })).status, "ok");
+    const reflected = await h.access.prepareReflector(); assert.ok(reflected);
+    assert.equal((await h.store.commitReflector({ ...scoped, input: reflected, batchId: "seed-reflector", records: records.slice(0, 2).map((r, i) => ({
+      ...r, id: `reflection-${i}`, derivation: { kind: "reflection", observationIds: [r.id] },
+    })) })).status, "ok");
+    const orientation = await h.access.readOrientation("0"); assert.equal(orientation.length, 64);
+    await h.consumer.commitTurn(turn(h.f, "B")); h.wake();
+    assert.equal(await h.driver(h.context()), "yield", JSON.stringify(h.diagnostics));
+    assert.deepEqual(h.calls, ["observer", "reflector"]); assert.deepEqual(h.requests[0].orientation, orientation);
+    assert.deepEqual(h.diagnostics, []); assert.equal(await h.access.prepareObserver(), null);
   } finally { await h.close(); }
 });
 
@@ -392,7 +413,7 @@ test("unsupported and oversized complete captures or orientation overflow refuse
     const messages = kind === "unsupported" ? [{ role: "user", content: "keep all or refuse", opaque: true }]
       : kind === "count" ? Array.from({ length: 17 }, () => ({ role: "user", content: "not a fragment" }))
       : kind === "bytes" ? [{ role: "user", content: "x".repeat(2 * 1024 * 1024) }] : undefined;
-    const h = await fixture({ messages, store: s => kind === "orientation" ? { ...s, async readWindowMemory() { return { wireVersion: 2, status: "error", code: "TOO_LARGE" }; } } : s });
+    const h = await fixture({ messages, store: s => kind === "orientation" ? { ...s, async readActiveMemorySnapshot() { return { wireVersion: 2, status: "error", code: "TOO_LARGE" }; } } : s });
     try {
       assert.equal(await h.driver(h.context()), "failed", kind); assert.equal(h.calls.length, 0); assert.equal((await h.memory()).length, 0);
       assert.equal((await h.progress("observer")).revision, "0"); assert.ok(await h.access.prepareObserver());

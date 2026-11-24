@@ -319,28 +319,20 @@ export async function createSessionAccess(activation: SessionActivation, options
         } finally { boundary.dispose(); }
       }
       async function readOrientation(processingStart: string): Promise<readonly MemoryView[]> {
-        // Own the exact prepared window before any authority awaits. Reset may
-        // advance the active pair, but does not revoke this retained window.
-        const window = counter(processingStart, "9223372036854775807");
-        const boundary = makeBoundary("record_access");
-        try {
-          const result = await boundary.guard({ action: "record_access", manifest: [] }, async () => {
-            await current(); live();
-            return store.readWindowMemory({ databasePath: identity!.databasePath, scope: scope!, processingStart: window,
-              maxRecords: 64, maxTextBytes: 64 * 1024, maxBytes: 2 * 1024 * 1024 });
+        // Accounting owns the retained window, complete inventory and separate
+        // exact-header permissions. Reuse its bounded whole-record selection.
+        const { input, orientation } = await prepareMemoryAccounting(processingStart);
+        live();
+        const bodies = new Map(input.bodies.map(body => [JSON.stringify(body.header), body.record]));
+        return Object.freeze(orientation.selected.map(({ header }) => {
+          const record = bodies.get(JSON.stringify(header));
+          if (!record) return refuse();
+          return Object.freeze({
+            scope: bound, id: header.id, recordKind: header.kind, text: record.text, contentDigest: header.payloadDigest,
+            sourceTime: record.metadata.sourceTime, eventTime: record.metadata.eventTime,
+            importance: record.metadata.importance, classification: header.admittedClassification,
           });
-          if (result.status !== "allowed") return refuse();
-          if (result.value.status !== "ok") {
-            if (result.value.code === "TOO_LARGE") throw new Error("OM_ORIENTATION_TOO_LARGE");
-            return refuse();
-          }
-          live();
-          return Object.freeze(result.value.result.records.map(({ record, contentDigest }) => Object.freeze({
-            scope: bound, id: record.id, recordKind: record.derivation.kind === "observation" || record.derivation.kind === "consolidated_observation" ? "observation" as const : "reflection" as const,
-            text: record.text, contentDigest, sourceTime: record.metadata.sourceTime, eventTime: record.metadata.eventTime,
-            importance: record.metadata.importance, classification: record.metadata.admittedClassification,
-          })));
-        } finally { boundary.dispose(); }
+        }));
       }
       // These permissions are deliberately distinct from stage/model/commit grants.
       async function protectedRead<T>(mode: "record_access" | "source_access" | "record_read" | "source_read", manifest: InputManifest, effect: () => Promise<T>): Promise<T> {
