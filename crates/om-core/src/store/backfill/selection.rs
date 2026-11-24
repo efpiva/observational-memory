@@ -105,6 +105,18 @@ fn selection_digest(binding: &BackfillImportBinding) -> Result<String> {
     ))
 }
 
+/// Metadata-only association for the common owner/window Reflector.
+pub(in crate::store) fn owner_link(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    expected: &MemoryOwnerBinding,
+) -> Result<Option<BackfillImportBinding>> {
+    let locator = context(c, scope, key, expected)?;
+    let boundary = read(c, &locator, &expected.owner, expected.active_window)?;
+    read_link(c, &locator, expected, boundary.as_ref())
+}
+
 impl MemoryStore {
     /// Bind on the separately acquired null-generation historical-source handle.
     /// The caller owns selection/source/host authorization. No event is read here.

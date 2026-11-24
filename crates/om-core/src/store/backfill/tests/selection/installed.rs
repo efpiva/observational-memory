@@ -1,5 +1,6 @@
 use super::*;
 use crate::{source_json::PathPart, source_prepare::SourceFields};
+mod reflector;
 
 fn install(f: &mut Fixture) {
     f.bind().unwrap();
@@ -418,8 +419,14 @@ fn fragment_fixture() -> (Fixture, HistoricalFragmentObserverInput) {
     fragment_fixture_to(true)
 }
 fn fragment_fixture_to(installed: bool) -> (Fixture, HistoricalFragmentObserverInput) {
+    fragment_fixture_at(installed, 0)
+}
+fn fragment_fixture_at(
+    installed: bool,
+    ordinal: usize,
+) -> (Fixture, HistoricalFragmentObserverInput) {
     let mut f = Fixture::new();
-    f.entries[0].raw_json = format!("{{\"text\":\"{}\"}}", "x".repeat(140_000));
+    f.entries[ordinal].raw_json = format!("{{\"text\":\"{}\"}}", "x".repeat(140_000));
     let framed = f
         .entries
         .iter()
@@ -438,9 +445,15 @@ fn fragment_fixture_to(installed: bool) -> (Fixture, HistoricalFragmentObserverI
             .unwrap();
         f.historical.seal_historical_import(&f.descriptor).unwrap();
     }
+    if ordinal > 0 {
+        assert!(installed);
+        let prefix = prepare(&f, ordinal);
+        let records = vec![record("prefix", vec![prefix.entries[0].source.clone()])];
+        commit(&mut f, "prefix", &prefix, &records);
+    }
     let entry = f
         .historical
-        .read_sealed_historical_entries(&f.descriptor, 0, 1, MAX_HISTORICAL_PAGE_BYTES)
+        .read_sealed_historical_entries(&f.descriptor, ordinal as u64, 1, MAX_HISTORICAL_PAGE_BYTES)
         .unwrap()
         .entries
         .remove(0);
@@ -462,7 +475,7 @@ fn fragment_fixture_to(installed: bool) -> (Fixture, HistoricalFragmentObserverI
     assert_eq!(plan.fragments.len(), 3);
     let input = HistoricalFragmentObserverInput {
         descriptor: f.descriptor.clone(),
-        expected_stage_revision: 0,
+        expected_stage_revision: if ordinal > 0 { 1 } else { 0 },
         entry,
         plan,
         fragment_index: 0,

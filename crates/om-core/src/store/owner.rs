@@ -140,6 +140,7 @@ pub(super) fn initialize(c: &Connection, scope: &ScopeIdentity, locator: &str) -
         "INSERT INTO memory_windows(locator,id) VALUES (?1,1)",
         [locator],
     )?;
+    owner_reflector::initialize(c, locator, MemoryWindowId::INITIAL)?;
     read_session_binding(c, scope)?;
     Ok(())
 }
@@ -171,6 +172,7 @@ pub(super) fn advance(c: &Connection, scope: &ScopeIdentity) -> Result<()> {
         "INSERT INTO memory_windows(locator,id) VALUES (?1,?2)",
         params![locator, next.get() as i64],
     )?;
+    owner_reflector::initialize(c, &locator, next)?;
     if c.execute(
         "UPDATE memory_owners SET active_window=?1 WHERE locator=?2 AND active_window=?3",
         params![

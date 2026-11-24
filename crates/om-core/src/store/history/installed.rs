@@ -136,7 +136,7 @@ pub(super) fn publish(
         return Err(StoreError::InvalidStoredData);
     }
     for (ordinal, (record, span)) in records.iter().zip(spans).enumerate() {
-        if tx.execute("INSERT INTO historical_owner_outputs(scope,import_id,observer_revision,append_ordinal,owner_locator,window,graph_scope,id,graph_revision,graph_ordinal,start_ordinal,end_ordinal,fragment_index) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?4,?10,?11,?12)",params![key,d.import_id,revision as i64,ordinal as i64,locator,binding.boundary.window.get() as i64,format!("owner:{locator}"),record.id,graph_revision as i64,span.start_ordinal as i64,span.end_ordinal as i64,fragment_index.map(|i|i as i64)])?!=1 { return Err(StoreError::InvalidStoredData); }
+        if tx.execute("INSERT INTO historical_owner_outputs(scope,import_id,observer_revision,append_ordinal,owner_locator,window,graph_scope,id,graph_revision,graph_ordinal,start_ordinal,end_ordinal,fragment_index,encoded_bytes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?4,?10,?11,?12,?13)",params![key,d.import_id,revision as i64,ordinal as i64,locator,binding.boundary.window.get() as i64,format!("owner:{locator}"),record.id,graph_revision as i64,span.start_ordinal as i64,span.end_ordinal as i64,fragment_index.map(|i|i as i64),encode(record)?.len() as i64])?!=1 { return Err(StoreError::InvalidStoredData); }
     }
     Ok(())
 }
@@ -168,7 +168,7 @@ pub(super) fn reference(
 
 /// Exact last-result reconciliation validates positions and typed lineage without
 /// resolving IDs against pilot payloads or requiring a private Reflector witness.
-pub(super) fn validate_outputs(
+pub(in crate::store) fn validate_outputs(
     c: &Connection,
     key: &str,
     d: &HistoricalImportDescriptor,

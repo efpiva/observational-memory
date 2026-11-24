@@ -121,7 +121,7 @@ protected_debug!(
 mod fragments;
 pub use fragments::*;
 mod source_reads;
-mod stages;
+pub(super) mod stages;
 pub(super) mod terminal;
 pub use stages::*;
 

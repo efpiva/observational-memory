@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 mod history;
 pub use history::*;
 mod inspection;
@@ -38,6 +38,8 @@ pub(crate) use progress::valid_position;
 mod owner;
 mod result_graph;
 pub use result_graph::*;
+mod owner_reflector;
+pub use owner_reflector::*;
 mod backfill;
 mod runtime;
 pub use backfill::*;
@@ -1096,6 +1098,7 @@ CREATE TABLE historical_owner_outputs (
     id TEXT NOT NULL,
     graph_revision INTEGER NOT NULL CHECK(typeof(graph_revision)='integer' AND graph_revision>0),
     graph_ordinal INTEGER NOT NULL CHECK(graph_ordinal=append_ordinal),
+    encoded_bytes INTEGER NOT NULL CHECK(typeof(encoded_bytes)='integer' AND encoded_bytes>0 AND encoded_bytes<=524288),
     start_ordinal INTEGER NOT NULL CHECK(typeof(start_ordinal)='integer' AND start_ordinal>=0),
     end_ordinal INTEGER NOT NULL CHECK(typeof(end_ordinal)='integer' AND end_ordinal>=start_ordinal),
     fragment_index INTEGER CHECK(fragment_index IS NULL OR (typeof(fragment_index)='integer' AND fragment_index>=0 AND fragment_index<1024 AND start_ordinal=end_ordinal)),
@@ -1110,6 +1113,26 @@ CREATE TABLE historical_owner_outputs (
 ) WITHOUT ROWID;
 CREATE TRIGGER historical_owner_output_immutable BEFORE UPDATE ON historical_owner_outputs
 BEGIN SELECT RAISE(ABORT,'immutable historical output'); END;
+-- One common Reflector checkpoint per exact stored owner and birth window.
+CREATE TABLE owner_reflector_progress (
+    locator TEXT NOT NULL, window INTEGER NOT NULL,
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0),
+    payload TEXT NOT NULL CHECK(typeof(payload)='text' AND length(CAST(payload AS BLOB))<=131072),
+    PRIMARY KEY(locator,window),
+    FOREIGN KEY(locator,window) REFERENCES memory_windows(locator,id)
+) WITHOUT ROWID;
+CREATE TABLE owner_reflector_examinations (
+    locator TEXT NOT NULL, window INTEGER NOT NULL,
+    graph_scope TEXT NOT NULL CHECK(graph_scope='owner:'||locator), id TEXT NOT NULL,
+    created_revision INTEGER NOT NULL, append_ordinal INTEGER NOT NULL,
+    first_reflector_revision INTEGER NOT NULL CHECK(typeof(first_reflector_revision)='integer' AND first_reflector_revision>0),
+    PRIMARY KEY(locator,window,id),
+    UNIQUE(locator,window,created_revision,append_ordinal),
+    FOREIGN KEY(locator,window) REFERENCES owner_reflector_progress(locator,window),
+    FOREIGN KEY(graph_scope,id,locator,window,created_revision,append_ordinal) REFERENCES records(scope,id,owner_locator,birth_window,created_revision,append_ordinal)
+) WITHOUT ROWID;
+CREATE TRIGGER owner_reflector_examination_immutable BEFORE UPDATE ON owner_reflector_examinations
+BEGIN SELECT RAISE(ABORT,'immutable first examination'); END;
 CREATE TABLE source_bindings (
     scope TEXT NOT NULL, id TEXT NOT NULL, origin TEXT NOT NULL,
     PRIMARY KEY(scope,id),

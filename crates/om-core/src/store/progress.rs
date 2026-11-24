@@ -953,7 +953,7 @@ fn reconcile(
     }
     Ok(None)
 }
-fn validate_batch(id: &str, records: &[MemoryRecord]) -> Result<()> {
+pub(super) fn validate_batch(id: &str, records: &[MemoryRecord]) -> Result<()> {
     if !valid_id(id) {
         return Err(invalid(ValidationError::InvalidId));
     }
@@ -978,7 +978,7 @@ fn input_bytes(value: usize, max: usize) -> Result<()> {
     }
     Ok(())
 }
-fn reflector_limits(limit: usize, bytes: usize) -> Result<()> {
+pub(super) fn reflector_limits(limit: usize, bytes: usize) -> Result<()> {
     input_bytes(bytes, MAX_REFLECTOR_INPUT_BYTES)?;
     if limit == 0 || limit > MAX_REFLECTOR_RECORDS {
         return Err(invalid(ValidationError::InvalidPageLimit));
@@ -1004,7 +1004,11 @@ pub(super) fn hash_fields(domain: &[u8], fields: &[&[u8]]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
-fn batch_digest<T: Serialize>(stage: &str, input: &T, records: &[MemoryRecord]) -> Result<String> {
+pub(super) fn batch_digest<T: Serialize>(
+    stage: &str,
+    input: &T,
+    records: &[MemoryRecord],
+) -> Result<String> {
     Ok(hash_fields(
         b"om-stage-batch-v1",
         &[

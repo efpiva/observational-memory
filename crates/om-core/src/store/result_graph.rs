@@ -81,7 +81,7 @@ protected_debug!(
 fn namespace(locator: &str) -> String {
     format!("owner:{locator}")
 }
-fn context(
+pub(super) fn context(
     c: &Connection,
     scope: &ScopeIdentity,
     source_key: &str,

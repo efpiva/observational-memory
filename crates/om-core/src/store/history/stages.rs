@@ -4,13 +4,13 @@ use super::*;
 pub(super) mod fragment_stages;
 pub use fragment_stages::HistoricalFragmentObserverInput;
 #[path = "installed.rs"]
-mod installed;
+pub(in crate::store) mod installed;
 pub use installed::{
     InstalledHistoricalDisposition, InstalledHistoricalEntryDisposition,
     InstalledHistoricalExclusion,
 };
 
-fn eligible_observer_revision(
+pub(in crate::store) fn eligible_observer_revision(
     c: &Connection,
     key: &str,
     d: &HistoricalImportDescriptor,
@@ -358,7 +358,7 @@ fn checked(
     }
     read_progress_pair(c, key, d)
 }
-fn checked_observer(
+pub(in crate::store) fn checked_observer(
     c: &Connection,
     key: &str,
     d: &HistoricalImportDescriptor,
