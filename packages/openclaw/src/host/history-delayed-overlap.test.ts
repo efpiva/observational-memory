@@ -26,19 +26,19 @@ function savedEntry(d: HistoricalDescriptor, ordinal: number, event: unknown): H
     source: { entryId: `historical:${hash("om-historical-source-id-v1\0", JSON.stringify([coreScope(d.scope), d.importId, d.snapshotDigest, ordinal, contentDigest]))}`, parentEntryId: null, sequence: null,
       timestamp: { kind: "unknown" }, contentDigest }, origin: { kind: "historical_snapshot", acceptance: "acceptance_unknown" } };
 }
-function fixture(): DelayedHistoryOverlapRequest {
+function fixture(delivered: readonly unknown[] = messages()): DelayedHistoryOverlapRequest {
   // The actual sealed prefix has earlier entries as well. This one-turn lookup is not
   // the snapshot, and native sequence/position/effective-parent are not its ordinals.
   const anchor = { agentId: scope.agentId, sessionId: scope.sessionId, sessionKey: scope.sessionKey, generation: scope.nativeGeneration!,
     storePath: "/synthetic/store", entryId: "admission", rawSeq: 9000, effectiveParentId: "not-raw-parent", activeMessagePosition: 8000 };
   const turn = ownTurn({ advancementKey: "delivery", admission: { ...anchor, logicalTurnId: "turn", role: "user" },
     terminal: { ...anchor, entryId: "terminal", rawSeq: 9100, activeMessagePosition: 8100 },
-    sessionId: scope.sessionId, sessionKey: scope.sessionKey, messages: messages() });
+    sessionId: scope.sessionId, sessionKey: scope.sessionKey, messages: delivered });
   const historicalScope = { ...scope, nativeGeneration: null };
   const d: HistoricalDescriptor = { scope: historicalScope, importId: "sealed-import", sourceFormat: SOURCE_EVENT_PROFILE,
     snapshotDigest: "a".repeat(64), expectedEventCount: "20", expectedEncodedBytes: "20000" };
   const ids = ["admission", "call", "result", "terminal"];
-  const entries = messages().map((message, i) => savedEntry(d, 10 + i, { type: "message", id: ids[i], parentId: i ? ids[i - 1] : "earlier", message }));
+  const entries = delivered.map((message, i) => savedEntry(d, 10 + i, { type: "message", id: ids[i], parentId: i ? ids[i - 1] : "earlier", message }));
   return { captureScope: { ...scope }, capture: { recordedRevision: "2", target: descriptor(turn, scope.nativeStoreId),
     captureFormat: "delivered-messages-json-v1", messagesJson: turn.messagesJson }, historicalScope, descriptor: d,
     interval: { descriptor: structuredClone(d), entries, nextOrdinal: "14" } };
@@ -112,6 +112,36 @@ test("custom, runtime and interleaved projections are not direct native message 
     (raw: any) => { raw.supersedesEntryId = "old"; },
   ]) { const r = fixture(); changed(r, 1, change); refused(r, "UNSUPPORTED_SOURCE"); }
 });
+
+// Both sides contain the identical complete message array. The fixture uses ownTurn
+// and recomputes every saved entry digest, so refusal cannot come from unequal bodies.
+for (const [name, markers, expected] of [
+  ["annotated direct user", {}, "candidate"],
+  ["negative deprecated flags", { runtimeContextCarrier: false, runtimeContextCarrierRetained: false }, "candidate"],
+  ["synthetic user", { synthetic: true }, "UNSUPPORTED_SOURCE"],
+  ["runtime context", { runtimeContext: {} }, "UNSUPPORTED_SOURCE"],
+  ["retained runtime context", { runtimeContext: { retained: true } }, "UNSUPPORTED_SOURCE"],
+  ["unretained runtime context", { runtimeContext: { retained: false } }, "UNSUPPORTED_SOURCE"],
+  ["deprecated runtime carrier", { runtimeContextCarrier: true }, "UNSUPPORTED_SOURCE"],
+  ["deprecated retained carrier", { runtimeContextCarrierRetained: true }, "UNSUPPORTED_SOURCE"],
+  ["invalid false synthetic literal", { synthetic: false }, "INVALID_DATA"],
+  ["invalid synthetic shape", { synthetic: "true" }, "INVALID_DATA"],
+  ["null runtime context", { runtimeContext: null }, "INVALID_DATA"],
+  ["array runtime context", { runtimeContext: [] }, "INVALID_DATA"],
+  ["invalid retained flag", { runtimeContext: { retained: "true" } }, "INVALID_DATA"],
+  ["unknown runtime context field", { runtimeContext: { other: true } }, "INVALID_DATA"],
+  ["invalid deprecated carrier", { runtimeContextCarrier: {} }, "INVALID_DATA"],
+  ["invalid deprecated retained flag", { runtimeContextCarrierRetained: null }, "INVALID_DATA"],
+] as const) {
+  test(`OVL-001 matching user-role interior: ${name}`, () => {
+    const ms: unknown[] = messages();
+    ms[1] = { role: "user", content: "runtime context", timestamp: 124,
+      __openclaw: { senderIsOwner: false, transport: { channel: "synthetic", messageId: "interior" } }, ...markers };
+    const r = fixture(ms);
+    if (expected === "candidate") assert.equal(matchDelayedHistoryOverlap(r).status, "candidate");
+    else refused(r, expected);
+  });
+}
 
 test("all owner fields bind exactly; historical and accepted generations stay independently bound", () => {
   for (const k of Object.keys(scope) as (keyof RuntimeScope)[]) {

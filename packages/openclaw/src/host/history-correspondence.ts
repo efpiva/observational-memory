@@ -272,6 +272,24 @@ export function matchDelayedHistoryOverlap(request: DelayedHistoryOverlapRequest
       // Never strip a runtime/custom envelope or skip an interleaved non-message entry.
       if (event.type !== "message" || !["user", "assistant", "toolResult"].includes(object(event.message).role as string)) refuse("UNSUPPORTED_SOURCE");
       validateEvent(event, json);
+      const message = object(event.message);
+      if (message.role === "user") {
+        // Pinned UserMessage host projections are not direct native user turns,
+        // even when both saved arrays contain exactly the same marked body.
+        if (Object.hasOwn(message, "synthetic")) {
+          if (message.synthetic !== true) refuse("INVALID_DATA");
+          refuse("UNSUPPORTED_SOURCE");
+        }
+        for (const key of ["runtimeContextCarrier", "runtimeContextCarrierRetained"]) {
+          if (Object.hasOwn(message, key) && typeof message[key] !== "boolean") refuse("INVALID_DATA");
+          if (message[key] === true) refuse("UNSUPPORTED_SOURCE");
+        }
+        if (Object.hasOwn(message, "runtimeContext")) {
+          const context = plainData(message.runtimeContext, ["retained"], ["retained"]);
+          if (Object.hasOwn(context, "retained") && typeof context.retained !== "boolean") refuse("INVALID_DATA");
+          refuse("UNSUPPORTED_SOURCE");
+        }
+      }
       bodies.push(event.message);
     }
     const endOrdinalExclusive = String(BigInt(start) + BigInt(es.length));
