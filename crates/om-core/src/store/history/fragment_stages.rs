@@ -1,4 +1,4 @@
-//! Atomic fragment examination in the existing isolated historical stage lane.
+//! Atomic fragment examination with one source cursor and closed destinations.
 use super::*;
 use crate::{source_json::PathPart, source_prepare::SourceFields};
 
@@ -295,11 +295,12 @@ pub(super) fn validate_continuity(
     revision: u64,
     next: u64,
     cursor: Option<&HistoricalFragmentCursor>,
+    installed: bool,
 ) -> Result<()> {
     if next > d.expected_event_count || revision > i64::MAX as u64 {
         return Err(StoreError::InvalidStoredData);
     }
-    let (count,min,max,bad):(i64,Option<i64>,Option<i64>,bool)=c.query_row("SELECT count(*),min(ordinal),max(ordinal),coalesce(max(disposition NOT IN ('examined','generated_summary','runtime_bookkeeping') OR observer_revision<=0 OR observer_revision>?3),0) FROM historical_dispositions WHERE scope=?1 AND import_id=?2",params![key,d.import_id,revision as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (count,min,max,bad):(i64,Option<i64>,Option<i64>,bool)=c.query_row("SELECT count(*),min(ordinal),max(ordinal),coalesce(max(disposition NOT IN ('examined','generated_summary','runtime_bookkeeping','before_lookback') OR (?4=0 AND disposition='before_lookback') OR (?4=1 AND disposition='runtime_bookkeeping') OR observer_revision<=0 OR observer_revision>?3),0) FROM historical_dispositions WHERE scope=?1 AND import_id=?2",params![key,d.import_id,revision as i64,installed],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     if bad || count as u64 != next || (count > 0 && (min != Some(0) || max != Some(count - 1))) {
         return Err(StoreError::InvalidStoredData);
     }
@@ -412,13 +413,32 @@ impl MemoryStore {
             return Err(StoreError::InvalidCursor);
         }
         let tx = self.connection.unchecked_transaction()?;
-        checked(&tx, &self.scope_key, d, &self.scope)?;
+        check_scope(&tx, &self.scope, &self.scope_key)?;
+        match import_destination(&tx, &self.scope_key, d)? {
+            ImportDestination::Pilot => {
+                checked(&tx, &self.scope_key, d, &self.scope)?;
+            }
+            ImportDestination::Installed => {
+                // Source-only plan metadata, also for an authorized archive read.
+                // A sealed plan is not examination or active publication authority.
+                source_reads::require_sealed(&tx, &self.scope_key, d, &self.scope)?;
+            }
+        }
         let plan = read_plan(&tx, &self.scope_key, d, ordinal)?;
         tx.commit()?;
         Ok(plan)
     }
     pub fn commit_historical_observer_fragment(
         &mut self,
+        batch: &str,
+        input: &HistoricalFragmentObserverInput,
+        records: &[MemoryRecord],
+    ) -> Result<HistoricalCommitResult> {
+        self.commit_historical_observer_fragment_to(None, batch, input, records)
+    }
+    pub(in crate::store::history) fn commit_historical_observer_fragment_to(
+        &mut self,
+        expected: Option<&MemoryOwnerBinding>,
         batch: &str,
         input: &HistoricalFragmentObserverInput,
         records: &[MemoryRecord],
@@ -450,7 +470,13 @@ impl MemoryStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (o, _) = checked(&tx, &self.scope_key, &input.descriptor, &self.scope)?;
+        let (o, destination) = checked_observer(
+            &tx,
+            &self.scope_key,
+            &input.descriptor,
+            &self.scope,
+            expected,
+        )?;
         if let Some(saved) = reconcile(&o, batch, &digest, input.expected_stage_revision)? {
             tx.commit()?;
             return Ok(saved);
@@ -497,15 +523,35 @@ impl MemoryStore {
             start_ordinal: next_ordinal,
             end_ordinal: next_ordinal,
         };
-        save_records(
-            &tx,
-            &self.scope_key,
-            &input.descriptor,
-            &o,
-            records,
-            &payloads,
-            &vec![span; records.len()],
-        )?;
+        if let Some(binding) = destination {
+            let reference = installed::reference(
+                &input.descriptor,
+                &citation,
+                next_ordinal,
+                Some((&input.plan.manifest_digest, input.fragment_index)),
+            );
+            installed::publish(
+                &tx,
+                &self.scope_key,
+                &input.descriptor,
+                &binding,
+                revision,
+                records,
+                &vec![span; records.len()],
+                &vec![vec![reference]; records.len()],
+                Some(input.fragment_index),
+            )?;
+        } else {
+            save_records(
+                &tx,
+                &self.scope_key,
+                &input.descriptor,
+                &o,
+                records,
+                &payloads,
+                &vec![span; records.len()],
+            )?;
+        }
         let cursor = HistoricalCursor::Observer {
             next_ordinal: next_ordinal + u64::from(final_fragment),
             fragment: if final_fragment {

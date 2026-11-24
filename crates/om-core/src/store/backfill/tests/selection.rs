@@ -1,4 +1,5 @@
 use super::*;
+mod installed;
 
 struct Fixture {
     dir: TempDir,
@@ -12,9 +13,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_setup(&setup())
+    }
+    fn with_setup(config: &BackfillSetup) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut live = acquire(&dir, "live");
-        let boundary = bound(save(&mut live, "first", &setup()));
+        let boundary = bound(save(&mut live, "first", config));
         let expected = live.read_memory_owner_binding().unwrap();
         let historical = MemoryStore::acquire(&path(&dir), &locator(), None).unwrap();
         let entries = ["older-a", "older-b"]

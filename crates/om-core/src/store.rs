@@ -856,6 +856,16 @@ CREATE TABLE historical_imports (
     sealed INTEGER NOT NULL CHECK(typeof(sealed)='integer' AND sealed IN (0,1)),
     PRIMARY KEY(scope,import_id)
 ) WITHOUT ROWID;
+CREATE TABLE historical_import_origins (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    destination INTEGER NOT NULL CHECK(typeof(destination)='integer' AND destination IN (0,1)),
+    integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
+    PRIMARY KEY(scope,import_id),
+    UNIQUE(scope,import_id,destination),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+CREATE TRIGGER historical_import_origin_immutable BEFORE UPDATE ON historical_import_origins
+BEGIN SELECT RAISE(ABORT,'immutable historical origin'); END;
 CREATE TABLE historical_entries (
     scope TEXT NOT NULL, import_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>=0 AND ordinal<100000),
@@ -884,7 +894,7 @@ CREATE TABLE historical_dispositions (
     scope TEXT NOT NULL, import_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL,
     observer_revision INTEGER NOT NULL CHECK(typeof(observer_revision)='integer' AND observer_revision>0),
-    disposition TEXT NOT NULL CHECK(disposition IN ('examined','generated_summary','runtime_bookkeeping')),
+    disposition TEXT NOT NULL CHECK(disposition IN ('examined','generated_summary','runtime_bookkeeping','before_lookback')),
     PRIMARY KEY(scope,import_id,ordinal),
     FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_entries(scope,import_id,ordinal)
 ) WITHOUT ROWID;
@@ -949,6 +959,7 @@ CREATE TABLE records (
     append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal >= 0 AND append_ordinal < 64),
     PRIMARY KEY(scope,id),
     UNIQUE(scope,created_revision,append_ordinal),
+    UNIQUE(scope,id,owner_locator,birth_window,created_revision,append_ordinal),
     CHECK((owner_locator IS NULL AND birth_window IS NULL AND owner_integrity IS NULL AND created_at_ms IS NULL)
        OR (owner_locator IS NOT NULL AND typeof(birth_window)='integer' AND birth_window>0 AND owner_integrity IS NOT NULL AND typeof(created_at_ms)='integer' AND created_at_ms>=0)),
     CHECK(owner_locator IS NULL OR length(CAST(owner_integrity AS BLOB))=64),
@@ -1061,8 +1072,11 @@ CREATE TABLE backfill_import_bindings (
     prefix TEXT NOT NULL CHECK(typeof(prefix)='text' AND length(CAST(prefix AS BLOB))<=8192),
     original_read TEXT NOT NULL CHECK(typeof(original_read)='text' AND length(CAST(original_read AS BLOB))<=256),
     integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
+    destination INTEGER NOT NULL DEFAULT 1 CHECK(destination=1),
     PRIMARY KEY(locator,window),
     UNIQUE(scope,import_id),
+    UNIQUE(scope,import_id,locator,window),
+    FOREIGN KEY(scope,import_id,destination) REFERENCES historical_import_origins(scope,import_id,destination),
     FOREIGN KEY(locator,window,boundary_digest) REFERENCES backfill_boundaries(locator,window,integrity_digest),
     FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
     FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
@@ -1072,6 +1086,30 @@ BEGIN SELECT RAISE(ABORT,'immutable backfill import binding'); END;
 CREATE TRIGGER backfill_import_descriptor_immutable BEFORE UPDATE OF scope,import_id,descriptor ON historical_imports
 WHEN EXISTS(SELECT 1 FROM backfill_import_bindings WHERE scope=OLD.scope AND import_id=OLD.import_id)
 BEGIN SELECT RAISE(ABORT,'immutable backfill import descriptor'); END;
+-- Payload-free source output positions. Common graph coordinates are NOT source revisions.
+CREATE TABLE historical_owner_outputs (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    observer_revision INTEGER NOT NULL CHECK(typeof(observer_revision)='integer' AND observer_revision>0),
+    append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal>=0 AND append_ordinal<64),
+    owner_locator TEXT NOT NULL, window INTEGER NOT NULL,
+    graph_scope TEXT NOT NULL CHECK(graph_scope='owner:'||owner_locator),
+    id TEXT NOT NULL,
+    graph_revision INTEGER NOT NULL CHECK(typeof(graph_revision)='integer' AND graph_revision>0),
+    graph_ordinal INTEGER NOT NULL CHECK(graph_ordinal=append_ordinal),
+    start_ordinal INTEGER NOT NULL CHECK(typeof(start_ordinal)='integer' AND start_ordinal>=0),
+    end_ordinal INTEGER NOT NULL CHECK(typeof(end_ordinal)='integer' AND end_ordinal>=start_ordinal),
+    fragment_index INTEGER CHECK(fragment_index IS NULL OR (typeof(fragment_index)='integer' AND fragment_index>=0 AND fragment_index<1024 AND start_ordinal=end_ordinal)),
+    PRIMARY KEY(scope,import_id,observer_revision,append_ordinal),
+    UNIQUE(graph_scope,id),
+    FOREIGN KEY(scope,import_id,owner_locator,window) REFERENCES backfill_import_bindings(scope,import_id,locator,window),
+    FOREIGN KEY(scope,import_id,start_ordinal) REFERENCES historical_entries(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,end_ordinal) REFERENCES historical_entries(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,start_ordinal,fragment_index) REFERENCES historical_fragments(scope,import_id,ordinal,fragment_index),
+    FOREIGN KEY(scope,owner_locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(graph_scope,id,owner_locator,window,graph_revision,graph_ordinal) REFERENCES records(scope,id,owner_locator,birth_window,created_revision,append_ordinal)
+) WITHOUT ROWID;
+CREATE TRIGGER historical_owner_output_immutable BEFORE UPDATE ON historical_owner_outputs
+BEGIN SELECT RAISE(ABORT,'immutable historical output'); END;
 CREATE TABLE source_bindings (
     scope TEXT NOT NULL, id TEXT NOT NULL, origin TEXT NOT NULL,
     PRIMARY KEY(scope,id),

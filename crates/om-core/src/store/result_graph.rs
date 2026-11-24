@@ -156,8 +156,8 @@ pub(super) fn integrity_for(
 
 /// Caller owns the effect transaction and must later commit the real checkpoint
 /// in that SAME transaction. This function neither accepts nor updates a cursor.
-/// No production route calls it until the stage integration increment.
-#[allow(dead_code)]
+/// Installed historical publication uses this primitive with its source checkpoint;
+/// it does not activate a bridge or authorize a worker.
 pub(super) fn insert_owner_records(
     c: &rusqlite::Transaction<'_>,
     scope: &ScopeIdentity,
@@ -460,6 +460,16 @@ fn load_lineage(
         return Err(StoreError::InvalidStoredData);
     }
     Ok(result)
+}
+pub(super) fn load_owner_header(
+    c: &Connection,
+    key: &str,
+    owner: &MemoryOwnerIdentity,
+    id: &str,
+    current: u64,
+    work: &mut exact_read::Work,
+) -> Result<Option<OwnerRecordHeader>> {
+    load_header(c, key, owner, id, current, work)
 }
 fn load_header(
     c: &Connection,

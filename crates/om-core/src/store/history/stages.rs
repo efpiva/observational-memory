@@ -1,8 +1,14 @@
-//! Import-only stage persistence. These checkpoints confer no worker authority.
+//! Historical source stage persistence. Checkpoints confer no worker authority.
 use super::*;
 #[path = "fragment_stages.rs"]
 pub(super) mod fragment_stages;
 pub use fragment_stages::HistoricalFragmentObserverInput;
+#[path = "installed.rs"]
+mod installed;
+pub use installed::{
+    InstalledHistoricalDisposition, InstalledHistoricalEntryDisposition,
+    InstalledHistoricalExclusion,
+};
 
 fn eligible_observer_revision(
     c: &Connection,
@@ -208,6 +214,18 @@ fn read_progress(
     d: &HistoricalImportDescriptor,
     stage: Stage,
 ) -> Result<HistoricalStageProgress> {
+    read_progress_to(c, key, d, stage, false)
+}
+fn read_progress_to(
+    c: &Connection,
+    key: &str,
+    d: &HistoricalImportDescriptor,
+    stage: Stage,
+    installed: bool,
+) -> Result<HistoricalStageProgress> {
+    if installed && stage != Stage::Observer {
+        return Err(StoreError::ReadBindingMismatch);
+    }
     let row: Option<(i64, Option<String>, Option<String>, Option<String>, Option<String>, bool)> = c.query_row(
         "SELECT revision, CASE WHEN typeof(cursor)='text' AND length(CAST(cursor AS BLOB))<=1024 THEN cursor END, CASE WHEN typeof(last_batch_id)='text' AND length(CAST(last_batch_id AS BLOB))<=1024 THEN last_batch_id END, CASE WHEN typeof(last_batch_digest)='text' AND length(CAST(last_batch_digest AS BLOB))=64 THEN last_batch_digest END, CASE WHEN typeof(last_result)='text' AND length(CAST(last_result AS BLOB))<=131072 THEN last_result END, last_batch_id IS NULL AND last_batch_digest IS NULL AND last_result IS NULL FROM historical_progress WHERE scope=?1 AND import_id=?2 AND stage=?3",
         params![key,d.import_id,name(stage)], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
@@ -233,20 +251,24 @@ fn read_progress(
         {
             return Err(StoreError::InvalidStoredData);
         }
-        let mut stmt = c.prepare("SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=1024 THEN id END FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=?3 AND stage_revision=?4 ORDER BY append_ordinal LIMIT 65")?;
-        let ids = stmt
-            .query_map(
-                params![
-                    key,
-                    d.import_id,
-                    if stage == Stage::Observer { 0 } else { 1 },
-                    rev
-                ],
-                |r| r.get::<_, String>(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if ids != saved.record_ids {
-            return Err(StoreError::InvalidStoredData);
+        if installed {
+            installed::validate_outputs(c, key, d, rev as u64, &saved.record_ids)?;
+        } else {
+            let mut stmt = c.prepare("SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=1024 THEN id END FROM historical_records WHERE scope=?1 AND import_id=?2 AND kind=?3 AND stage_revision=?4 ORDER BY append_ordinal LIMIT 65")?;
+            let ids = stmt
+                .query_map(
+                    params![
+                        key,
+                        d.import_id,
+                        if stage == Stage::Observer { 0 } else { 1 },
+                        rev
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if ids != saved.record_ids {
+                return Err(StoreError::InvalidStoredData);
+            }
         }
     }
     match (&cursor, stage) {
@@ -264,6 +286,7 @@ fn read_progress(
                 rev as u64,
                 *next_ordinal,
                 fragment.as_ref(),
+                installed,
             )?;
         }
         (HistoricalCursor::Reflector { after }, Stage::Reflector) => {
@@ -308,6 +331,7 @@ pub(super) fn read_progress_pair(
     key: &str,
     d: &HistoricalImportDescriptor,
 ) -> Result<(HistoricalStageProgress, HistoricalStageProgress)> {
+    installed::require_pilot(c, key, d)?;
     let o = read_progress(c, key, d, Stage::Observer)?;
     let r = read_progress(c, key, d, Stage::Reflector)?;
     if let HistoricalCursor::Reflector { after: Some(p) } = r.cursor {
@@ -333,6 +357,28 @@ fn checked(
         return Err(invalid(ValidationError::InvalidSource));
     }
     read_progress_pair(c, key, d)
+}
+fn checked_observer(
+    c: &Connection,
+    key: &str,
+    d: &HistoricalImportDescriptor,
+    scope: &ScopeIdentity,
+    expected: Option<&MemoryOwnerBinding>,
+) -> Result<(HistoricalStageProgress, Option<BackfillImportBinding>)> {
+    match expected {
+        None => checked(c, key, d, scope).map(|(o, _)| (o, None)),
+        Some(expected) => {
+            check_scope(c, scope, key)?;
+            let binding = installed::binding(c, key, d, expected)?;
+            let o = read_progress_to(c, key, d, Stage::Observer, true)?;
+            let future:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM historical_owner_outputs WHERE scope=?1 AND import_id=?2 AND (observer_revision>?3 OR end_ordinal>=?4 OR window!=?5))",params![key,d.import_id,o.revision as i64,d.expected_event_count as i64,expected.active_window.get() as i64],|r|r.get(0))?;
+            if future {
+                return Err(StoreError::InvalidStoredData);
+            }
+            installed::validate_exclusions(c, key, d, binding.boundary.setup.lookback_cutoff_ms)?;
+            Ok((o, Some(binding)))
+        }
+    }
 }
 fn cut(o: &HistoricalStageProgress, r: &HistoricalStageProgress) -> HistoricalRecordCut {
     let HistoricalCursor::Reflector { after } = r.cursor else {
@@ -830,6 +876,41 @@ impl MemoryStore {
         dispositions: &[HistoricalEntryDisposition],
         records: &[MemoryRecord],
     ) -> Result<HistoricalCommitResult> {
+        let mapped = dispositions
+            .iter()
+            .map(|a| {
+                (
+                    a.ordinal,
+                    match a.disposition {
+                        HistoricalDisposition::Examined => "examined",
+                        HistoricalDisposition::Excluded {
+                            reason: HistoricalExclusion::GeneratedSummary,
+                        } => "generated_summary",
+                        HistoricalDisposition::Excluded {
+                            reason: HistoricalExclusion::RuntimeBookkeeping,
+                        } => "runtime_bookkeeping",
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        self.commit_historical_observer_to(
+            None,
+            batch,
+            input,
+            &mapped,
+            &encode(&dispositions)?,
+            records,
+        )
+    }
+    fn commit_historical_observer_to(
+        &mut self,
+        expected: Option<&MemoryOwnerBinding>,
+        batch: &str,
+        input: &HistoricalObserverInput,
+        dispositions: &[(u64, &str)],
+        encoded_dispositions: &str,
+        records: &[MemoryRecord],
+    ) -> Result<HistoricalCommitResult> {
         self.require_managed()?;
         validate_descriptor(&input.descriptor, &self.scope)?;
         page_limits(input.limit, input.max_bytes)?;
@@ -845,14 +926,20 @@ impl MemoryStore {
             &[
                 b"observer",
                 encode(input)?.as_bytes(),
-                encode(&dispositions)?.as_bytes(),
+                encoded_dispositions.as_bytes(),
                 encode(&records)?.as_bytes(),
             ],
         );
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (o, _) = checked(&tx, &self.scope_key, &input.descriptor, &self.scope)?;
+        let (o, destination) = checked_observer(
+            &tx,
+            &self.scope_key,
+            &input.descriptor,
+            &self.scope,
+            expected,
+        )?;
         if let Some(saved) = reconcile(&o, batch, &digest, input.expected_stage_revision)? {
             tx.commit()?;
             return Ok(saved);
@@ -871,53 +958,73 @@ impl MemoryStore {
             return Err(StoreError::InvalidCursor);
         }
         for (e, a) in input.entries.iter().zip(dispositions) {
-            if e.ordinal != a.ordinal {
+            if e.ordinal != a.0
+                || (a.1 == "before_lookback"
+                    && !destination.as_ref().is_some_and(|b| {
+                        installed::before_lookback(
+                            &e.native.timestamp,
+                            b.boundary.setup.lookback_cutoff_ms,
+                        )
+                    }))
+            {
                 return Err(invalid(ValidationError::InvalidSource));
             }
         }
         let mut spans = Vec::new();
+        let mut lineage = Vec::new();
         for r in records {
             let Derivation::Observation { sources } = &r.derivation else {
                 return Err(invalid(ValidationError::WrongParentKind));
             };
             let mut cited = Vec::new();
+            let mut typed = Vec::new();
             for source in sources {
                 let (e, _) = input
                     .entries
                     .iter()
                     .zip(dispositions)
-                    .find(|(e, a)| {
-                        e.source == *source && a.disposition == HistoricalDisposition::Examined
-                    })
+                    .find(|(e, a)| e.source == *source && a.1 == "examined")
                     .ok_or_else(|| invalid(ValidationError::InvalidSource))?;
                 cited.push(HistoricalSpan {
                     start_ordinal: e.ordinal,
                     end_ordinal: e.ordinal,
                 });
+                typed.push(installed::reference(
+                    &input.descriptor,
+                    source,
+                    e.ordinal,
+                    None,
+                ));
             }
             spans.push(union(&cited)?);
+            lineage.push(typed);
         }
-        for a in dispositions {
-            let value = match a.disposition {
-                HistoricalDisposition::Examined => "examined",
-                HistoricalDisposition::Excluded {
-                    reason: HistoricalExclusion::GeneratedSummary,
-                } => "generated_summary",
-                HistoricalDisposition::Excluded {
-                    reason: HistoricalExclusion::RuntimeBookkeeping,
-                } => "runtime_bookkeeping",
-            };
-            if tx.execute("INSERT INTO historical_dispositions(scope,import_id,ordinal,observer_revision,disposition) VALUES (?1,?2,?3,?4,?5)",params![self.scope_key,input.descriptor.import_id,a.ordinal as i64,next_revision(o.revision)? as i64,value])?!=1 {return Err(StoreError::InvalidStoredData);}
+        for &(ordinal, value) in dispositions {
+            if tx.execute("INSERT INTO historical_dispositions(scope,import_id,ordinal,observer_revision,disposition) VALUES (?1,?2,?3,?4,?5)",params![self.scope_key,input.descriptor.import_id,ordinal as i64,next_revision(o.revision)? as i64,value])?!=1 {return Err(StoreError::InvalidStoredData);}
         }
-        save_records(
-            &tx,
-            &self.scope_key,
-            &input.descriptor,
-            &o,
-            records,
-            &payloads,
-            &spans,
-        )?;
+        if let Some(binding) = destination {
+            installed::publish(
+                &tx,
+                &self.scope_key,
+                &input.descriptor,
+                &binding,
+                next_revision(o.revision)?,
+                records,
+                &spans,
+                &lineage,
+                None,
+            )?;
+        } else {
+            save_records(
+                &tx,
+                &self.scope_key,
+                &input.descriptor,
+                &o,
+                records,
+                &payloads,
+                &spans,
+            )?;
+        }
         let result = save(
             &tx,
             &self.scope_key,

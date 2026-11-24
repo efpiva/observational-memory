@@ -982,6 +982,10 @@ pub(super) fn locator_retired(c: &Connection, key: &str) -> Result<bool> {
     }
 }
 fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
+    c.execute(
+        "DELETE FROM historical_owner_outputs WHERE owner_locator=?1",
+        [key],
+    )?;
     // Import attachments precede both their boundary and historical source.
     c.execute(
         "DELETE FROM backfill_import_bindings WHERE locator=?1",
@@ -1000,6 +1004,7 @@ fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
         "historical_dispositions",
         "historical_progress",
         "historical_entries",
+        "historical_import_origins",
         "historical_imports",
         "projection_heads",
         "projection_manifests",

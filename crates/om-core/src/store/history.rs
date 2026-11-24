@@ -140,11 +140,15 @@ impl MemoryStore {
         if let Some(status) = read_status(&tx, &self.scope_key, &descriptor.import_id, &self.scope)?
         {
             match_descriptor(&status, descriptor)?;
-            stages::read_progress_pair(&tx, &self.scope_key, descriptor)?;
+            // Intake duplicate is source metadata, not permission to run a stage.
+            // Installed progress has no private payload/Reflector witnesses.
+            if import_destination(&tx, &self.scope_key, descriptor)? == ImportDestination::Pilot {
+                stages::read_progress_pair(&tx, &self.scope_key, descriptor)?;
+            }
             tx.commit()?;
             return Ok(HistoricalIntakeOutcome::Duplicate);
         }
-        initialize_import(&tx, &self.scope_key, descriptor)?;
+        initialize_import(&tx, &self.scope_key, descriptor, ImportDestination::Pilot)?;
         tx.commit()?;
         Ok(HistoricalIntakeOutcome::Stored)
     }
@@ -338,12 +342,47 @@ pub(super) fn initialize_import(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
     descriptor: &HistoricalImportDescriptor,
+    destination: ImportDestination,
 ) -> Result<()> {
     let inserted = tx.execute("INSERT INTO historical_imports(scope,import_id,descriptor,stored_event_count,stored_encoded_bytes,sealed) VALUES (?1,?2,?3,0,0,0)", params![key, descriptor.import_id, encode(descriptor)?])?;
     if inserted != 1 {
         return Err(StoreError::InvalidStoredData);
     }
+    if tx.execute("INSERT INTO historical_import_origins(scope,import_id,destination,integrity_digest) VALUES (?1,?2,?3,?4)", params![key,descriptor.import_id,destination as i64,origin_digest(descriptor, destination)?])?!=1 {
+        return Err(StoreError::InvalidStoredData);
+    }
     stages::initialize(tx, key, descriptor)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportDestination {
+    Pilot = 0,
+    Installed = 1,
+}
+fn origin_digest(d: &HistoricalImportDescriptor, destination: ImportDestination) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::new()
+            .chain_update(b"om-historical-import-origin-v1\0")
+            .chain_update(encode(&(d, destination as i64))?.as_bytes())
+            .finalize()
+    ))
+}
+pub(super) fn import_destination(
+    c: &Connection,
+    key: &str,
+    d: &HistoricalImportDescriptor,
+) -> Result<ImportDestination> {
+    let (destination, digest): (i64, String) = c.query_row("SELECT destination,CASE WHEN typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64 THEN integrity_digest END FROM historical_import_origins WHERE scope=?1 AND import_id=?2", params![key,d.import_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(StoreError::InvalidStoredData)?;
+    let destination = match destination {
+        0 => ImportDestination::Pilot,
+        1 => ImportDestination::Installed,
+        _ => return Err(StoreError::InvalidStoredData),
+    };
+    if origin_digest(d, destination)? != digest {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(destination)
 }
 
 fn sealed_page(
@@ -545,6 +584,7 @@ pub(super) fn read_status(
         let descriptor: HistoricalImportDescriptor =
             decode(&payload.ok_or(StoreError::InvalidStoredData)?)?;
         validate_descriptor(&descriptor, scope).map_err(|_| StoreError::InvalidStoredData)?;
+        import_destination(c, key, &descriptor)?;
         if descriptor.import_id != id
             || count < 0
             || bytes < 0

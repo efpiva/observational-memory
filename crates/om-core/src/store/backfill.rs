@@ -256,8 +256,9 @@ fn examined(c: &Connection, locator: &str) -> Result<bool> {
         return Err(StoreError::InvalidStoredData);
     }
     // A clean-empty commit still increments stage revision. Never infer absence
-    // of examination from absence of records. Future common stage cursors MUST
-    // extend this guard when introduced; the common graph has no stage caller yet.
+    // of examination from absence of records. Installed historical publication
+    // uses historical_progress below. Future independent common stage cursors
+    // MUST extend this guard when introduced.
     let prior: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM records WHERE scope='owner:'||?1) OR EXISTS(SELECT 1 FROM memory_owners WHERE locator=?1 AND graph_revision!=0) OR EXISTS(SELECT 1 FROM scopes s WHERE s.managed_locator=?1 AND (s.processing_start!=0 OR s.processed_through!=0 OR EXISTS(SELECT 1 FROM records r WHERE r.scope=s.identity) OR EXISTS(SELECT 1 FROM maintenance_batches b WHERE b.scope=s.identity) OR EXISTS(SELECT 1 FROM stage_progress p WHERE p.scope=s.identity AND p.revision!=0) OR EXISTS(SELECT 1 FROM historical_progress p WHERE p.scope=s.identity AND p.revision!=0) OR EXISTS(SELECT 1 FROM historical_records r WHERE r.scope=s.identity) OR EXISTS(SELECT 1 FROM historical_dispositions d WHERE d.scope=s.identity) OR EXISTS(SELECT 1 FROM historical_fragments f WHERE f.scope=s.identity AND f.observer_revision IS NOT NULL)))",
         [locator], |r| r.get(0),

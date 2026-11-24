@@ -151,7 +151,12 @@ impl MemoryStore {
         if collision {
             return Err(invalid(ValidationError::SourceConflict));
         }
-        history::initialize_import(&tx, &self.scope_key, descriptor)?;
+        history::initialize_import(
+            &tx,
+            &self.scope_key,
+            descriptor,
+            history::ImportDestination::Installed,
+        )?;
         let storage =
             history::read_status(&tx, &self.scope_key, &descriptor.import_id, &self.scope)?
                 .ok_or(StoreError::InvalidStoredData)?;
@@ -199,6 +204,23 @@ impl MemoryStore {
     }
 }
 
+pub(in crate::store) fn checked_import(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    expected: &MemoryOwnerBinding,
+    descriptor: &HistoricalImportDescriptor,
+) -> Result<BackfillImportBinding> {
+    let locator = context(c, scope, key, expected)?;
+    let boundary = read(c, &locator, &expected.owner, expected.active_window)?;
+    let binding = read_link(c, &locator, expected, boundary.as_ref())?
+        .ok_or(StoreError::ReadBindingMismatch)?;
+    if binding.storage.descriptor != *descriptor || !binding.storage.sealed {
+        return Err(StoreError::ReadBindingMismatch);
+    }
+    Ok(binding)
+}
+
 fn read_link(
     c: &Connection,
     locator: &str,
@@ -226,6 +248,11 @@ fn read_link(
     }
     let storage =
         history::read_status(c, &key, &id, &scope)?.ok_or(StoreError::InvalidStoredData)?;
+    if history::import_destination(c, &key, &storage.descriptor)?
+        != history::ImportDestination::Installed
+    {
+        return Err(StoreError::InvalidStoredData);
+    }
     let binding = BackfillImportBinding {
         boundary: boundary.clone(),
         prefix: decode(&text(2)?)?,
