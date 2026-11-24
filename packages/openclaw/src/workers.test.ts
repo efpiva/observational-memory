@@ -13,6 +13,7 @@ import type { MemoryView } from "@efpiva/observational-memory/stage-candidate";
 import { createNativeStageWorkers, STAGE_TOOL_NAMES, MAINTENANCE_TOOL_NAMES } from "./workers.ts";
 import type { NativeStageParams, NativeStageTool } from "./workers.ts";
 import { inputHash } from "./worker-input.ts";
+import { responsesTurn } from "./stage-worker-test-fixture.ts";
 
 const binding = loadNativeBinding(fileURLToPath(new URL("../../../.native/om-node.node", import.meta.url)));
 const scope: PolicyScope = { hostNamespace: "synthetic", persistenceDomain: "local", agentId: "main", nativeStoreId: "store", sessionKey: "agent:main:source", sessionId: "source-session", lineageId: "lineage", nativeGeneration: "generation", pluginScopeEpoch: "epoch" };
@@ -49,7 +50,7 @@ function clean(p: NativeStageParams): any {
   const entries = e.tools.map((t: NativeStageTool) => ({ name: t.name, schemaHash: inputHash(JSON.stringify(t.parameters)), schemaChars: JSON.stringify(t.parameters).length }));
   return { payloads: [], meta: { durationMs: 1, agentMeta: { sessionId: `effective-${p.runId}`,
     terminalReceipt: { runId: p.runId, sessionId: `effective-${p.runId}`, turnId: `turn-${p.runId}`, requested: { provider, model }, effective: { provider, model }, rerouted: false },
-    provider, model, agentHarnessId: "openclaw", contextTokens: 32768, compactionCount: 0, assistantTurns: 1,
+    provider, model, agentHarnessId: "openclaw", contextTokens: 32768, compactionCount: 0, assistantTurns: 2,
     contextBudgetStatus: { schemaVersion: 1, source: "pre-prompt-estimate", updatedAt: 1795114875463, sessionId: p.sessionId, provider, model,
       route: "fits", shouldCompact: false, estimatedPromptTokens: 3800, contextTokenBudget: 32768, promptBudgetBeforeReserve: 24576,
       reserveTokens: 8192, effectiveReserveTokens: 8192, remainingPromptBudgetTokens: 20776, overflowTokens: 0, toolResultReducibleChars: 0, messageCount: 0, unwindowedMessageCount: 0 } },
@@ -61,6 +62,7 @@ function clean(p: NativeStageParams): any {
     executionTrace: { runner: "embedded", fallbackUsed: false, attempts: [{ result: "success" }] } } };
 }
 function fixture(opts: { native?: (p: NativeStageParams, tools: NativeStageTool[]) => Promise<unknown>; binding?: Pick<NativeBinding, "prepareStageCandidate" | "createRecorder">; timeoutMs?: number; maxTurns?: number; config?: unknown;
+  evidence?: false | ((p: NativeStageParams, runner: ReturnType<typeof createNativeStageWorkers>, ordinal: number) => void);
   observe?: false | ((event: any, context: any) => void) } = {}) {
   const parsed = parseOmConfig(opts.config ?? { enabled: true, worker: { agentId: "om-worker", sourceAgentIds: ["main"] }, work: { maxModelTurns: opts.maxTurns ?? 4 } });
   assert.equal(parsed.status, "enabled"); if (parsed.status !== "enabled") assert.fail();
@@ -69,7 +71,7 @@ function fixture(opts: { native?: (p: NativeStageParams, tools: NativeStageTool[
   const current: any = { plugins: { entries: { [PLUGIN_ID]: { hooks: { allowConversationAccess: true } } } }, tools: { toolSearch: false }, agents: { entries: { main: {}, "om-worker": { contextInjection: "never", workspace: "/synthetic/worker" } } } };
   const api = { config: current, registerContextEngine: noop, registerService: noop, registerTool: noop, on: noop,
     lifecycle: { onDispose: noop, registerRuntimeLifecycle: noop, signal: stopping.signal },
-    runtime: { version: "2026.11.5", config: { current: noop }, state: { resolveStateDir: noop }, agent: { resolveAgentDir: noop, resolveAgentWorkspaceDir: noop, runEmbeddedAgent: noop, session: { getSessionEntryAsync: noop, resolveStorePath: noop } }, modelConfig: { resolveDefaultModelForAgent: noop, resolveAllowedModelRef: noop }, modelAuth: { resolveApiKeyForProvider: noop } } };
+    runtime: { version: "2026.11.5", config: { current: noop }, state: { resolveStateDir: noop }, agent: { resolveAgentDir: noop, resolveAgentWorkspaceDir: noop, runEmbeddedAgent: noop, session: { getSessionEntryAsync: noop, resolveStorePath: noop } }, modelConfig: { resolveDefaultModelForAgent() { assert.equal(this, api.runtime.modelConfig); return { provider: "synthetic", model: "synthetic" }; }, resolveAllowedModelRef: noop }, modelAuth: { resolveApiKeyForProvider: noop } } };
   let context: PolicyContext = { scope, policyRevision: "synthetic-revision", classificationMode: "not_configured", trustedCaller: "synthetic-worker-tests" };
   let deny = false;
   const manifests: InputManifest[] = [];
@@ -78,6 +80,7 @@ function fixture(opts: { native?: (p: NativeStageParams, tools: NativeStageTool[
   const calls: NativeStageParams[] = [];
   const runner = createNativeStageWorkers({ config: parsed.config, binding: opts.binding ?? binding, signal: stopping.signal, environment, timeoutMs: opts.timeoutMs,
     host: { profileApi: api, currentConfig: () => current, resolveAgentWorkspaceDir: (c, a) => c.agents.entries[a].workspace,
+      resolveDefaultModelForAgent: (params) => api.runtime.modelConfig.resolveDefaultModelForAgent(),
       async runEmbeddedAgent(p) {
         calls.push(p);
         const tools = runner.toolFactory(p); assert.ok(tools);
@@ -87,8 +90,13 @@ function fixture(opts: { native?: (p: NativeStageParams, tools: NativeStageTool[
           if (opts.observe) opts.observe(event, context);
           runner.inputObserver(event, context);
         }
-        if (opts.native) return opts.native(p, tools);
-        await tools[1].execute("valid", proposal()); return clean(p);
+        const evidence = (ordinal: number) => {
+          if (opts.evidence === false) return;
+          if (opts.evidence) opts.evidence(p, runner, ordinal); else responsesTurn(p, runner, ordinal);
+        };
+        evidence(1);
+        const result = opts.native ? await opts.native(p, tools) : (await tools[1].execute("call_record", proposal()), clean(p));
+        evidence(2); return result;
       } } });
   return { runner, policy: selected.value, calls, manifests, stopping, current, api,
     deny() { deny = true; }, stale() { context = { ...context, policyRevision: "changed" }; } };
@@ -99,6 +107,8 @@ function finished(r: Awaited<ReturnType<ReturnType<typeof fixture>["runner"]["ru
   assert.equal(r.result.records.length, 1); assert.equal(r.tokenFit, "native_pre_prompt_estimate");
   assert.equal(r.inputAccounting, "host_reported_prepared_input");
   assert.equal(r.preparedInput.version, 1); assert.equal(r.preparedInput.profile, "openclaw-2026.11.5-llm-input-v1");
+  assert.equal(r.responses.profile,"openclaw-2026.11.5-responses-v1"); assert.equal(r.responses.calls,2);
+  assert.equal(r.responses.runId,r.preparedInput.runId); assert.ok(Object.isFrozen(r.responses));
   assert.equal(Object.isFrozen(r.preparedInput), true); assert.equal(Object.isFrozen(r.preparedInput.tools[0]), true);
   assert.equal(Object.isFrozen(r.preparedInput.budget), true);
   return r.result;
@@ -129,11 +139,53 @@ for (const stage of ["observer", "reflector"] as const) test(`actual-addon ${sta
     assert.equal(p.disableTrajectory, true); assert.equal(p.retryConnectionErrors, false); assert.equal(p.retryTransientErrors, false); assert.deepEqual(p.modelFallbacksOverride, []);
     const expected = stage === "observer" ? STAGE_TOOL_NAMES.slice(0, 2) : STAGE_TOOL_NAMES.slice(2);
     assert.deepEqual(p.toolsAllow, expected); assert.deepEqual(p.toolExecutionAllow, expected);
-    assert.equal(p.provider, undefined); assert.equal(p.model, undefined); assert.equal(f.calls[1].model, "unchanged/route");
+    assert.equal(p.provider, "synthetic"); assert.equal(p.model, "synthetic"); assert.equal(f.calls[1].model, "unchanged/route");
     assert.deepEqual(f.runner.toolOptions, { optional: true, names: [...STAGE_TOOL_NAMES,...MAINTENANCE_TOOL_NAMES] });
     assert.deepEqual(f.manifests[0].map(x => ({ kind: x.kind, id: x.id })), [{ kind: stage === "observer" ? "source" : "observation", id: "evidence" }, { kind: "orientation", id: "uncited-orientation" }]);
     assert.equal(f.runner.toolFactory(p), null);
   } finally { await f.runner.dispose(); f.policy.dispose(); }
+});
+test("all extraction results require owned Responses pairs, including the final tool-followup turn", async () => {
+  for (const kind of ["missing", "completions", "followup", "wrong-context", "unsafe-context", "duplicate", "unfinished", "count"] as const) {
+    const f = fixture({ evidence: (p, runner, ordinal) => {
+      if (kind === "missing" || (kind === "followup" && ordinal === 2)) return;
+      const event = { runId: p.runId, sessionId: p.sessionId, sessionKey: p.sessionKey, callId: kind === "duplicate" ? "same" : `call-${ordinal}`,
+        provider: p.provider, model: p.model, api: kind === "completions" ? "openai-completions" : "openai-responses", contextTokenBudget: 32768 };
+      const ctx = { ...p, modelProviderId: p.provider, modelId: p.model, contextTokenBudget: 32768, ...(kind === "wrong-context" ? { sessionKey: "foreign" } : {}) };
+      if (kind === "unsafe-context") Object.defineProperty(ctx,"contextTokenBudget",{ get() { assert.fail("owned model budget getter invoked"); } });
+      if (kind !== "count") p.onAssistantMessageStart();
+      runner.modelCallStarted(event,ctx);
+      if (kind !== "unfinished") runner.modelCallEnded({ ...event,outcome: "completed" },ctx);
+    }, native: async (p,tools) => {
+      // Evidence rejection may already have closed tools. Missing evidence itself
+      // is retrospective and does not pretend to block an already-sent call.
+      if (!p.abortSignal.aborted) await tools[1].execute("call_record",proposal());
+      return clean(p);
+    } });
+    try { assert.deepEqual(await f.runner.runStage(await request(),f.policy),{ status: "error",code: "UNSUPPORTED_INPUT" },kind); }
+    finally { await f.runner.dispose(); }
+  }
+});
+test("foreign model contexts do not inspect route/budget/API bodies; owned malformed evidence is refused", async () => {
+  let touched = 0;
+  const f = fixture({ native: async (p,tools) => {
+    const event = { runId: p.runId,sessionId: p.sessionId,sessionKey: p.sessionKey,get api() { touched++; throw Error("SECRET"); } };
+    for (const patch of [{ runId: "foreign" },{ agentId: "main" },{ sessionKey: "foreign" },{ sessionId: "foreign" }]) {
+      f.runner.modelCallStarted(event,{ ...p,...patch,get contextTokenBudget() { touched++; throw Error("SECRET"); } });
+    }
+    await tools[1].execute("call_record",proposal()); return clean(p);
+  } });
+  try { finished(await f.runner.runStage(await request(),f.policy)); assert.equal(touched,0); }
+  finally { await f.runner.dispose(); }
+});
+test("default resolver refusal and explicit non-Responses API are pre-native configuration failures", async () => {
+  for (const change of ["absent", "provider-api", "model-api"] as const) {
+    const f = fixture();
+    if (change === "absent") f.api.runtime.modelConfig.resolveDefaultModelForAgent = () => undefined as any;
+    else f.current.models = { providers: { synthetic: change === "provider-api" ? { api: "openai-completions" } : { api: "openai-responses", models: [{ id: "synthetic", api: "openai-completions" }] } } };
+    try { assert.deepEqual(await f.runner.runStage(await request(),f.policy),{ status: "error",code: "INVALID_CONFIGURATION" }); assert.equal(f.calls.length,0); }
+    finally { await f.runner.dispose(); }
+  }
 });
 test("conversation access must be explicitly configured before any native call, independently of profile", async () => {
   for (const setting of [undefined, false, "true", 1]) {

@@ -7,6 +7,7 @@ import { canonicalScope, publishStage, reportStageFailure, StageRefusal } from "
 import { inputHash } from "./worker-input.ts";
 import type { PreparedInputReceipt } from "./worker-input.ts";
 import type { NativeStageResult } from "./workers.ts";
+import { RESPONSES_PROFILE } from "./responses-evidence.ts";
 
 const scope = { hostNamespace: "private-host", persistenceDomain: "private-domain", agentId: "private-agent", nativeStoreId: "private-store",
   sessionKey: "private-key", sessionId: "private-session", lineageId: "private-lineage", nativeGeneration: null, pluginScopeEpoch: "private-epoch" };
@@ -17,7 +18,9 @@ function fixture(stage: "observer" | "reflector" = "observer") {
   const common = { scope: bound, classificationMode: "not_configured" as const, orientation: [], maxOutputBytes: 1024 };
   const request: StageCandidateRequest = stage === "observer" ? { ...common, stage, sources: [] } : { ...common, stage, observations: [] };
   const result: NativeStageResult = { status: "finished", result: { wireVersion: 1, status: "draft", scope: bound, stage, records: [] },
-    inputAccounting: "host_reported_prepared_input", tokenFit: "native_pre_prompt_estimate", preparedInput: { manifestHash: inputHash("[]") } as PreparedInputReceipt };
+    inputAccounting: "host_reported_prepared_input", tokenFit: "native_pre_prompt_estimate", preparedInput: { version: 1, profile: "openclaw-2026.11.5-llm-input-v1", manifestHash: inputHash("[]"),
+      agentId: "worker", runId: "run", requestedSessionId: "requested", sessionKey: "worker-key", provider: "synthetic", model: "synthetic", budget: { contextTokenBudget: 32768 } } as unknown as PreparedInputReceipt,
+    responses: { version: 1, profile: RESPONSES_PROFILE, correspondence: "retrospective-model-events", agentId: "worker", runId: "run", requestedSessionId: "requested", sessionKey: "worker-key", provider: "synthetic", model: "synthetic", contextTokenBudget: 32768, calls: 2, evidenceDigest: inputHash("synthetic") } };
   let writes = 0, disposed = 0;
   const policy = { async admitClassification() { return { status: "allowed", value: { proposed: { kind: "not_configured" }, admitted: { kind: "not_configured" } } }; },
     async resolveStorage() { return { status: "allowed", value: { mode: "local_database", databasePath: "/private/database" } }; },
@@ -106,6 +109,14 @@ test("throwing diagnostic preserves original refusal and performs no write", asy
   assert.equal(h.writes, 0);
 });
 
+test("publication independently refuses absent, old-profile and mismatched Responses evidence before any write", async () => {
+  for (const patch of [undefined, { profile: "openclaw-2026.11.5-standard-http-strict40-v1" }, { runId: "foreign" }, { provider: "other" }, { calls: 0 }]) {
+    const h = fixture(); if (h.result.status !== "finished") assert.fail();
+    const output = { ...h.result, responses: patch === undefined ? undefined : { ...h.result.responses,...patch } } as unknown as NativeStageResult;
+    await assert.rejects(h.run(output),(error: any) => error.code === "OM_STAGE_RECEIPT_REFUSED");
+    assert.equal(h.writes,0);
+  }
+});
 test("cancellation still precedes worker refusal; success and clean-empty publish without diagnostics", async () => {
   const cancelled = fixture(); cancelled.controller.abort();
   await assert.rejects(cancelled.run({ status: "error", code: "CANCELLED" }), (error: any) => error.code === "OM_STAGE_CANCELLED" && error.detail === undefined);

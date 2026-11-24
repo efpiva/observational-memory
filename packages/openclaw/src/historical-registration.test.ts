@@ -8,7 +8,7 @@ import { createSessionAccess } from "./host/session-access.ts";
 import { captureFixture, target } from "./host/capture-test-fixture.ts";
 import { native, ok } from "./historical-driver-test-fixture.ts";
 import { hostScheduler } from "./service-test-scheduler.ts";
-import { clean } from "./stage-worker-test-fixture.ts";
+import { clean, responsesTurn } from "./stage-worker-test-fixture.ts";
 import { createTelemetry } from "./telemetry.ts";
 import type { Completion, Operation } from "./telemetry.ts";
 import type { NativeStageParams } from "./workers.ts";
@@ -55,10 +55,13 @@ test("internal registration drive uses the existing service/workers for sealed h
       const event = { runId: p.runId, sessionId: p.sessionId, provider: "synthetic", model: "synthetic", systemPrompt: p.extraSystemPrompt,
         prompt: p.prompt, historyMessages: [], imagesCount: 0, tools };
       f.registrations.llm_input(event, { agentId: p.agentId, sessionId: p.sessionId, sessionKey: p.sessionKey });
+      const evidence = { modelCallStarted: f.registrations.model_call_started, modelCallEnded: f.registrations.model_call_ended } as Parameters<typeof responsesTurn>[1];
+      responsesTurn(p,evidence,1);
       const ids = body.stage === "observer" ? body.sourceMetadata.map((s: any) => s.sourceId) : body.observations.map((o: any) => o.id);
       await tools[1].execute("synthetic-record", { outcome: "complete", records: [{ text: `Synthetic registration ${body.stage} evidence.`,
         importance: "high", proposedClassification: { state: "not_configured" },
         [body.stage === "observer" ? "sourceEntryIds" : "supportingObservationIds"]: ids }] });
+      responsesTurn(p,evidence,2);
       return clean(p, event, tools);
     };
     const binding = { ...native,

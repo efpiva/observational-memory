@@ -22,6 +22,8 @@ import type { MaintenanceAccountingReceipt } from "./maintenance-worker-input.ts
 import { createMaintenanceTools } from "./maintenance-tools.ts";
 import type { MaintenanceFullRead } from "./maintenance-tools.ts";
 import type { CapturedSourceHeader } from "@efpiva/observational-memory/runtime-store";
+import { createResponsesEvidence, configuredResponsesRoute } from "./responses-evidence.ts";
+import type { ResponsesReceipt } from "./responses-evidence.ts";
 
 type Facade = Record<string, any>;
 export const STAGE_TOOL_NAMES = Object.freeze(["validate_source_entry_ids", "record_observations", "validate_supporting_observation_ids", "record_reflections"]);
@@ -31,6 +33,7 @@ export interface NativeStageHost {
   readonly profileApi: unknown;
   readonly currentConfig: () => unknown | Promise<unknown>;
   readonly resolveAgentWorkspaceDir: (config: any, agentId: string) => string;
+  readonly resolveDefaultModelForAgent: (params: { cfg: any; agentId: string }) => unknown;
   readonly runEmbeddedAgent: (params: NativeStageParams) => Promise<unknown>;
 }
 /** Structural public-SDK surface. No private host modules are imported. */
@@ -68,11 +71,13 @@ export type NativeStageResult = { readonly status: "error"; readonly code: Worke
   readonly inputAccounting: "host_reported_prepared_input";
   readonly tokenFit: "native_pre_prompt_estimate";
   readonly preparedInput: PreparedInputReceipt;
+  readonly responses: ResponsesReceipt;
 };
 export type NativeMaintenanceResult = { readonly status: "error"; readonly code: WorkerCode } | {
   readonly status: "finished"; readonly result: MaintenanceFinishResult;
   readonly inputAccounting: "invocation_delivered_input"; readonly tokenFit: "retrospective_profile_acceptance";
   readonly preparedInput: PreparedInputReceipt; readonly accounting: MaintenanceAccountingReceipt;
+  readonly responses: ResponsesReceipt;
   readonly deliveredManifest: InputManifest; readonly fullReads: readonly MaintenanceFullRead[];
   readonly sourceHeaders: readonly CapturedSourceHeader[];
 };
@@ -163,6 +168,7 @@ export function createNativeStageWorkers(input: {
     admission: boolean; reason?: WorkerCode; recorder?: RecorderInvocation | MaintenanceRecorderInvocation;
     ledger?: ReturnType<typeof createMaintenanceInputLedger>; maintenance?: ReturnType<typeof createMaintenanceTools>;
     observation?: PreparedObservation; route?: { provider: string; model: string };
+    responses?: ReturnType<typeof createResponsesEvidence>;
     candidate?: Extract<Awaited<ReturnType<typeof prepareCandidate>>, { status: "candidate" }> | Extract<MaintenanceCandidateResult, { status: "candidate" }>;
     readonly issued: Set<Promise<unknown>>;
     rejection: number; repaired: number; toolCalls: number;
@@ -207,16 +213,19 @@ export function createNativeStageWorkers(input: {
   function modelObserver(event: unknown, context: unknown, end: boolean): void {
     let inv: Invocation | undefined;
     try {
-      const ctx = inputFields(context,["agentId","sessionKey","sessionId","runId","modelProviderId","modelId","contextTokenBudget"]);
+      const ctx = inputFields(context,["agentId","sessionKey","sessionId","runId"]);
       if (ctx.agentId !== config.worker?.agentId || typeof ctx.runId !== "string") return;
       inv = invocations.get(ctx.runId);
-      if (!inv?.admission || !inv.ledger || ctx.sessionKey !== inv.key || ctx.sessionId !== inv.id) return;
+      if (!inv?.admission || !inv.responses || ctx.sessionKey !== inv.key || ctx.sessionId !== inv.id) return;
       const identity = inputFields(event,["runId","sessionKey","sessionId"]);
       if (identity.runId !== inv.id || identity.sessionKey !== inv.key || identity.sessionId !== inv.id) return;
+    } catch { return; }
+    try {
+      const ctx = inputFields(context,["modelProviderId","modelId","contextTokenBudget"]);
       const route = inputFields(event,["provider","model","contextTokenBudget"]);
       if (ctx.modelProviderId !== route.provider || ctx.modelId !== route.model || ctx.contextTokenBudget !== route.contextTokenBudget) { inv.close("UNSUPPORTED_INPUT"); return; }
-    } catch { return; }
-    try { inv.ledger.model(event,end); } catch { inv.close("UNSUPPORTED_INPUT"); }
+      inv.responses!.model(event,end); inv.ledger?.model(event,end);
+    } catch { inv.close("UNSUPPORTED_INPUT"); }
   }
   function toolFactory(ctx: StageToolContext): NativeStageTool[] | null {
     // These are host-stamped facts, never derived from model arguments.
@@ -359,6 +368,16 @@ export function createNativeStageWorkers(input: {
         } catch { return failure("CONVERSATION_ACCESS_REQUIRED"); }
         const selected = selectHostProfile({ ...profileApi, config: current }, config.worker!, environment);
         if (selected.status !== "selected") return failure("INVALID_CONFIGURATION");
+        try {
+          if (!route) {
+            const ref = plainData(await input.host.resolveDefaultModelForAgent({ cfg: current, agentId: selected.worker.agentId }), ["provider", "model"]);
+            route = { provider: text(ref.provider, 1024), model: text(ref.model, 1024) };
+          }
+          if (!configuredResponsesRoute(current, route)) return failure("INVALID_CONFIGURATION");
+        } catch { return failure("INVALID_CONFIGURATION"); }
+        if (inv.reason) return failure(inv.reason);
+        inv.route = route;
+        inv.responses = createResponsesEvidence({ agentId: selected.worker.agentId, runId: id, sessionId: id, sessionKey: key }, route, config.work.maxModelTurns);
         const workspaceDir = resolveWorkspace(current, selected.worker.agentId);
         if (typeof workspaceDir !== "string" || !isAbsolute(workspaceDir) || workspaceDir.includes("\0")) return failure("INVALID_CONFIGURATION");
         if (inv.maintenance) {
@@ -416,10 +435,11 @@ export function createNativeStageWorkers(input: {
           preparedInput = correlatePreparedInput(inv.observation, native, candidate,
             { agentId: selected.worker.agentId, runId: id, sessionId: id, sessionKey: key, workspaceDir });
         } catch { return failure("UNSUPPORTED_INPUT"); }
-        let accounting: MaintenanceAccountingReceipt | undefined;
-        if (inv.ledger) {
-          try { accounting = inv.ledger.finish(native,preparedInput); } catch { return failure("UNSUPPORTED_INPUT"); }
-        }
+        let responses: ResponsesReceipt, accounting: MaintenanceAccountingReceipt | undefined;
+        try {
+          responses = inv.responses!.finish(native, preparedInput, turns);
+          if (inv.ledger) accounting = inv.ledger.finish(native,preparedInput,responses);
+        } catch { return failure("UNSUPPORTED_INPUT"); }
         const result = await created.recorder.finish("clean");
         if (inv.reason) return failure(inv.reason);
         // Reauthorize draft return as well as refreshing the original guard's
@@ -427,14 +447,14 @@ export function createNativeStageWorkers(input: {
         if (inv.maintenance && accounting) {
           try {
             return await inv.maintenance.guard(() => Object.freeze({ status: "finished" as const, result: result as MaintenanceFinishResult,
-              inputAccounting: "invocation_delivered_input" as const, tokenFit: "retrospective_profile_acceptance" as const, preparedInput, accounting: accounting!,
+              inputAccounting: "invocation_delivered_input" as const, tokenFit: "retrospective_profile_acceptance" as const, preparedInput, responses, accounting: accounting!,
               deliveredManifest: inv.maintenance!.manifest(), fullReads: inv.maintenance!.facts(), sourceHeaders: inv.maintenance!.sources() }),true);
           } catch { return failure("POLICY_REFUSED"); }
         }
         const returned = await policy.guard({ action: "model_request", manifest }, access => {
           if (!sameScope(boundScope, access.context.scope)) return failure("POLICY_REFUSED");
           return inv.reason ? failure(inv.reason) : Object.freeze({ status: "finished" as const, result: result as FinishResult,
-            inputAccounting: "host_reported_prepared_input" as const, tokenFit: "native_pre_prompt_estimate" as const, preparedInput });
+            inputAccounting: "host_reported_prepared_input" as const, tokenFit: "native_pre_prompt_estimate" as const, preparedInput, responses });
         });
         if (returned.status !== "allowed") { inv.close("POLICY_REFUSED"); return failure(inv.reason!); }
         return returned.value;

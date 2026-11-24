@@ -11,7 +11,7 @@ import { createHistoricalStageDriver } from "./historical-stage-driver.ts";
 import type { ServiceDriveContext } from "./service.ts";
 import type { StageDriverDiagnostic } from "./stage-driver.ts";
 import type { StageWorkerRefusalDetail } from "./stage-publication.ts";
-import { clean } from "./stage-worker-test-fixture.ts";
+import { clean, responsesTurn } from "./stage-worker-test-fixture.ts";
 import { createNativeStageWorkers } from "./workers.ts";
 import type { NativeStageResult } from "./workers.ts";
 import type { TelemetryObserver } from "./telemetry.ts";
@@ -54,17 +54,20 @@ export async function historicalFixture(options: {
   const calls: Stage[] = [], requests: StageCandidateRequest[] = [], prompts: any[] = [], diagnostics: StageDriverDiagnostic[] = [];
   const workers = createNativeStageWorkers({ config: f.config, signal: f.controller.signal, binding: native, environment: target,
     host: { profileApi: f.api, currentConfig: f.host.currentConfig, resolveAgentWorkspaceDir: () => "/synthetic/worker",
+      resolveDefaultModelForAgent: () => ({ provider: "synthetic", model: "synthetic" }),
       async runEmbeddedAgent(p) {
         const body = JSON.parse(p.prompt), stage: Stage = body.stage; calls.push(stage); prompts.push(body);
         const tools = workers.toolFactory(p); assert.ok(tools);
         const event = { runId: p.runId, sessionId: p.sessionId, provider: "synthetic", model: "synthetic", systemPrompt: p.extraSystemPrompt,
           prompt: options.inputEvent === "changed" ? p.prompt + " " : p.prompt, historyMessages: [], imagesCount: 0, tools };
         if (options.inputEvent !== "missing") workers.inputObserver(event, { agentId: p.agentId, sessionId: p.sessionId, sessionKey: p.sessionKey });
+        responsesTurn(p, workers, 1);
         await options.beforeModel?.(stage, result);
         const ids = stage === "observer" ? body.sourceMetadata.map((s: any) => s.sourceId) : body.observations.map((o: any) => o.id);
         if (!options.noSubmission) await tools[1].execute("synthetic-record", { outcome: "complete", records: options.empty === stage || options.empty === "both" ? []
           : [{ text: `Synthetic historical ${stage} evidence.`, importance: "high", proposedClassification: { state: "not_configured" },
             [stage === "observer" ? "sourceEntryIds" : "supportingObservationIds"]: ids }] });
+        responsesTurn(p, workers, 2);
         const receipt = clean(p, event, tools);
         return options.unclean ? { ...receipt, meta: { ...receipt.meta, aborted: true } } : receipt;
       } } });

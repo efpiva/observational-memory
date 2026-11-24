@@ -8,6 +8,7 @@ import type { MemoryRecord, RuntimeResult, RuntimeScope } from "@efpiva/observat
 import type { ServiceDriveContext } from "./service.ts";
 import type { CandidateInventory, StageCandidateRequest } from "@efpiva/observational-memory/stage-candidate";
 import { inputHash } from "./worker-input.ts";
+import { verifyResponsesReceipt } from "./responses-evidence.ts";
 import type { createNativeStageWorkers } from "./workers.ts";
 import { workerRefusalDetail } from "./stage-worker-diagnostics.ts";
 import type { StageWorkerRefusalDetail } from "./stage-worker-diagnostics.ts";
@@ -73,7 +74,8 @@ export async function publishStage<T>(options: {
       if (draft.stage !== request.stage) workerRefused("stage_mismatch");
       if (!sameScope(draft.scope, request.scope)) workerRefused("scope_mismatch");
       if (result.inputAccounting !== "host_reported_prepared_input" || result.tokenFit !== "native_pre_prompt_estimate"
-        || result.preparedInput?.manifestHash !== inputHash(JSON.stringify(candidateInventory))) refuse("OM_STAGE_RECEIPT_REFUSED");
+        || result.preparedInput?.manifestHash !== inputHash(JSON.stringify(candidateInventory))
+        || !verifyResponsesReceipt(result.responses, result.preparedInput)) refuse("OM_STAGE_RECEIPT_REFUSED");
       const records: MemoryRecord[] = [];
       for (const record of draft.records) {
         const admitted = await policy.admitClassification({ manifest, proposed: record.proposedClassification });

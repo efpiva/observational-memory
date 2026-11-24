@@ -4,6 +4,9 @@ import { plainData, text } from "@efpiva/observational-memory/admission-wire";
 import { array } from "@efpiva/observational-memory/recording-wire";
 import { prepareStageArguments } from "./workers-schema.ts";
 import type { StageTool } from "@efpiva/observational-memory/stage-candidate";
+import { RESPONSES_PROFILE, verifyResponsesReceipt } from "./responses-evidence.ts";
+import type { ResponsesReceipt } from "./responses-evidence.ts";
+import { responsesContent, responsesDiagnostic, responsesToolId } from "./responses-content.ts";
 
 const invalid = (): never => { throw new Error("OM_UNSUPPORTED_INPUT"); };
 const integer = (v: unknown): number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : invalid();
@@ -35,33 +38,30 @@ export function nativeResultLimits(context: number) {
   const live = Math.min(Math.floor(context * 0.3) * 4, context < 100000 ? 16000 : context < 200000 ? 32000 : 64000);
   return { live, raw: Math.max(1024, context), history: Math.min(context * 4 * 0.5, 4 * live) };
 }
-export function projectedToolId(raw: string): string {
-  // Native/Kimi/OpenAI preservation variants are outside this selected profile.
-  if (/^(?:functions\.|toolu_|call_)/.test(raw)) invalid();
-  const id = raw.replace(/[^a-zA-Z0-9]/g, "").slice(0,40);
-  if (!id) invalid(); return id;
-}
+export const projectedToolId = responsesToolId;
 type Call = { ordinal: number; block: number; rawId: string; projectedId: string; name: string; args: string;
   invalidArgs: boolean; issued: boolean; delivered?: string; observed: boolean };
-type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; total: number; reasoningTokens?: number };
 function usage(value: unknown, context: number): Usage {
-  const u = inputFields(value, ["input","output","cacheRead","cacheWrite","totalTokens","usageReport","contextUsage"]);
+  const u = inputFields(value, ["input","output","cacheRead","cacheWrite","totalTokens","usageReport","contextUsage","reasoningTokens"]);
   available(u.usageReport); const c = inputFields(u.contextUsage, ["state","promptTokens","totalTokens"]); available(c);
   const input = integer(u.input), output = integer(u.output), cacheRead = integer(u.cacheRead), cacheWrite = integer(u.cacheWrite);
   const total = integer(u.totalTokens), prompt = integer(c.promptTokens);
   if (prompt !== input + cacheRead + cacheWrite || total !== prompt + output || integer(c.totalTokens) !== total
     || total > context || output > MAINTENANCE_INPUT_LIMITS.maxTokens) invalid();
-  return { input, output, cacheRead, cacheWrite, total };
+  const reasoningTokens = u.reasoningTokens === undefined ? undefined : integer(u.reasoningTokens);
+  if (reasoningTokens !== undefined && reasoningTokens > output) invalid();
+  return { input, output, cacheRead, cacheWrite, total, ...(reasoningTokens !== undefined ? { reasoningTokens } : {}) };
 }
 export type MaintenanceAccountingReceipt = ReturnType<ReturnType<typeof createMaintenanceInputLedger>["finish"]>;
 /** Invocation-local, retrospective acceptance. No host message mutation or persistence. */
 export function createMaintenanceInputLedger(input: { body: string; tools: readonly StageTool[]; maxTurns: number }) {
   const L = MAINTENANCE_INPUT_LIMITS;
   let initial: PreparedObservation | undefined, userPrompt: string | undefined;
-  let context = 0, provider = "", model = "", active: string | undefined, ended = 0, assistants = 0;
+  let context = 0, provider = "", model = "", active = false, awaitingAssistant = false, assistants = 0;
   let localBytes = 0, retainedBytes = 0, resultBytes = 0, resultWeight = 0, cumulativeWeight = 0, frames = 0;
   let initialBytes = 0, initialWeight = 0, lastWasTool = true;
-  const calls: Call[] = [], callIds = new Set<string>(), rawIds = new Set<string>(), projectedIds = new Set<string>();
+  const calls: Call[] = [], rawIds = new Set<string>(), projectedIds = new Set<string>();
   const observations: { kind: string; bytes: number; digest: string }[] = [], usages: Usage[] = [];
   function charge(kind: string, representation: string) {
     const bytes = Buffer.byteLength(representation);
@@ -101,24 +101,25 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
       if (context && (observed.provider !== provider || observed.model !== model)) invalid(); fit();
     },
     model(event: unknown, end: boolean) {
-      const e = inputFields(event, ["callId","provider","model","api","contextTokenBudget","outcome"]);
-      if (!initial || !userPrompt || e.api !== "openai-completions" || e.provider !== initial.provider || e.model !== initial.model) invalid();
+      // The shared collector owns API, pair identity and call counts. This ledger
+      // owns only message/delivery ordering and engineering framing charges.
+      const e = inputFields(event, ["provider","model","contextTokenBudget"]);
+      if (!initial || !userPrompt || e.provider !== initial.provider || e.model !== initial.model) invalid();
       const budget = integer(e.contextTokenBudget); if (!budget || (context && budget !== context)) invalid();
-      const id = text(e.callId,256);
       if (!context) { context = budget; provider = e.provider; model = e.model; }
       if (end) {
-        if (active !== id || e.outcome !== "completed") invalid(); active = undefined; ended++;
+        if (!active) invalid(); active = false; awaitingAssistant = true;
       } else {
-        if (active || ended !== assistants || callIds.has(id) || callIds.size >= input.maxTurns || calls.some(c => !c.observed)) invalid();
-        callIds.add(id); active = id; frames++;
+        if (active || awaitingAssistant || calls.some(c => !c.observed)) invalid();
+        active = true; frames++;
       }
-      fit(); charge(end ? "model-end" : "model-start", JSON.stringify({ id, provider, model, api: e.api, budget }));
+      fit();
     },
     message(event: unknown) {
       const message = inputFields(event,["message"]).message;
-      const m = inputFields(message,["role","content","api","provider","model","usage","stopReason","diagnostics","toolCallId","toolName","isError"]);
+      const m = inputFields(message,["role","content","api","provider","model","usage","stopReason","diagnostics","toolCallId","toolName","isError","endTurn","errorMessage"]);
       if (m.role === "user") {
-        if (userPrompt !== undefined || assistants || callIds.size) invalid();
+        if (userPrompt !== undefined || assistants || active || awaitingAssistant) invalid();
         const blocks = array(m.content,1); if (blocks.length !== 1) invalid();
         const b = plainData(blocks[0],["type","text"]); if (b.type !== "text") invalid();
         const prompt = text(b.text,2*1024*1024+128);
@@ -127,20 +128,17 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
       }
       if (!initial || !context || !userPrompt) invalid();
       if (m.role === "assistant") {
-        if (active || ended !== assistants + 1 || m.api !== "openai-completions" || m.provider !== provider || m.model !== model) invalid();
-        if (m.diagnostics !== undefined && array(m.diagnostics,0).length) invalid();
-        const blocks = array(m.content,128).map(v => {
-          const b = inputFields(v,["type"]);
-          if (b.type === "text") { const t = plainData(v,["type","text"]); return { type: "text", text: text(t.text,L.assistantBytes,false) }; }
-          if (b.type !== "toolCall") return invalid();
-          const t = plainData(v,["type","id","name","arguments"]);
-          return { type: "toolCall", id: text(t.id,1024), name: text(t.name,128), arguments: copy(t.arguments,L.assistantBytes) };
-        });
-        const representation = JSON.stringify(blocks), bytes = Buffer.byteLength(representation);
-        const observed = JSON.stringify({ content: blocks, usage: copy(m.usage,4096), stopReason: m.stopReason, api: m.api, provider, model });
-        if (Buffer.byteLength(observed) > L.assistantBytes || retainedBytes + bytes > L.retainedAssistantBytes) invalid();
-        const hasTools = blocks.some(b => b.type === "toolCall"); lastWasTool = hasTools;
+        if (active || !awaitingAssistant || assistants >= input.maxTurns || m.api !== "openai-responses" || m.provider !== provider || m.model !== model || m.errorMessage !== undefined) invalid();
+        const blocks = responsesContent(m.content,L.assistantBytes);
+        const hasTools = blocks.some(b => b.type === "toolCall");
         if (m.stopReason !== (hasTools ? "toolUse" : "stop")) invalid();
+        const diagnostics = [responsesDiagnostic(m.diagnostics, hasTools ? "toolUse" : "stop", m.endTurn)];
+        const retained = { content: blocks, usage: copy(m.usage,4096), stopReason: m.stopReason, api: m.api, provider, model, diagnostics,
+          ...(m.endTurn !== undefined ? { endTurn: m.endTurn } : {}) };
+        const representation = JSON.stringify(retained), bytes = Buffer.byteLength(representation);
+        const observed = representation;
+        if (Buffer.byteLength(observed) > L.assistantBytes || retainedBytes + bytes > L.retainedAssistantBytes) invalid();
+        lastWasTool = hasTools; awaitingAssistant = false;
         usages.push(usage(m.usage,context)); assistants++; retainedBytes += bytes;
         charge("assistant",observed); cumulativeWeight += nativeWeightedChars(representation); frames++; fit();
         for (const [block,b] of blocks.entries()) if (b.type === "toolCall") {
@@ -155,7 +153,7 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
         }
       } else if (m.role === "toolResult") {
         const id = text(m.toolCallId,1024), name = text(m.toolName,128);
-        const c = calls.find(c => (c.rawId === id || c.projectedId === id) && c.name === name);
+        const c = calls.find(c => c.rawId === id && c.name === name);
         if (!c || c.observed || c.delivered === undefined || (!c.invalidArgs && !c.issued)) return invalid();
         const blocks = array(m.content,1); if (blocks.length !== 1) invalid();
         const b = plainData(blocks[0],["type","text"]); if (b.type !== "text") invalid();
@@ -170,18 +168,26 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
     },
     deliver(rawId: string, name: string, value: string) { const c = find(rawId,name); if (!c.issued) invalid(); reserve(c,value); },
     fits: resultFits,
-    finish(native: unknown, prepared: PreparedInputReceipt) {
-      if (!initial || !context || active || !assistants || lastWasTool || ended !== assistants || callIds.size !== assistants || calls.some(c => !c.observed)) invalid();
+    finish(native: unknown, prepared: PreparedInputReceipt, responses: ResponsesReceipt) {
+      if (!initial || !context || active || awaitingAssistant || !assistants || lastWasTool || calls.some(c => !c.observed)
+        || !verifyResponsesReceipt(responses,prepared) || responses.calls !== assistants) invalid();
       if (prepared.budget.contextTokenBudget !== context || integer(prepared.budget.estimatedPromptTokens) + L.finalReserve + L.nextOutputReserve + L.framingTokens > context) invalid();
       const a = inputFields(inputFields(inputFields(native,["meta"]).meta,["agentMeta"]).agentMeta,["usage","assistantTurns"]);
       if (a.assistantTurns !== assistants) invalid();
-      const u = inputFields(a.usage,["usageReport","input","output","cacheRead","cacheWrite","total"]); available(u.usageReport);
+      const u = inputFields(a.usage,["usageReport","input","output","cacheRead","cacheWrite","total","reasoningTokens"]); available(u.usageReport);
       const totals: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-      for (const usage of usages) for (const key of Object.keys(totals) as (keyof Usage)[]) totals[key] += usage[key];
-      for (const key of Object.keys(totals) as (keyof Usage)[]) if (integer(u[key]) !== totals[key]) invalid();
+      for (const usage of usages) for (const key of ["input","output","cacheRead","cacheWrite","total"] as const) totals[key] += usage[key];
+      for (const key of ["input","output","cacheRead","cacheWrite","total"] as const) if (integer(u[key]) !== totals[key]) invalid();
+      // Reasoning is already part of output, never an additive priced bucket.
+      if (u.reasoningTokens !== undefined) {
+        if (usages.some(v => v.reasoningTokens === undefined)) invalid();
+        const reasoning = usages.reduce((sum,v) => sum + v.reasoningTokens!,0);
+        if (integer(u.reasoningTokens) !== reasoning || reasoning > totals.output) invalid();
+        totals.reasoningTokens = reasoning;
+      }
       fit();
-      return Object.freeze({ version: 1 as const, profile: "openclaw-2026.11.5-standard-http-strict40-v1" as const,
-        correspondence: "retained-content-profile-assumption" as const, contextTokenBudget: context, calls: assistants, toolCalls: calls.length,
+      return Object.freeze({ version: 1 as const, profile: RESPONSES_PROFILE,
+        correspondence: "retrospective-retained-responses-representation" as const, contextTokenBudget: context, calls: assistants, toolCalls: calls.length,
         initialBytes, initialWeightedChars: initialWeight, localBytes, retainedAssistantBytes: retainedBytes, toolResultBytes: resultBytes,
         toolResultWeightedChars: resultWeight, estimatedInputWithReserves: estimate(), framingTokensPerItem: L.framingTokens,
         nativeInitialEstimatedTokens: prepared.budget.estimatedPromptTokens, usage: Object.freeze(totals),

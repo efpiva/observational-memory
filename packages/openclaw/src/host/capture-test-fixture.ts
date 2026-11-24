@@ -50,7 +50,7 @@ export async function captureFixture() {
       agent: { resolveAgentDir() {}, resolveAgentWorkspaceDir() {}, runEmbeddedAgent() {}, session: {
         resolveStorePath(_store: unknown, params: any) { if (this !== api.runtime.agent.session || params.agentId !== "main") throw new Error("receiver or agent"); return legacyStore; },
         async getSessionEntryAsync(params: unknown) { if (this !== api.runtime.agent.session) throw new Error("receiver"); lookups.push(params); return { sessionId }; },
-      } }, modelConfig: { resolveDefaultModelForAgent() {}, resolveAllowedModelRef() {} }, modelAuth: { resolveApiKeyForProvider() {} },
+      } }, modelConfig: { resolveDefaultModelForAgent(params: any) { if (this !== api.runtime.modelConfig || params.cfg !== cfg || params.agentId !== "om-worker") throw new Error("receiver or worker"); return { provider: "synthetic", model: "synthetic" }; }, resolveAllowedModelRef() {} }, modelAuth: { resolveApiKeyForProvider() {} },
     } };
   const host: CaptureHost = { profileApi: api, currentConfig: api.runtime.config.current.bind(api.runtime.config),
     resolveStateDir: api.runtime.state.resolveStateDir.bind(api.runtime.state), resolveStorePath: api.runtime.agent.session.resolveStorePath.bind(api.runtime.agent.session),

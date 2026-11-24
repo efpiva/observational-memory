@@ -39,6 +39,7 @@ export async function setup(kind: "observation" | "reflection" = "observation",t
   let calls = 0;
   const runner = createNativeStageWorkers({ config: f.f.config,binding,signal: f.f.host.signal,environment: target,
     host: { profileApi: f.f.api,currentConfig: () => f.f.cfg,resolveAgentWorkspaceDir: () => f.f.root,
+      resolveDefaultModelForAgent: () => route,
       async runEmbeddedAgent(p) {
         calls++; assert.equal(p.streamParams?.maxTokens,1024); assert.equal(p.thinkLevel,"off"); assert.equal(p.reasoningLevel,"off");
         const tools = runner.toolFactory(p)!; assert.equal(tools.length,4);
@@ -48,14 +49,16 @@ export async function setup(kind: "observation" | "reflection" = "observation",t
         const c: Context = { p,tools,input: event,runner,turns: () => turns,
           turn(blocks,change) {
             p.onAssistantMessageStart(); const callId = `${p.runId}:model:${++turns}`;
-            const event = { runId: p.runId,sessionId: p.sessionId,sessionKey: p.sessionKey,callId,...route,api: "openai-completions",contextTokenBudget: 32768 };
+            const event = { runId: p.runId,sessionId: p.sessionId,sessionKey: p.sessionKey,callId,...route,api: "openai-responses",contextTokenBudget: 32768 };
             const modelContext = { ...p,modelProviderId: route.provider,modelId: route.model,contextTokenBudget: 32768 };
             runner.modelCallStarted(event,modelContext); runner.modelCallEnded({ ...event,outcome: "completed" },modelContext);
-            const message = { role: "assistant",content: blocks,...route,api: "openai-completions",usage: structuredClone(usage),stopReason: blocks.some((b: any) => b.type === "toolCall") ? "toolUse" : "stop" };
+            const stopReason = blocks.some((b: any) => b.type === "toolCall") ? "toolUse" : "stop";
+            const message = { role: "assistant",content: blocks,...route,api: "openai-responses",usage: structuredClone(usage),stopReason,
+              diagnostics: [{ type: "openai_responses_terminal", timestamp: 1, details: { eventType: "response.completed", stopReason, endTurn: "absent" } }] };
             change?.(message); runner.messageObserver({ message },{ agentId: p.agentId,sessionKey: p.sessionKey });
           },
           async call(name,args,options = {}) {
-            const id = `synthetic-tool-${++ids}`; c.turn([{ type: "text",text: "prose 雪㐀𠀀" },{ type: "toolCall",id,name,arguments: args }]);
+            const id = `call_synthetic-${++ids}|fc_synthetic-${ids}`; c.turn([{ type: "text",text: "prose 雪㐀𠀀" },{ type: "toolCall",id,name,arguments: args }]);
             const tool = tools.find(t => t.name === name)!; let value: string, isError = false;
             try { tool.prepareArguments(args); value = (await tool.execute(id,args)).content[0].text; }
             catch (e) { if ((e as Error).message !== "invalid_tool_arguments") throw e; value = "invalid_tool_arguments"; isError = true; }

@@ -19,7 +19,7 @@ import type { TelemetryObserver } from "./telemetry.ts";
 import { collector, decodeExport, exportedSpans } from "./telemetry-test-fixture.ts";
 import { createNativeStageWorkers } from "./workers.ts";
 import type { NativeStageResult } from "./workers.ts";
-import { clean } from "./stage-worker-test-fixture.ts";
+import { clean, responsesTurn } from "./stage-worker-test-fixture.ts";
 
 // Real API12 capture, grants, candidates, recorder, coordinator and SQLite effects.
 // Only host/model transport and its prepared-input reports are synthetic local fixtures.
@@ -53,15 +53,18 @@ async function fixture(options: {
   const requests: StageCandidateRequest[] = [], calls: Stage[] = [], prompts: string[] = [], diagnostics: StageDriverDiagnostic[] = [];
   const workers = createNativeStageWorkers({ config: f.config, signal: f.controller.signal, binding: native, environment: target,
     host: { profileApi: f.api, currentConfig: f.host.currentConfig, resolveAgentWorkspaceDir: () => "/synthetic/worker",
+      resolveDefaultModelForAgent: () => ({ provider: "synthetic", model: "synthetic" }),
       async runEmbeddedAgent(p) {
         const body = JSON.parse(p.prompt), stage: Stage = body.stage; calls.push(stage); prompts.push(p.prompt);
         const tools = workers.toolFactory(p); assert.ok(tools);
         const event = { runId: p.runId, sessionId: p.sessionId, provider: "synthetic", model: "synthetic", systemPrompt: p.extraSystemPrompt, prompt: p.prompt, historyMessages: [], imagesCount: 0, tools };
         workers.inputObserver(event, { agentId: p.agentId, sessionId: p.sessionId, sessionKey: p.sessionKey });
+        responsesTurn(p, workers, 1);
         await options.beforeModel?.(stage, result);
         const ids = stage === "observer" ? body.sourceMetadata.map((s: any) => s.sourceId) : body.observations.map((o: any) => o.id);
         await tools[1].execute("synthetic-record", { outcome: "complete", records: stage === "reflector" && options.emptyReflection ? []
           : [{ text: `Synthetic ${stage} evidence.`, importance: "high", proposedClassification: { state: "not_configured" }, [stage === "observer" ? "sourceEntryIds" : "supportingObservationIds"]: ids }] });
+        responsesTurn(p, workers, 2);
         return clean(p, event, tools);
       } } });
   const details: (StageWorkerRefusalDetail | undefined)[] = [];

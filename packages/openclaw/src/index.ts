@@ -92,7 +92,8 @@ export function registerCapturePlugin(apiValue: unknown, dependencies: Registrat
   const loadSdk = () => sdk ??= (dependencies.loadSdk ?? loadPublicSdk)();
   const workers = createNativeStageWorkers({ config: parsed.config, binding, signal: host.signal, environment: dependencies.environment,
     host: { profileApi: host.profileApi, currentConfig: host.currentConfig,
-      resolveAgentWorkspaceDir: agent.resolveAgentWorkspaceDir.bind(agent), runEmbeddedAgent: agent.runEmbeddedAgent.bind(agent) } });
+      resolveAgentWorkspaceDir: agent.resolveAgentWorkspaceDir.bind(agent), runEmbeddedAgent: agent.runEmbeddedAgent.bind(agent),
+      resolveDefaultModelForAgent: runtime.modelConfig.resolveDefaultModelForAgent.bind(runtime.modelConfig) } });
   const defaultDrive = createMemoryDriver({ extraction: createStageDriver({ binding, workers, diagnostic, telemetry }),
     maintenance: createMaintenancePass({ binding, workers, config: parsed.config, diagnostic, telemetry }), diagnostic });
   const drive = dependencies.createDrive
