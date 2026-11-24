@@ -60,6 +60,8 @@ export function registerCapturePlugin(apiValue: unknown, dependencies: Registrat
   const parsed = parseOmConfig(api.pluginConfig);
   if (parsed.status === "disabled") return;
   if (parsed.status !== "enabled" || !parsed.config.worker) return refuse();
+  // Replace only this guard when durable intake and the unified registered driver are ready.
+  if (parsed.config.backfill.enabled) throw new Error("OM_BACKFILL_NOT_READY");
   const worker = parsed.config.worker;
   const profile = selectHostProfile(api, worker, dependencies.environment);
   if (profile.status !== "selected") throw new Error(`OM_${profile.code.toUpperCase()}`);

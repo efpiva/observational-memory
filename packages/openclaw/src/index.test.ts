@@ -330,6 +330,60 @@ test("registration binds reset diagnostics to the host logger without exposing f
     const stopped = f.registrations.dispose?.(); recovery.release(); await stopped; await f.clean();
   }
 });
+test("live-only default and explicit false reach normal native initialization without a backfill path", async () => {
+  const f = await captureFixture();
+  try {
+    for (const backfill of [undefined, { enabled: false }]) {
+      f.api.pluginConfig.backfill = backfill;
+      const reached = Error("synthetic native-loader sentinel"), effects: string[] = [];
+      assert.throws(() => registerCapturePlugin(f.api, { environment: target,
+        createTelemetry(enabled) { assert.equal(enabled, false); effects.push("telemetry"); return {} as ReturnType<typeof createTelemetry>; },
+        loadBinding() { effects.push("native-loader"); throw reached; },
+        loadSdk() { assert.fail("SDK loading during registration"); },
+        createDrive() { assert.fail("drive construction after failed native initialization"); },
+      }), error => error === reached);
+      assert.deepEqual(effects, ["telemetry", "native-loader"]);
+      assert.deepEqual(f.registrations, {}); assert.deepEqual(f.lookups, []);
+      assert.deepEqual(await readdir(f.stateRoot), []);
+    }
+  } finally { await f.clean(); }
+});
+
+test("backfill opt-in refuses before any profile/host/native/registration effects or drive override", () => {
+  const effects: string[] = [];
+  const api = new Proxy({ id: "observational-memory", pluginConfig: {
+    enabled: true, worker: { agentId: "om-worker", sourceAgentIds: ["main"] }, backfill: { enabled: true },
+  } }, { get(target, key) {
+    if (key === "id" || key === "pluginConfig") return target[key];
+    effects.push(String(key)); throw Error("unexpected host access");
+  } });
+  const dependencies = new Proxy({ createDrive() { assert.fail("drive override bypassed backfill readiness"); } }, {
+    get(_target, key) { effects.push(`dependency:${String(key)}`); throw Error("unexpected dependency access"); },
+  });
+  for (const register of [() => definition.register(api), () => registerCapturePlugin(api),
+    () => registerCapturePlugin(api, dependencies)]) {
+    assert.throws(register, /^Error: OM_BACKFILL_NOT_READY$/);
+    assert.deepEqual(effects, []);
+  }
+});
+
+test("disabled nested backfill opt-in is inert while invalid config still refuses before host effects", () => {
+  const effects: string[] = [];
+  function api(pluginConfig: unknown) {
+    return new Proxy({ id: "observational-memory", pluginConfig }, { get(target, key) {
+      if (key === "id" || key === "pluginConfig") return target[key];
+      effects.push(String(key)); throw Error("unexpected host access");
+    } });
+  }
+  for (const input of [undefined, { backfill: { enabled: true } }, { enabled: undefined, backfill: { enabled: true } },
+    { enabled: false, backfill: { enabled: true } }]) assert.equal(definition.register(api(input)), undefined);
+  for (const input of [{ enabled: false, backfill: { enabled: "true" } }, { enabled: false, backfill: { enabled: null } },
+    { enabled: true, backfill: { enabled: true } }, { enabled: false, backfill: { enabled: true, unexpected: "private detail" } }]) {
+    assert.throws(() => definition.register(api(input)), /^Error: OM_CAPTURE_REFUSED$/);
+  }
+  assert.deepEqual(effects, []);
+});
+
 test("disabled and unsupported registration has no native loading or registration effects", async () => {
   const f = await captureFixture();
   try {

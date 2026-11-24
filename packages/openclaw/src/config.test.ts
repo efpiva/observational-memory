@@ -22,7 +22,7 @@ test("disabled by default; enablement requires explicit dedicated delegation, no
     const config = valid(input, "disabled");
     assert.equal(config.worker, null);
     assert.equal(config.embeddings, null);
-    assert.deepEqual(config.backfill, { eligibility: "retained_history_acceptance_unknown", lookbackDays: null });
+    assert.deepEqual(config.backfill, { enabled: false, eligibility: "retained_history_acceptance_unknown", lookbackDays: null });
     assert.deepEqual(config.observer, { model: null, instructions: "", batchMaxTokens: 12000 });
     assert.deepEqual(config.reflector, { model: null, instructions: "" });
     assert.deepEqual(config.observationMaintenance, config.reflector);
@@ -85,6 +85,27 @@ test("delegation IDs must be native-style, bounded, distinct and dedicated", () 
     refused({ worker: { ...worker(), sourceAgentIds } });
   }
   valid({ enabled: true, worker: { agentId: "x".repeat(64), sourceAgentIds: Array.from({ length: 128 }, (_, n) => `source-${n}`) } });
+});
+
+test("backfill enablement is strictly opt-in with identical default/false normalized fingerprints", () => {
+  const base = { enabled: true, worker: worker() }, defaults = valid(base);
+  for (const backfill of [undefined, {}, { enabled: undefined }, { enabled: false }]) {
+    const config = valid({ ...base, backfill });
+    assert.deepEqual(config, defaults);
+    assert.equal(JSON.stringify(config), JSON.stringify(defaults));
+    assert.equal(config.backfill.enabled, false);
+  }
+  const config = valid({ ...base, backfill: { enabled: true, eligibility: "retained_history_acceptance_unknown", lookbackDays: 0.25 } });
+  assert.deepEqual(config.backfill, { enabled: true, eligibility: "retained_history_acceptance_unknown", lookbackDays: 0.25 });
+  assert.notEqual(JSON.stringify(config), JSON.stringify(defaults));
+  assert.ok(Object.isFrozen(config.backfill));
+  assert.equal(valid({ backfill: { enabled: true } }, "disabled").backfill.enabled, true);
+  assert.equal(valid({ enabled: false, backfill: { enabled: true } }, "disabled").worker, null);
+  refused({ enabled: true, backfill: { enabled: true } }); // Parent enablement still requires dedicated delegation.
+  for (const enabled of [null, "true", "false", 0, 1, {}, [], () => true]) refused({ backfill: { enabled } });
+  let calls = 0;
+  refused({ backfill: Object.defineProperty({}, "enabled", { enumerable: true, get() { calls++; return true; } }) });
+  assert.equal(calls, 0);
 });
 
 test("backfill is explicit acceptance-unknown policy with nullable safe lookback arithmetic", () => {
@@ -179,6 +200,7 @@ test("UTF8 field bounds and 128KiB supplied JSON size bound include escaping", (
 test("exported schema declares closed structure, defaults and explicit embedding profile", () => {
   assert.equal(omConfigSchema.additionalProperties, false);
   assert.equal(omConfigSchema.properties.enabled.default, false);
+  assert.deepEqual(omConfigSchema.properties.backfill.properties.enabled, { type: "boolean", default: false });
   assert.equal(omConfigSchema.properties.work.properties.maxWorkers.default, 4);
   assert.equal(omConfigSchema.properties.worker.properties.sourceAgentIds.maxItems, 128);
   const embeddingSchema = omConfigSchema.properties.embeddings.anyOf[1];
