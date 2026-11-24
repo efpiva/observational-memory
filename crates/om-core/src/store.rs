@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 mod history;
 pub use history::*;
 mod inspection;
@@ -33,7 +33,9 @@ pub use membership::maintenance_proposal_digest;
 pub(crate) use membership::{memory_snapshot_digest, validate_action, validate_proposal};
 mod progress;
 pub(crate) use progress::valid_position;
+mod owner;
 mod runtime;
+pub use owner::MemoryOwnerBinding;
 mod window_memory;
 pub use discovery::*;
 pub use progress::*;
@@ -794,7 +796,29 @@ CREATE TABLE scopes (
     managed_locator TEXT REFERENCES managed_sessions(locator),
     revision INTEGER NOT NULL CHECK(revision >= 0),
     processing_start INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processing_start)='integer' AND processing_start >= 0),
-    processed_through INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processed_through)='integer' AND processed_through >= processing_start)
+    processed_through INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processed_through)='integer' AND processed_through >= processing_start),
+    UNIQUE(identity,managed_locator)
+) WITHOUT ROWID;
+-- One exact managed owner, with immutable owner-local windows. The deferred
+-- pointer permits owner/window creation and deletion in the existing transaction.
+CREATE TABLE memory_owners (
+    locator TEXT PRIMARY KEY NOT NULL REFERENCES managed_sessions(locator),
+    persistence_singleton INTEGER NOT NULL CHECK(persistence_singleton=1) REFERENCES persistence_identity(singleton),
+    identity TEXT UNIQUE NOT NULL CHECK(typeof(identity)='text' AND length(CAST(identity AS BLOB))<=16384),
+    active_window INTEGER NOT NULL CHECK(typeof(active_window)='integer' AND active_window>0),
+    FOREIGN KEY(locator,active_window) REFERENCES memory_windows(locator,id) DEFERRABLE INITIALLY DEFERRED
+) WITHOUT ROWID;
+CREATE TABLE memory_windows (
+    locator TEXT NOT NULL REFERENCES memory_owners(locator),
+    id INTEGER NOT NULL CHECK(typeof(id)='integer' AND id>0),
+    PRIMARY KEY(locator,id)
+) WITHOUT ROWID;
+CREATE TRIGGER memory_windows_immutable BEFORE UPDATE ON memory_windows
+BEGIN SELECT RAISE(ABORT,'immutable memory window'); END;
+CREATE TABLE managed_source_owners (
+    scope TEXT PRIMARY KEY NOT NULL,
+    locator TEXT NOT NULL REFERENCES memory_owners(locator),
+    FOREIGN KEY(scope,locator) REFERENCES scopes(identity,managed_locator)
 ) WITHOUT ROWID;
 -- Historical intake is isolated from ordinary records and accepted progress.
 CREATE TABLE historical_imports (

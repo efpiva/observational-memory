@@ -926,7 +926,7 @@ fn schema_twelve_is_refused_without_mutating_existing_state() {
     drop(c);
     let path = dir.path().join("memory.sqlite");
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
     assert!(matches!(
         MemoryStore::acquire(&path, &locator(), None),
         Err(StoreError::UnsupportedSchema { version: 12 })
@@ -1857,18 +1857,18 @@ fn header_continuations_and_restarts_keep_the_saved_cut() {
 }
 
 #[test]
-fn schema_fourteen_is_refused_without_mutation_and_fifteen_reopens() {
+fn schema_fourteen_is_refused_without_mutation_and_current_reopens() {
     let (dir, s) = fixture();
     let scope = s.scope().clone();
     let path = dir.path().join("memory.sqlite");
     drop(s);
     let s = MemoryStore::open_managed(&path, scope.clone()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
     assert_eq!(
         db(&dir)
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        15
+        16
     );
     drop(s);
     db(&dir).pragma_update(None, "user_version", 14).unwrap();

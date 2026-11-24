@@ -345,7 +345,7 @@ impl MemoryStore {
                 return Err(StoreError::RetiredScope);
             }
             *phase = Some(AcquireSqlPhase::SessionInsert);
-            tx.execute("INSERT INTO managed_sessions(locator,lineage_id,epoch,retired) VALUES (?1,lower(hex(randomblob(16))),lower(hex(randomblob(16))),0) ON CONFLICT(locator) DO NOTHING", [&key])?;
+            let new_session = tx.execute("INSERT INTO managed_sessions(locator,lineage_id,epoch,retired) VALUES (?1,lower(hex(randomblob(16))),lower(hex(randomblob(16))),0) ON CONFLICT(locator) DO NOTHING", [&key])? == 1;
             *phase = Some(AcquireSqlPhase::SessionRead);
             let (lineage_id, plugin_scope_epoch): (String, String) = tx.query_row(
                 "SELECT lineage_id,epoch FROM managed_sessions WHERE locator=?1",
@@ -366,6 +366,12 @@ impl MemoryStore {
             let scope_key = scope_key(&scope)?;
             *phase = Some(AcquireSqlPhase::ScopeCheck);
             check_scope(&tx, &scope, true)?;
+            if new_session {
+                *phase = Some(AcquireSqlPhase::WindowInitialize);
+                super::owner::initialize(&tx, &scope, &key)?;
+            } else {
+                super::owner::read_session_binding(&tx, &scope)?;
+            }
             *phase = Some(AcquireSqlPhase::ScopeInsert);
             let inserted = tx.execute("INSERT INTO scopes(identity,revision,managed_locator) VALUES (?1,0,?2) ON CONFLICT(identity) DO NOTHING", params![scope_key,key])?;
             *phase = Some(AcquireSqlPhase::ScopeCheck);
@@ -380,6 +386,9 @@ impl MemoryStore {
             if inserted == 1 {
                 *phase = Some(AcquireSqlPhase::WindowInitialize);
                 super::progress::initialize_window(&tx, &scope_key, 0)?;
+                super::owner::associate(&tx, &scope, &scope_key, &key)?;
+            } else {
+                super::owner::read_binding(&tx, &scope, &scope_key)?;
             }
             *phase = Some(AcquireSqlPhase::AcquireCommit);
             tx.commit()?;
@@ -421,7 +430,11 @@ impl MemoryStore {
             return Ok(LocatorReset::NotFound);
         }
         // Validate the retirement flag without changing it, including tombstones.
-        locator_retired(&tx, &key)?;
+        if locator_retired(&tx, &key)? {
+            // Preserve the existing reset vocabulary without reviving a tombstone.
+            tx.commit()?;
+            return Ok(LocatorReset::Reset);
+        }
         let windows = {
             let mut statement = tx.prepare("SELECT identity,processing_start,coalesce((SELECT max(recorded_revision) FROM admission_targets WHERE scope=scopes.identity AND capture_format IS NOT NULL AND messages_json IS NOT NULL),0) FROM scopes WHERE managed_locator=?1")?;
             let values = statement
@@ -435,7 +448,11 @@ impl MemoryStore {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             values
         };
+        let owner_scope: ScopeIdentity =
+            decode(&windows.first().ok_or(StoreError::InvalidStoredData)?.0)?;
         for (scope, old, new) in windows {
+            let identity: ScopeIdentity = decode(&scope)?;
+            super::owner::read_binding(&tx, &identity, &scope)?;
             if old < 0 || new < old {
                 return Err(StoreError::InvalidStoredData);
             }
@@ -445,6 +462,7 @@ impl MemoryStore {
                 super::progress::initialize_window(&tx, &scope, new as u64)?;
             }
         }
+        super::owner::advance(&tx, &owner_scope)?;
         tx.execute("UPDATE scopes SET processing_start=coalesce((SELECT max(recorded_revision) FROM admission_targets WHERE scope=scopes.identity AND capture_format IS NOT NULL AND messages_json IS NOT NULL),0), processed_through=coalesce((SELECT max(recorded_revision) FROM admission_targets WHERE scope=scopes.identity AND capture_format IS NOT NULL AND messages_json IS NOT NULL),0) WHERE managed_locator=?1", [&key])?;
         tx.commit()?;
         Ok(LocatorReset::Reset)
@@ -541,6 +559,7 @@ impl MemoryStore {
         if !present {
             return Err(StoreError::ScopeNotFound);
         }
+        super::owner::read_binding(&tx, &scope, &scope_key)?;
         tx.commit()?;
         Ok(Self {
             connection,
@@ -762,7 +781,7 @@ fn existing_acquire_domain(
     if bound {
         return database_identity(c, locator).map(Some);
     }
-    let managed: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM managed_sessions) OR EXISTS(SELECT 1 FROM scopes WHERE managed_locator IS NOT NULL)", [], |r| r.get(0))?;
+    let managed: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM managed_sessions) OR EXISTS(SELECT 1 FROM scopes WHERE managed_locator IS NOT NULL) OR EXISTS(SELECT 1 FROM memory_owners) OR EXISTS(SELECT 1 FROM memory_windows) OR EXISTS(SELECT 1 FROM managed_source_owners)", [], |r| r.get(0))?;
     if managed {
         return Err(StoreError::InvalidStoredData);
     }
@@ -816,7 +835,7 @@ fn read_acquired_scope(
             .optional()?;
         let Some((lineage_id, plugin_scope_epoch)) = session else {
             let associated: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM scopes WHERE managed_locator=?1)",
+                "SELECT EXISTS(SELECT 1 FROM scopes WHERE managed_locator=?1) OR EXISTS(SELECT 1 FROM memory_owners WHERE locator=?1) OR EXISTS(SELECT 1 FROM memory_windows WHERE locator=?1) OR EXISTS(SELECT 1 FROM managed_source_owners WHERE locator=?1)",
                 [locator_key],
                 |r| r.get(0),
             )?;
@@ -842,6 +861,7 @@ fn read_acquired_scope(
         let key = scope_key(&scope)?;
         *phase = Some(AcquireSqlPhase::ScopeCheck);
         check_scope(&tx, &scope, true)?;
+        super::owner::read_session_binding(&tx, &scope)?;
         let association: Option<Option<String>> = tx
             .query_row(
                 "SELECT managed_locator FROM scopes WHERE identity=?1",
@@ -850,8 +870,21 @@ fn read_acquired_scope(
             )
             .optional()?;
         match association {
-            None => Ok(None),
-            Some(Some(value)) if value == locator_key => Ok(Some((scope, key))),
+            None => {
+                let orphan: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM managed_source_owners WHERE scope=?1)",
+                    [&key],
+                    |r| r.get(0),
+                )?;
+                if orphan {
+                    return Err(StoreError::InvalidStoredData);
+                }
+                Ok(None)
+            }
+            Some(Some(value)) if value == locator_key => {
+                super::owner::read_binding(&tx, &scope, &key)?;
+                Ok(Some((scope, key)))
+            }
             _ => Err(StoreError::InvalidStoredData),
         }
     })()?;
@@ -922,7 +955,10 @@ fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
     ] {
         c.execute(&format!("DELETE FROM {table} WHERE scope IN (SELECT identity FROM scopes WHERE managed_locator=?1)"), [key])?;
     }
+    c.execute("DELETE FROM managed_source_owners WHERE locator=?1", [key])?;
     c.execute("DELETE FROM scopes WHERE managed_locator=?1", [key])?;
+    c.execute("DELETE FROM memory_windows WHERE locator=?1", [key])?;
+    c.execute("DELETE FROM memory_owners WHERE locator=?1", [key])?;
     Ok(())
 }
 
