@@ -1,4 +1,126 @@
+#[path = "fixtures/terminal.rs"]
+mod terminal;
 use om_core::{admission::*, records::*, store::*};
+
+#[test]
+fn task_1b_historical_event_terminal_immutable_bounds_exact_bytes_and_no_body_metadata() {
+    let (dir, mut s) = fixture();
+    let e = entries();
+    let d = sealed(&mut s, "terminal-import", &e);
+    // Deliberately no accepted captures: ordinal is never an accepted revision.
+    let h0 = s
+        .read_historical_source_headers(&d, 1, 1, MAX_HISTORICAL_PAGE_BYTES)
+        .unwrap()
+        .headers
+        .remove(0);
+    let r = TerminalSourceReference {
+        scope: s.scope().clone(),
+        source: h0.source,
+        origin: TerminalSourceOrigin::HistoricalEvent {
+            import_id: d.import_id.clone(),
+            snapshot_digest: d.snapshot_digest.clone(),
+            ordinal: 1,
+        },
+    };
+    let owner = s.read_memory_owner_binding().unwrap().owner;
+    let path = dir.path().join("memory.sqlite");
+    let before = std::fs::read(&path).unwrap();
+    let h = terminal::exact(&s, &r, &e[1].raw_json);
+    terminal::isolation(&s, &h);
+    for i in 0..3 {
+        let mut bad = h.clone();
+        if let TerminalSourceOrigin::HistoricalEvent {
+            import_id,
+            snapshot_digest,
+            ordinal,
+        } = &mut bad.reference.origin
+        {
+            match i {
+                0 => import_id.push('x'),
+                1 => *snapshot_digest = "0".repeat(64),
+                _ => *ordinal = 2,
+            }
+        }
+        let metadata =
+            s.read_terminal_source_header(&owner, &bad.reference, MAX_TERMINAL_HEADER_BYTES);
+        let body = s.read_terminal_source_bound(&owner, &bad, MAX_BOUND_TERMINAL_BYTES);
+        if i == 0 {
+            assert_eq!(metadata.unwrap(), None);
+            assert_eq!(body.unwrap(), None);
+        } else {
+            assert_eq!(metadata.unwrap_err(), StoreError::ReadBindingMismatch);
+            assert_eq!(body.unwrap_err(), StoreError::ReadBindingMismatch);
+        }
+    }
+    let mut bad = h.clone();
+    if let TerminalSourceContainer::HistoricalEvent { descriptor, .. } = &mut bad.container {
+        descriptor.source_format.push('x');
+    }
+    assert_eq!(
+        s.read_terminal_source_bound(&owner, &bad, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    db(&dir)
+        .execute("UPDATE historical_imports SET sealed=0", [])
+        .unwrap();
+    let unsealed = std::fs::read(&path).unwrap();
+    assert_eq!(
+        s.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES),
+        Err(StoreError::Validation(ValidationError::InvalidSource))
+    );
+    assert_eq!(
+        s.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::Validation(ValidationError::InvalidSource))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), unsealed);
+    db(&dir)
+        .execute("UPDATE historical_imports SET sealed=1", [])
+        .unwrap();
+    let other = MemoryStore::acquire(&path, &locator(), Some("other-generation".into())).unwrap();
+    terminal::refuses(&other, &owner, &h);
+    MemoryStore::reset_locator(&path, &locator()).unwrap();
+    let ro = MemoryStore::open_managed_read_only(&path, s.scope().clone()).unwrap();
+    assert_eq!(terminal::exact(&ro, &r, &e[1].raw_json), h);
+    // Neither memory/progress payloads nor neighboring events are dependencies.
+    db(&dir).execute_batch("UPDATE historical_records SET payload='invalid'; UPDATE historical_entries SET raw_json='{}' WHERE ordinal!=1").unwrap();
+    assert_eq!(terminal::exact(&ro, &r, &e[1].raw_json), h);
+    db(&dir)
+        .execute(
+            "UPDATE historical_entries SET raw_json=?1 WHERE ordinal=1",
+            ["x".repeat(e[1].raw_json.len())],
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        ro.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES)
+            .unwrap(),
+        Some(h.clone())
+    );
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::InvalidStoredData)
+    );
+    let mut stale = h.clone();
+    if let TerminalSourceContainer::HistoricalEvent { header, .. } = &mut stale.container {
+        header.encoded_bytes += 1;
+    }
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &stale, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    s.retire().unwrap();
+    assert_eq!(
+        ro.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+}
+
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -966,7 +1088,9 @@ fn unmanaged_and_missing_exact_scope_cannot_access_intake() {
         .read_sealed_historical_entries(&d, 0, 16, MAX_HISTORICAL_PAGE_BYTES)
         .is_err());
     db(&dir)
-        .execute_batch("DELETE FROM stage_progress; DELETE FROM scopes;")
+        .execute_batch(
+            "DELETE FROM managed_source_owners; DELETE FROM stage_progress; DELETE FROM scopes;",
+        )
         .unwrap();
     assert_eq!(
         s.read_historical_import_status("import"),

@@ -1,4 +1,163 @@
+#[path = "fixtures/terminal.rs"]
+mod terminal;
 use om_core::{records::*, source_json::PathPart, source_prepare::SourceFields, store::*};
+
+#[test]
+fn task_1b_fragment_terminal_rematches_stored_plan_and_renders_only_selected_evidence() {
+    let (dir, mut s, d, input) = fixture(0);
+    // Existing worker installs metadata for all three fragments, but only the
+    // first is examined. Looking up the second must not turn it into a witness.
+    s.commit_historical_observer_fragment("install", &input, &[])
+        .unwrap();
+    let index = 1;
+    let f = &input.plan.fragments[index];
+    let r = TerminalSourceReference {
+        scope: s.scope().clone(),
+        source: SourceReference {
+            entry_id: f.fragment_id.clone(),
+            content_digest: f.body_digest.clone(),
+            parent_entry_id: None,
+            sequence: None,
+            timestamp: input.entry.source.timestamp.clone(),
+        },
+        origin: TerminalSourceOrigin::HistoricalFragment {
+            import_id: d.import_id.clone(),
+            snapshot_digest: d.snapshot_digest.clone(),
+            ordinal: 0,
+            manifest_digest: input.plan.manifest_digest.clone(),
+            fragment_index: index,
+        },
+    };
+    let selection = SourceFields {
+        source_id: input.entry.source.entry_id.clone(),
+        captured_json: input.entry.raw_json.clone(),
+        object_paths: vec![vec![]],
+        value_paths: vec![vec![PathPart::Key("text".into())]],
+        excluded_paths: vec![],
+    };
+    let expected = render_historical_fragment(
+        &d,
+        &input.entry,
+        &selection,
+        HISTORICAL_FRAGMENT_SELECTION_PROFILE,
+        &[],
+        &input.plan,
+        index,
+    )
+    .unwrap()
+    .body;
+    let owner = s.read_memory_owner_binding().unwrap().owner;
+    let before = durable(&dir);
+    let h = terminal::exact(&s, &r, &expected);
+    terminal::isolation(&s, &h);
+    for i in 0..5 {
+        let mut bad = h.clone();
+        if let TerminalSourceOrigin::HistoricalFragment {
+            import_id,
+            snapshot_digest,
+            ordinal,
+            manifest_digest,
+            fragment_index,
+        } = &mut bad.reference.origin
+        {
+            match i {
+                0 => import_id.push('x'),
+                1 => *snapshot_digest = "0".repeat(64),
+                2 => *ordinal = 1,
+                3 => *manifest_digest = "0".repeat(64),
+                _ => *fragment_index = 0,
+            }
+        }
+        if i == 0 || i == 2 {
+            assert_eq!(
+                s.read_terminal_source_header(&owner, &bad.reference, MAX_TERMINAL_HEADER_BYTES)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                s.read_terminal_source_bound(&owner, &bad, MAX_BOUND_TERMINAL_BYTES)
+                    .unwrap(),
+                None
+            );
+        } else {
+            terminal::refuses(&s, &owner, &bad);
+        }
+    }
+    let mut bad = h.clone();
+    if let TerminalSourceContainer::HistoricalFragment { plan, .. } = &mut bad.container {
+        plan.manifest.fields[0].path = vec![PathPart::Key("other".into())];
+    }
+    assert_eq!(
+        s.read_terminal_source_bound(&owner, &bad, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    let mut event = h.clone();
+    event.reference.origin = TerminalSourceOrigin::HistoricalEvent {
+        import_id: d.import_id.clone(),
+        snapshot_digest: d.snapshot_digest.clone(),
+        ordinal: 0,
+    };
+    terminal::refuses(&s, &owner, &event);
+    assert_eq!(durable(&dir), before);
+    let path = dir.path().join("memory.sqlite");
+    let other = MemoryStore::acquire(&path, &locator(), Some("other-generation".into())).unwrap();
+    terminal::refuses(&other, &owner, &h);
+    MemoryStore::reset_locator(&path, &locator()).unwrap();
+    let ro = MemoryStore::open_managed_read_only(&path, s.scope().clone()).unwrap();
+    assert_eq!(terminal::exact(&ro, &r, &expected), h);
+    // Corrupt parent bytes without changing its header. Metadata remains usable,
+    // while rendering independently verifies the separately authorized parent.
+    db(&dir)
+        .execute(
+            "UPDATE historical_entries SET raw_json=?1 WHERE ordinal=0",
+            ["x".repeat(input.entry.raw_json.len())],
+        )
+        .unwrap();
+    let before = durable(&dir);
+    assert_eq!(
+        ro.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES)
+            .unwrap(),
+        Some(h.clone())
+    );
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::InvalidStoredData)
+    );
+    let mut stale = h.clone();
+    if let TerminalSourceContainer::HistoricalFragment { plan, .. } = &mut stale.container {
+        plan.manifest.fields[0].path = vec![PathPart::Key("other".into())];
+    }
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &stale, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(durable(&dir), before);
+    // Corrupt stored correspondence is not blessed by the supplied valid plan.
+    db(&dir)
+        .execute(
+            "UPDATE historical_fragments SET body_digest=?1 WHERE fragment_index=1",
+            ["0".repeat(64)],
+        )
+        .unwrap();
+    assert_eq!(
+        ro.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES),
+        Err(StoreError::InvalidStoredData)
+    );
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::InvalidStoredData)
+    );
+    s.retire().unwrap();
+    assert_eq!(
+        ro.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+}
+
 use rusqlite::{types::Value, Connection};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;

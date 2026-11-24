@@ -14,7 +14,10 @@ pub struct HistoricalFragmentObserverInput {
 }
 protected_debug!(HistoricalFragmentObserverInput);
 
-fn source(plan: &HistoricalFragmentPlan, index: usize) -> Result<SourceReference> {
+pub(in crate::store::history) fn source(
+    plan: &HistoricalFragmentPlan,
+    index: usize,
+) -> Result<SourceReference> {
     let f = plan.fragments.get(index).ok_or(StoreError::InvalidCursor)?;
     Ok(SourceReference {
         entry_id: f.fragment_id.clone(),
@@ -198,7 +201,7 @@ fn prepare(input: &HistoricalFragmentObserverInput) -> Result<(String, SourceRef
     )?;
     Ok((payload, source(&input.plan, input.fragment_index)?))
 }
-fn read_plan(
+pub(in crate::store::history) fn read_plan(
     c: &Connection,
     key: &str,
     d: &HistoricalImportDescriptor,

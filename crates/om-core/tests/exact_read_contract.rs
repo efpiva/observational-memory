@@ -1,4 +1,165 @@
+#[path = "fixtures/terminal.rs"]
+mod terminal;
 use om_core::{admission::*, records::*, store::*};
+
+#[test]
+fn task_1b_accepted_terminal_exact_owner_scope_container_archive_and_retirement() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("memory.sqlite");
+    let mut s = MemoryStore::acquire(&path, &locator(), None).unwrap();
+    let selected = r#"{ "role":"assistant", "content":"selected\u0061", "extra": null }"#;
+    capture_messages(
+        &mut s,
+        &format!(r#"[{{"role":"user","content":"protected capture"}}, {selected}]"#),
+    );
+    let input = s
+        .prepare_observer(0, MAX_STAGE_INPUT_BYTES)
+        .unwrap()
+        .unwrap();
+    let binding = input.messages[1].binding.clone();
+    s.commit_observer(
+        "seed",
+        &input,
+        &[MemoryRecord {
+            derivation: Derivation::Observation {
+                sources: vec![binding.source.clone()],
+            },
+            ..observation("terminal-observation")
+        }],
+    )
+    .unwrap();
+    let r = TerminalSourceReference {
+        scope: s.scope().clone(),
+        source: binding.source,
+        origin: TerminalSourceOrigin::Accepted {
+            delivery: binding.origin,
+        },
+    };
+    let old_header = s
+        .read_source_header(&r.source.entry_id, None, MAX_SOURCE_HEADER_BYTES)
+        .unwrap();
+    assert_eq!(
+        s.read_source_bound(
+            old_header.header.as_ref().unwrap(),
+            old_header.upper_revision,
+            MAX_BOUND_SOURCE_BYTES
+        )
+        .unwrap()
+        .unwrap()
+        .raw_json,
+        selected
+    );
+    let owner = s.read_memory_owner_binding().unwrap().owner;
+    let before = bytes(&d);
+    let h = terminal::exact(&s, &r, selected);
+    terminal::isolation(&s, &h);
+    for i in 0..4 {
+        let mut bad = h.clone();
+        if let TerminalSourceOrigin::Accepted {
+            delivery:
+                AcceptedOrigin::AcceptedDelivery {
+                    advancement_id,
+                    captured_revision,
+                    message_index,
+                    message_digest,
+                },
+        } = &mut bad.reference.origin
+        {
+            match i {
+                0 => advancement_id.push('x'),
+                1 => *captured_revision += 1,
+                2 => *message_index += 1,
+                _ => *message_digest = "0".repeat(64),
+            }
+        }
+        terminal::refuses(&s, &owner, &bad);
+    }
+    let mut bad = h.clone();
+    if let TerminalSourceContainer::Accepted { header } = &mut bad.container {
+        header.target.owner.engine_id.push('x');
+    }
+    assert_eq!(
+        s.read_terminal_source_bound(&owner, &bad, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(bytes(&d), before);
+    // Both calls must reverify the actual stored owner and SOURCE association,
+    // not derive an owner from the locator or trust the earlier header.
+    let identity: String = db(&d)
+        .query_row("SELECT identity FROM memory_owners", [], |r| r.get(0))
+        .unwrap();
+    let mut forged = owner.clone();
+    forged.session_id.push_str("-forged");
+    db(&d)
+        .execute(
+            "UPDATE memory_owners SET identity=?1",
+            [serde_json::to_string(&forged).unwrap()],
+        )
+        .unwrap();
+    for expected in [&owner, &forged] {
+        terminal::refuses(&s, expected, &h);
+    }
+    db(&d)
+        .execute("UPDATE memory_owners SET identity=?1", [identity])
+        .unwrap();
+    let association: (String, String) = db(&d)
+        .query_row("SELECT scope,locator FROM managed_source_owners", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    db(&d)
+        .execute("DELETE FROM managed_source_owners", [])
+        .unwrap();
+    terminal::refuses(&s, &owner, &h);
+    db(&d)
+        .execute(
+            "INSERT INTO managed_source_owners(scope,locator) VALUES (?1,?2)",
+            params![association.0, association.1],
+        )
+        .unwrap();
+    let other = MemoryStore::acquire(&path, &locator(), Some("other-generation".into())).unwrap();
+    assert_eq!(other.read_memory_owner_binding().unwrap().owner, owner);
+    terminal::refuses(&other, &owner, &h); // Same owner is not a SOURCE handle.
+    let unowned = MemoryStore::open(&path, s.scope().clone()).unwrap();
+    terminal::refuses(&unowned, &owner, &h);
+    MemoryStore::reset_locator(&path, &locator()).unwrap();
+    let ro = MemoryStore::open_managed_read_only(&path, s.scope().clone()).unwrap();
+    let before = bytes(&d);
+    assert_eq!(terminal::exact(&ro, &r, selected), h);
+    assert_eq!(bytes(&d), before);
+    // Metadata does not read capture or record bodies. Corruption in the OTHER
+    // message must still fail the independently verified containing capture.
+    corrupt(&d, "UPDATE records SET payload='invalid'; UPDATE admission_targets SET messages_json=replace(messages_json,'protected','CORRUPTED')");
+    let before = bytes(&d);
+    assert_eq!(
+        ro.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES)
+            .unwrap(),
+        Some(h.clone())
+    );
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::InvalidStoredData)
+    );
+    let mut stale = h.clone();
+    if let TerminalSourceContainer::Accepted { header } = &mut stale.container {
+        header.target.owner.engine_id.push('x');
+    }
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &stale, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(bytes(&d), before);
+    s.retire().unwrap();
+    assert_eq!(
+        ro.read_terminal_source_header(&owner, &r, MAX_TERMINAL_HEADER_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+    assert_eq!(
+        ro.read_terminal_source_bound(&owner, &h, MAX_BOUND_TERMINAL_BYTES),
+        Err(StoreError::RetiredScope)
+    );
+}
+
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -589,6 +750,9 @@ fn locator() -> NativeSessionLocator {
     }
 }
 fn capture(s: &mut MemoryStore) {
+    capture_messages(s, "[{\"role\":\"user\",\"content\":\"protected capture\"}]");
+}
+fn capture_messages(s: &mut MemoryStore, messages: &str) {
     let scope = s.scope();
     let anchor = AdmissionAnchor {
         agent_id: scope.agent_id.clone(),
@@ -602,7 +766,6 @@ fn capture(s: &mut MemoryStore) {
         message_position: None,
         idempotency_key: None,
     };
-    let messages = "[{\"role\":\"user\",\"content\":\"protected capture\"}]";
     let mut hash = Sha256::new();
     hash.update(b"om-delivered-messages-json-v1\0");
     hash.update(messages.as_bytes());

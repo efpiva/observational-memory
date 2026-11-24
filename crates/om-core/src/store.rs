@@ -24,6 +24,8 @@ pub use projection::{projection_request_digest, validate_projection_request};
 mod index;
 mod source_read;
 pub use source_read::*;
+mod terminal_source;
+pub use terminal_source::*;
 mod exact_read;
 pub use exact_read::*;
 pub(crate) use exact_read::{encoded_size, validate_header};

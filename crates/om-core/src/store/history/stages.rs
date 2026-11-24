@@ -1,7 +1,7 @@
 //! Import-only stage persistence. These checkpoints confer no worker authority.
 use super::*;
 #[path = "fragment_stages.rs"]
-mod fragment_stages;
+pub(super) mod fragment_stages;
 pub use fragment_stages::HistoricalFragmentObserverInput;
 
 fn eligible_observer_revision(

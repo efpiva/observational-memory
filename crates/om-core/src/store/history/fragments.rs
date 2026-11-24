@@ -11,7 +11,7 @@ pub const HISTORICAL_FRAGMENT_SELECTION_PROFILE: &str = "openclaw-2026.11.5/hist
 pub const MAX_HISTORICAL_FRAGMENT_BODY_BYTES: usize = 65_536;
 const MAX_CONTEXT_BYTES: usize = 8192;
 pub(super) const MAX_PARTS: usize = 4096;
-pub(super) const MAX_FRAGMENTS: usize = 1024;
+pub(in crate::store) const MAX_FRAGMENTS: usize = 1024;
 pub(super) const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const GUIDANCE: &str = "These are portions of one historical event, not proof the entire event was examined. Adjacent portions may carry qualifications. Repeated context is not additional coverage; string slices are not original complete values.";
 

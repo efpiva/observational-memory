@@ -68,62 +68,71 @@ impl MemoryStore {
     ) -> Result<HistoricalEntryPage> {
         self.require_managed()?;
         validate_descriptor(descriptor, &self.scope)?;
-        page_limits(headers.len(), max_bytes)?;
-        if encode(&headers)?.len() > 512 * 1024 {
-            return Err(invalid(ValidationError::RequestTooLarge));
-        }
-        let start = headers[0].ordinal;
-        let end = start
-            .checked_add(headers.len() as u64)
-            .filter(|end| *end <= descriptor.expected_event_count)
-            .ok_or(StoreError::ReadBindingMismatch)?;
-        let mut bytes = 0usize;
-        for (i, header) in headers.iter().enumerate() {
-            if header.ordinal != start + i as u64 {
-                return Err(StoreError::ReadBindingMismatch);
-            }
-            bytes = bytes
-                .checked_add(header.encoded_bytes)
-                .filter(|bytes| *bytes <= max_bytes)
-                .ok_or_else(|| invalid(ValidationError::RequestTooLarge))?;
-        }
         let tx = self.connection.unchecked_transaction()?;
         check_scope(&tx, &self.scope, &self.scope_key)?;
-        require_sealed(&tx, &self.scope_key, descriptor, &self.scope)?;
-        {
-            let mut statement = tx.prepare(&format!(
-                "{HEADER_SELECT} WHERE scope=?1 AND import_id=?2 AND ordinal=?3"
-            ))?;
-            for supplied in headers {
-                let mut rows = statement.query(params![
-                    self.scope_key,
-                    descriptor.import_id,
-                    supplied.ordinal as i64
-                ])?;
-                let row = rows.next()?.ok_or(StoreError::ReadBindingMismatch)?;
-                if header_row(row, descriptor)? != *supplied {
-                    return Err(StoreError::ReadBindingMismatch);
-                }
-            }
-        }
-        let mut entries = Vec::with_capacity(headers.len());
-        for header in headers {
-            let entry = read_entry(&tx, &self.scope_key, descriptor, header.ordinal)?;
-            if source_header(&entry) != *header {
-                return Err(StoreError::InvalidStoredData);
-            }
-            entries.push(entry);
-        }
+        let result = read_bound(&tx, &self.scope_key, descriptor, headers, max_bytes)?;
         tx.commit()?;
-        Ok(HistoricalEntryPage {
-            descriptor: descriptor.clone(),
-            entries,
-            next_ordinal: end,
-        })
+        Ok(result)
     }
 }
 
-fn require_sealed(
+/// Reusable exact header rematch and bounded body read in the caller's snapshot.
+pub(super) fn read_bound(
+    c: &Connection,
+    key: &str,
+    descriptor: &HistoricalImportDescriptor,
+    headers: &[HistoricalSourceHeader],
+    max_bytes: usize,
+) -> Result<HistoricalEntryPage> {
+    page_limits(headers.len(), max_bytes)?;
+    if encode(&headers)?.len() > 512 * 1024 {
+        return Err(invalid(ValidationError::RequestTooLarge));
+    }
+    let start = headers[0].ordinal;
+    let end = start
+        .checked_add(headers.len() as u64)
+        .filter(|end| *end <= descriptor.expected_event_count)
+        .ok_or(StoreError::ReadBindingMismatch)?;
+    let mut bytes = 0usize;
+    for (i, header) in headers.iter().enumerate() {
+        if header.ordinal != start + i as u64 {
+            return Err(StoreError::ReadBindingMismatch);
+        }
+        bytes = bytes
+            .checked_add(header.encoded_bytes)
+            .filter(|bytes| *bytes <= max_bytes)
+            .ok_or_else(|| invalid(ValidationError::RequestTooLarge))?;
+    }
+    require_sealed(c, key, descriptor, &descriptor.scope)?;
+    {
+        let mut statement = c.prepare(&format!(
+            "{HEADER_SELECT} WHERE scope=?1 AND import_id=?2 AND ordinal=?3"
+        ))?;
+        for supplied in headers {
+            let mut rows =
+                statement.query(params![key, descriptor.import_id, supplied.ordinal as i64])?;
+            let row = rows.next()?.ok_or(StoreError::ReadBindingMismatch)?;
+            if header_row(row, descriptor)? != *supplied {
+                return Err(StoreError::ReadBindingMismatch);
+            }
+        }
+    }
+    let mut entries = Vec::with_capacity(headers.len());
+    for header in headers {
+        let entry = read_entry(c, key, descriptor, header.ordinal)?;
+        if source_header(&entry) != *header {
+            return Err(StoreError::InvalidStoredData);
+        }
+        entries.push(entry);
+    }
+    Ok(HistoricalEntryPage {
+        descriptor: descriptor.clone(),
+        entries,
+        next_ordinal: end,
+    })
+}
+
+pub(super) fn require_sealed(
     c: &Connection,
     key: &str,
     d: &HistoricalImportDescriptor,
