@@ -17,11 +17,11 @@ export function gate() {
   const promise = new Promise<void>(resolve => { release = resolve; });
   return { promise, release };
 }
-export async function captureFixture() {
+export async function captureFixture(backfill?: { enabled: boolean; lookbackDays?: number | null }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "om-accepted-capture-")));
   const stateRoot = join(root, "state"), nativeStore = join(root, "openclaw-agent.sqlite"), legacyStore = join(root, "sessions.json");
   await mkdir(stateRoot, { mode: 0o700 }); await writeFile(nativeStore, "synthetic host path identity, not a native transcript", { mode: 0o600 });
-  const pluginConfig = { enabled: true, worker: { agentId: "om-worker", sourceAgentIds: ["main"] } };
+  const pluginConfig = { enabled: true, worker: { agentId: "om-worker", sourceAgentIds: ["main"] }, ...(backfill ? { backfill } : {}) };
   const cfg: any = { plugins: { entries: { "observational-memory": { enabled: true, config: pluginConfig } } },
     tools: { toolSearch: false }, agents: { entries: { main: {}, "om-worker": { contextInjection: "never" } } } };
   const parsed = parseOmConfig(pluginConfig); if (parsed.status !== "enabled") throw new Error("fixture config");
