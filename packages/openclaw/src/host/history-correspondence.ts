@@ -6,7 +6,7 @@ import type { CapturedTurn, RuntimeScope } from "@efpiva/observational-memory/ru
 import { historicalEntry, historicalDescriptor } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalDescriptor } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalEntryPage, HistoricalInputEntry } from "@efpiva/observational-memory/runtime-store";
-import type { EvidenceTimestamp } from "@efpiva/observational-memory/recording-wire";
+import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 import { HISTORICAL_RETAINED_SOURCE_FORMAT, supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
 import { decodeSourceEvent, MAX_CAPTURED_EVENT_BYTES, SOURCE_EVENT_PROFILE } from "./source-event.ts";
 
@@ -210,21 +210,6 @@ export type InitialHistorySnapshotResult = { readonly status: "prepared"; readon
   readonly descriptor: HistoricalDescriptor; readonly chunks: readonly HistoricalAppendChunk[] }
   | { readonly status: "refused"; readonly code: HistoryCorrespondenceCode };
 
-function sourceTimestamp(value: unknown): EvidenceTimestamp {
-  let millis: number | undefined;
-  if (typeof value === "number" && Number.isSafeInteger(value)) millis = value;
-  else if (typeof value === "string") {
-    // UTC calendar spelling only, with at most millisecond precision. Round-trip
-    // validation rejects rolled-over dates rather than guessing another source time.
-    const iso = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
-    if (iso) {
-      const parsed = Date.parse(value);
-      if (Number.isFinite(parsed) && new Date(parsed).toISOString() === `${iso[1]}.${(iso[2] ?? "").padEnd(3, "0")}Z`) millis = parsed;
-    }
-  }
-  return Object.freeze(millis === undefined ? { kind: "unknown" } : { kind: "unix_millis", value: String(millis) });
-}
-
 /** Pure post-read capture, not native acquisition or resource qualification. Captures
  * canonical public-reader JSON, not original file byte spelling. Nothing is returned
  * until the entire inventory, including the suffix, validates. Prepared protected data
@@ -242,7 +227,7 @@ export function prepareInitialHistorySnapshot(request: InitialHistorySnapshotReq
       // traversal, never from a second serialization of the mutable reader object.
       const raw = object(JSON.parse(rawJson));
       const native = Object.freeze({ entryId: raw.id as string,
-        parentEntryId: raw.type === "session" ? null : raw.parentId as string | null, timestamp: sourceTimestamp(raw.timestamp) });
+        parentEntryId: raw.type === "session" ? null : raw.parentId as string | null, timestamp: historicalSourceTimestamp(raw.timestamp) });
       const bytes = Buffer.byteLength(rawJson);
       let group = groups.at(-1);
       if (!group || group.entries.length === 16 || groupBytes + bytes > 2 * 1024 * 1024) {

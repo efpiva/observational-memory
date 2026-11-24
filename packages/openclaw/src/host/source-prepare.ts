@@ -1,15 +1,17 @@
 import type { NativeBinding } from "@efpiva/observational-memory/bridge";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
-import { array } from "@efpiva/observational-memory/recording-wire";
+import { array, timestamp } from "@efpiva/observational-memory/recording-wire";
+import type { RecorderSource } from "@efpiva/observational-memory/recording-wire";
 import type { JsonCode, JsonPath } from "@efpiva/observational-memory/source-json";
 import type { ExcludedPaths, SourceFields } from "@efpiva/observational-memory/source-prepare";
 import { ACCEPTED_MESSAGE_PROFILE, normalizeAcceptedMessage, normalizeSourceContent } from "./source-content.ts";
 import type { AcceptedMessageEnvelope, SourceContentResult } from "./source-content.ts";
-import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
+import { decodeSourceEvent, SOURCE_EVENT_PROFILE } from "./source-event.ts";
+import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 import { historicalMetadata } from "./historical-metadata.ts";
 import { historicalAuxiliary } from "./historical-auxiliary.ts";
 import { HISTORICAL_ASSISTANT_CONTAINERS, historicalOuterMetadata } from "./historical-delivery.ts";
-import { supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
+import { HISTORICAL_RETAINED_SOURCE_FORMAT, supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
 export { HISTORICAL_RETAINED_SOURCE_FORMAT } from "./historical-source-profile.ts";
 import { historicalDescriptor, historicalEntry, historicalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalDescriptor, HistoricalEntry, HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
@@ -190,6 +192,64 @@ export async function selectHistoricalEntryFields(binding: PreparationBinding, r
     if (!supportedHistoricalSourceFormat(descriptor.sourceFormat)) return refuse("INVALID_REQUEST");
     return await selectHistoricalEntries(binding, descriptor, [historicalEntry(r.entry, descriptor)]);
   } catch { return refuse("INVALID_REQUEST"); }
+}
+/** Proposed source-bound omission only. Not a stored disposition, examination,
+ * checkpoint, selector authority or model grant. Contains no captured body. */
+export type InstalledHistoricalSelectionResult = SourceSelectionResult | Readonly<{
+  status: "proposed_exclusion"; ordinal: string; source: RecorderSource;
+  reason: "generated_summary" | "before_lookback";
+}>;
+/** Installed retained-events profile only. The caller supplies one already-authorized
+ * entry and an explicit frozen absolute cutoff (signed i64 decimal milliseconds),
+ * or null for no lookback. No clock/config reads or processing/persistence effects. */
+export async function selectInstalledHistoricalEntryFields(binding: PreparationBinding, request: {
+  readonly scope: RuntimeScope; readonly descriptor: HistoricalDescriptor; readonly entry: HistoricalEntry;
+  readonly cutoffUnixMillis: string | null;
+}): Promise<InstalledHistoricalSelectionResult> {
+  let scope: RuntimeScope, descriptor: HistoricalDescriptor, capture: HistoricalEntry, cutoff: string | null;
+  try {
+    const r = plainData(request, ["scope", "descriptor", "entry", "cutoffUnixMillis"]);
+    scope = runtimeScope(r.scope);
+    descriptor = historicalDescriptor(r.descriptor, scope);
+    if (descriptor.sourceFormat !== HISTORICAL_RETAINED_SOURCE_FORMAT) return refuse("INVALID_REQUEST");
+    capture = historicalEntry(r.entry, descriptor);
+    const parsedCutoff = r.cutoffUnixMillis === null ? null : timestamp({ kind: "unix_millis", value: r.cutoffUnixMillis });
+    if (parsedCutoff !== null && parsedCutoff.kind !== "unix_millis") return refuse("INVALID_REQUEST");
+    cutoff = parsedCutoff === null ? null : parsedCutoff.value;
+  } catch { return refuse("INVALID_REQUEST"); }
+  try {
+    // Inspect original root bytes before interpreting markers or native/time assertions.
+    const checked = await binding.inspectJson({ capturedJson: capture.rawJson, objectPaths: [[]], valuePaths: [] });
+    if (checked.status !== "ok") return refuse(checked.code);
+    const raw = JSON.parse(capture.rawJson) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return refuse("UNRESOLVED_SOURCE");
+    const outerTime = historicalSourceTimestamp(raw.timestamp);
+    if (raw.id !== capture.native.entryId
+      || (raw.type === "session" ? capture.native.parentEntryId !== null || raw.id !== scope.sessionId : raw.parentId !== capture.native.parentEntryId)
+      || JSON.stringify(outerTime) !== JSON.stringify(capture.native.timestamp)) return refuse("UNRESOLVED_SOURCE");
+    const excluded = (reason: "generated_summary" | "before_lookback"): InstalledHistoricalSelectionResult =>
+      Object.freeze({ status: "proposed_exclusion", ordinal: capture.ordinal, source: capture.source, reason });
+    if (raw.type === "compaction" || raw.type === "branch_summary") {
+      // Do not infer this from prose, a category assertion, or a displayed notice.
+      // The pinned decoder plus closed envelope rejects navigation/side appends.
+      const decoded = decodeSourceEvent(SOURCE_EVENT_PROFILE, capture.rawJson);
+      if (decoded.status !== "decoded" || decoded.envelope.category !== "generated_summary") return refuse("UNRESOLVED_SOURCE");
+      const fields = raw.type === "compaction" ? ["firstKeptEntryId", "tokensBefore"] : ["fromId"];
+      try {
+        plainData(raw, ["type", "id", "parentId", "timestamp", "summary", "details", "fromHook", ...fields], ["timestamp", "details", "fromHook"]);
+        for (const key of ["id", ...(raw.parentId === null ? [] : ["parentId"]), raw.type === "compaction" ? "firstKeptEntryId" : "fromId"]) text(raw[key], 1024);
+        text(raw.summary, MAX_BYTES, false);
+      } catch { return refuse("UNRESOLVED_SOURCE"); }
+      if (Object.hasOwn(raw, "fromHook") && typeof raw.fromHook !== "boolean") return refuse("UNRESOLVED_SOURCE");
+      return excluded("generated_summary");
+    }
+    // Unsupported content/metadata/navigation must refuse even when apparently old.
+    // Reuse the exact existing field accounting, including nested duplicate checks.
+    const selection = await selectHistoricalEntries(binding, descriptor, [capture]);
+    if (selection.status !== "selected_fields") return selection;
+    return cutoff !== null && outerTime.kind === "unix_millis" && BigInt(outerTime.value) < BigInt(cutoff)
+      ? excluded("before_lookback") : selection;
+  } catch (code) { return selectionFailure(code); }
 }
 async function selectHistoricalEntries(binding: PreparationBinding, descriptor: HistoricalDescriptor, entries: readonly HistoricalEntry[]): Promise<SourceSelectionResult> {
   try {
