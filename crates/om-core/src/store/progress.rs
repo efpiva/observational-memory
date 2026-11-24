@@ -8,6 +8,8 @@ pub const MAX_STAGE_INPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REFLECTOR_INPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_REFLECTOR_RECORDS: usize = 64;
 const MAX_PROGRESS_BYTES: usize = MAX_APPEND_ENCODED_BYTES;
+pub(super) mod installed;
+pub use installed::InstalledObserverPreparation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +173,7 @@ impl MemoryStore {
         input_bytes(max_bytes, MAX_STAGE_INPUT_BYTES)?;
         let tx = self.connection.unchecked_transaction()?;
         runtime::check_scope(&tx, &self.scope, true)?;
+        installed::require_legacy(&tx, &self.scope, &self.scope_key)?;
         let progress = read_progress(&tx, &self.scope_key, window, Stage::Observer)?;
         let result = observer_input(&tx, &self.scope_key, &self.scope, &progress, max_bytes)?;
         tx.commit()?;
@@ -206,6 +209,24 @@ impl MemoryStore {
         input: &ObserverInput,
         records: &[MemoryRecord],
     ) -> Result<StageCommitResult> {
+        self.commit_observer_to(None, batch_id, input, records)
+    }
+    pub fn commit_installed_observer(
+        &mut self,
+        expected: &MemoryOwnerBinding,
+        batch_id: &str,
+        input: &ObserverInput,
+        records: &[MemoryRecord],
+    ) -> Result<StageCommitResult> {
+        self.commit_observer_to(Some(expected), batch_id, input, records)
+    }
+    fn commit_observer_to(
+        &mut self,
+        expected: Option<&MemoryOwnerBinding>,
+        batch_id: &str,
+        input: &ObserverInput,
+        records: &[MemoryRecord],
+    ) -> Result<StageCommitResult> {
         self.require_managed()?;
         validate_batch(batch_id, records)?;
         input_bytes(input.max_bytes, MAX_STAGE_INPUT_BYTES)?;
@@ -218,6 +239,20 @@ impl MemoryStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         runtime::check_scope(&tx, &self.scope, true)?;
+        // Resolve the exact active route before even duplicate reconciliation.
+        let route = match expected {
+            Some(expected) => Some(installed::route(
+                &tx,
+                &self.scope,
+                &self.scope_key,
+                expected,
+                input.processing_start,
+            )?),
+            None => {
+                installed::require_legacy(&tx, &self.scope, &self.scope_key)?;
+                None
+            }
+        };
         let progress = read_progress(
             &tx,
             &self.scope_key,
@@ -228,6 +263,9 @@ impl MemoryStore {
             return Ok(saved);
         }
         stage_revision(&progress, input.expected_stage_revision)?;
+        if let Some(link) = &route {
+            installed::ready(&tx, &self.scope, &self.scope_key, expected.unwrap(), link)?;
+        }
         let current = observer_input(
             &tx,
             &self.scope_key,
@@ -238,6 +276,10 @@ impl MemoryStore {
         if current.as_ref() != Some(input) {
             return Err(StoreError::InvalidCursor);
         }
+        if let Some(link) = &route {
+            installed::check_first(&progress, input, link)?;
+        }
+        let verified = VerifiedAccepted(current.as_ref().ok_or(StoreError::InvalidCursor)?);
         let mut positions = Vec::with_capacity(records.len());
         for record in records {
             let Derivation::Observation { sources } = &record.derivation else {
@@ -259,26 +301,35 @@ impl MemoryStore {
         }
         let actual = revision(&tx, &self.scope_key)?;
         let next = next_revision(actual)?;
-        insert_records(&tx, &self.scope_key, next, records)?;
-        for record in records {
-            let Derivation::Observation { sources } = &record.derivation else {
-                unreachable!()
-            };
-            for source in sources {
-                let message = current
-                    .as_ref()
-                    .and_then(|i| i.messages.iter().find(|m| m.binding.source == *source))
-                    .ok_or(StoreError::InvalidStoredData)?;
-                insert_accepted_binding(&tx, &self.scope_key, &message.binding)?;
+        if let Some(link) = &route {
+            installed::publish(
+                &tx,
+                &self.scope_key,
+                link,
+                &progress,
+                next,
+                records,
+                &positions,
+                &verified,
+            )?;
+        } else {
+            insert_records(&tx, &self.scope_key, next, records)?;
+            for record in records {
+                let Derivation::Observation { sources } = &record.derivation else {
+                    unreachable!()
+                };
+                for source in sources {
+                    verified.ground(&tx, &self.scope_key, source)?;
+                }
             }
+            save_positions(
+                &tx,
+                &self.scope_key,
+                input.processing_start,
+                records,
+                &positions,
+            )?;
         }
-        save_positions(
-            &tx,
-            &self.scope_key,
-            input.processing_start,
-            records,
-            &positions,
-        )?;
         let cursor = StageCursor::Observer {
             captured_revision: input.captured_revision,
         };
@@ -439,6 +490,49 @@ impl MemoryStore {
         let result = read_position(&tx, &self.scope_key, id)?;
         tx.commit()?;
         Ok(result)
+    }
+}
+
+/// Constructed only after transaction-local accepted input reconstruction.
+/// The graph can reuse this exact binding without reparsing a capture per edge.
+pub(super) struct VerifiedAccepted<'a>(&'a ObserverInput);
+impl VerifiedAccepted<'_> {
+    fn reference(&self, source: &SourceReference) -> Result<TerminalSourceReference> {
+        let m = self
+            .0
+            .messages
+            .iter()
+            .find(|m| m.binding.source == *source)
+            .ok_or_else(|| invalid(ValidationError::InvalidSource))?;
+        Ok(TerminalSourceReference {
+            scope: self.0.scope.clone(),
+            source: m.binding.source.clone(),
+            origin: TerminalSourceOrigin::Accepted {
+                delivery: m.binding.origin.clone(),
+            },
+        })
+    }
+    fn ground(&self, c: &Connection, key: &str, source: &SourceReference) -> Result<()> {
+        if scope_key(&self.0.scope)? != key {
+            return Err(StoreError::ReadBindingMismatch);
+        }
+        let m = self
+            .0
+            .messages
+            .iter()
+            .find(|m| m.binding.source == *source)
+            .ok_or_else(|| invalid(ValidationError::InvalidSource))?;
+        insert_accepted_binding(c, key, &m.binding)
+    }
+    pub(super) fn ground_terminal(
+        &self,
+        c: &Connection,
+        r: &TerminalSourceReference,
+    ) -> Result<()> {
+        if self.reference(&r.source)? != *r {
+            return Err(StoreError::ReadBindingMismatch);
+        }
+        self.ground(c, &scope_key(&r.scope)?, &r.source)
     }
 }
 
@@ -760,12 +854,23 @@ pub(super) fn validate_saved_progress(
         return Err(StoreError::InvalidStoredData);
     }
     let rev = revision as i64;
+    let destination = if stage == Stage::Observer {
+        installed::destination(c, key, window)?
+    } else {
+        None
+    };
     match (&cursor, stage) {
         (StageCursor::Observer { captured_revision }, Stage::Observer)
             if *captured_revision >= window && *captured_revision <= actual =>
         {
             if *captured_revision != 0 {
-                let found: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM admission_targets WHERE scope=?1 AND recorded_revision=?2 AND capture_format IS NOT NULL AND messages_json IS NOT NULL)",params![key,*captured_revision as i64],|r|r.get(0))?;
+                let found: bool = if let Some(b) = &destination {
+                    // The immutable saved boundary already proves capture completeness.
+                    // Do not hydrate or even select protected body columns on reopen.
+                    *captured_revision == b.recorded_revision
+                } else {
+                    c.query_row("SELECT EXISTS(SELECT 1 FROM admission_targets WHERE scope=?1 AND recorded_revision=?2 AND capture_format IS NOT NULL AND messages_json IS NOT NULL)",params![key,*captured_revision as i64],|r|r.get(0))?
+                };
                 if !found {
                     return Err(StoreError::InvalidStoredData);
                 }
@@ -812,10 +917,16 @@ pub(super) fn validate_saved_progress(
         {
             return Err(StoreError::InvalidStoredData);
         }
-        for (ordinal, id) in saved.record_ids.iter().enumerate() {
-            let found: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM records r JOIN record_positions p ON p.scope=r.scope AND p.id=r.id WHERE r.scope=?1 AND r.id=?2 AND r.created_revision=?3 AND r.append_ordinal=?4 AND r.kind=?5 AND p.processing_start=?6 AND p.origin=?7)", params![key,id,saved.scope_revision as i64,ordinal as i64,kind_code(match stage { Stage::Observer => RecordKind::Observation, Stage::Reflector => RecordKind::Reflection }),window as i64,stage.name()], |r| r.get(0))?;
-            if !found {
-                return Err(StoreError::InvalidStoredData);
+        // Destination validation is separate from the legacy position contract.
+        // Never accept a lookup in either namespace as a fallback.
+        if destination.is_some() {
+            installed::validate_outputs(c, key, &saved, revision)?;
+        } else {
+            for (ordinal, id) in saved.record_ids.iter().enumerate() {
+                let found: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM records r JOIN record_positions p ON p.scope=r.scope AND p.id=r.id WHERE r.scope=?1 AND r.id=?2 AND r.created_revision=?3 AND r.append_ordinal=?4 AND r.kind=?5 AND p.processing_start=?6 AND p.origin=?7)", params![key,id,saved.scope_revision as i64,ordinal as i64,kind_code(match stage { Stage::Observer => RecordKind::Observation, Stage::Reflector => RecordKind::Reflection }),window as i64,stage.name()], |r| r.get(0))?;
+                if !found {
+                    return Err(StoreError::InvalidStoredData);
+                }
             }
         }
     }
@@ -877,6 +988,14 @@ fn persisted_source_position(
     key: &str,
     source: &SourceReference,
 ) -> Result<SourcePosition> {
+    persisted_source_position_in(c, key, source, None)
+}
+fn persisted_source_position_in(
+    c: &Connection,
+    key: &str,
+    source: &SourceReference,
+    boundary: Option<&BackfillBoundary>,
+) -> Result<SourcePosition> {
     let (reference, origin): (String, String) = c.query_row("SELECT CASE WHEN length(CAST(s.binding AS BLOB))<=16384 THEN s.binding END, CASE WHEN length(CAST(b.origin AS BLOB))<=16384 THEN b.origin END FROM sources s JOIN source_bindings b ON b.scope=s.scope AND b.id=s.id WHERE s.scope=?1 AND s.id=?2", params![key,source.entry_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(StoreError::InvalidStoredData)?;
     if decode::<SourceReference>(&reference)? != *source {
         return Err(StoreError::InvalidStoredData);
@@ -898,7 +1017,13 @@ fn persisted_source_position(
     {
         return Err(StoreError::InvalidStoredData);
     }
-    let found: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM admission_targets WHERE scope=?1 AND advancement_id=?2 AND recorded_revision=?3 AND capture_format IS NOT NULL AND messages_json IS NOT NULL)",params![key,advancement_id,captured_revision as i64],|r|r.get(0))?;
+    let found: bool = if let Some(b) = boundary {
+        scope_key(&b.capture_scope)? == key
+            && b.target.advancement_id == advancement_id
+            && b.recorded_revision == captured_revision
+    } else {
+        c.query_row("SELECT EXISTS(SELECT 1 FROM admission_targets WHERE scope=?1 AND advancement_id=?2 AND recorded_revision=?3 AND capture_format IS NOT NULL AND messages_json IS NOT NULL)",params![key,advancement_id,captured_revision as i64],|r|r.get(0))?
+    };
     if !found {
         return Err(StoreError::InvalidStoredData);
     }

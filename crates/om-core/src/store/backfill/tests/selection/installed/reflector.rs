@@ -526,12 +526,13 @@ fn prepare_accepted_original(f: &mut Fixture, id: &str) -> TerminalSourceReferen
     f.historical
         .capture_turn(&t, CAPTURE_FORMAT, "[{}]")
         .unwrap();
-    let input = f
-        .historical
-        .prepare_observer(0, MAX_STAGE_INPUT_BYTES)
-        .unwrap()
-        .unwrap();
-    let b = &input.messages[0].binding;
+    // A direct graph-consumer fixture, not permission to use the reserved live
+    // Observer route. Keep its independent exact-source grounding exercised.
+    let capture = runtime::captured_exact(&f.historical.connection, &f.historical.scope_key,
+        &f.historical.scope, id, f.historical.revision().unwrap()).unwrap().unwrap();
+    let messages: Vec<&serde_json::value::RawValue> = serde_json::from_str(&capture.messages_json).unwrap();
+    let message = progress::accepted_message(&f.historical.scope, &capture, 0, messages[0]).unwrap();
+    let b = &message.binding;
     TerminalSourceReference {
         scope: f.historical.scope.clone(),
         source: b.source.clone(),

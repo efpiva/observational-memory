@@ -1,6 +1,7 @@
 use super::*;
 use crate::{source_json::PathPart, source_prepare::SourceFields};
 mod reflector;
+mod accepted;
 
 fn install(f: &mut Fixture) {
     f.bind().unwrap();

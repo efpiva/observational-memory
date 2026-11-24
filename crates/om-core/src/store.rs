@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 mod history;
 pub use history::*;
 mod inspection;
@@ -1113,6 +1113,28 @@ CREATE TABLE historical_owner_outputs (
 ) WITHOUT ROWID;
 CREATE TRIGGER historical_owner_output_immutable BEFORE UPDATE ON historical_owner_outputs
 BEGIN SELECT RAISE(ABORT,'immutable historical output'); END;
+-- Accepted output metadata, not a second source cursor or a payload copy.
+CREATE TABLE accepted_owner_outputs (
+    scope TEXT NOT NULL,
+    processing_start INTEGER NOT NULL CHECK(processing_start=0),
+    observer_revision INTEGER NOT NULL CHECK(observer_revision=1),
+    source_revision INTEGER NOT NULL CHECK(typeof(source_revision)='integer' AND source_revision>captured_revision),
+    captured_revision INTEGER NOT NULL CHECK(typeof(captured_revision)='integer' AND captured_revision>0),
+    append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal>=0 AND append_ordinal<64),
+    owner_locator TEXT NOT NULL, window INTEGER NOT NULL CHECK(window=1),
+    graph_scope TEXT NOT NULL CHECK(graph_scope='owner:'||owner_locator), id TEXT NOT NULL,
+    graph_revision INTEGER NOT NULL CHECK(typeof(graph_revision)='integer' AND graph_revision>0),
+    bounds TEXT NOT NULL CHECK(typeof(bounds)='text' AND length(CAST(bounds AS BLOB))<=1024),
+    encoded_bytes INTEGER NOT NULL CHECK(typeof(encoded_bytes)='integer' AND encoded_bytes>0 AND encoded_bytes<=524288),
+    PRIMARY KEY(scope,processing_start,observer_revision,append_ordinal),
+    UNIQUE(graph_scope,id),
+    FOREIGN KEY(scope,owner_locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(owner_locator,window) REFERENCES backfill_boundaries(locator,window),
+    FOREIGN KEY(scope,captured_revision) REFERENCES admission_targets(scope,recorded_revision),
+    FOREIGN KEY(graph_scope,id,owner_locator,window,graph_revision,append_ordinal) REFERENCES records(scope,id,owner_locator,birth_window,created_revision,append_ordinal)
+) WITHOUT ROWID;
+CREATE TRIGGER accepted_owner_output_immutable BEFORE UPDATE ON accepted_owner_outputs
+BEGIN SELECT RAISE(ABORT,'immutable accepted output'); END;
 -- One common Reflector checkpoint per exact stored owner and birth window.
 CREATE TABLE owner_reflector_progress (
     locator TEXT NOT NULL, window INTEGER NOT NULL,

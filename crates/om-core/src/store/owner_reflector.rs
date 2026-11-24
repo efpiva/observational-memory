@@ -179,15 +179,23 @@ fn source_cut(
         observer_revision: p.revision,
     }))
 }
-/// Validate a historical publication using installed mappings and source stage
-/// dispositions. Graph-only accepted originals are deliberately not connected.
+/// Exactly one positive original-output mapping is required. Graph-only originals
+/// cannot acquire eligibility through terminal source presence.
 fn eligible(
     c: &Connection,
     graph: &str,
     h: &OwnerRecordHeader,
     cut: Option<&SourceCut>,
     validated: &mut HashSet<u64>,
-) -> Result<bool> {
+    accepted_validated: &mut HashSet<String>,
+) -> Result<Option<usize>> {
+    let (historical, accepted): (i64, i64) = c.query_row("SELECT (SELECT count(*) FROM historical_owner_outputs WHERE graph_scope=?1 AND id=?2),(SELECT count(*) FROM accepted_owner_outputs WHERE graph_scope=?1 AND id=?2)",params![graph,h.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    if historical + accepted != 1 {
+        return Err(StoreError::InvalidStoredData);
+    }
+    if accepted == 1 {
+        return progress::installed::reflector_bytes(c, graph, h, accepted_validated).map(Some);
+    }
     let cut = cut.ok_or(StoreError::InvalidStoredData)?;
     let d = &cut.descriptor;
     let key = scope_key(&d.scope)?;
@@ -208,7 +216,15 @@ fn eligible(
         history::stages::installed::validate_outputs(c, &key, d, revision, &ids)?;
     }
     let completed = history::stages::eligible_observer_revision(c, &key, d, cut.observer_revision)?;
-    Ok(revision <= cut.observer_revision && revision <= completed)
+    if revision > cut.observer_revision || revision > completed {
+        return Ok(None);
+    }
+    let bytes = c.query_row(
+        "SELECT encoded_bytes FROM historical_owner_outputs WHERE graph_scope=?1 AND id=?2",
+        params![graph, h.id],
+        |r| r.get(0),
+    )?;
+    Ok(Some(bytes))
 }
 #[allow(clippy::too_many_arguments)]
 fn page(
@@ -256,23 +272,27 @@ fn page(
     let mut body_bytes = 0usize;
     let mut body_sizes = Vec::new();
     let mut validated = HashSet::new();
+    let mut accepted_validated = HashSet::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let h = result_graph::load_owner_header(c, graph, &binding.owner, &id, current, &mut work)?
             .ok_or(StoreError::InvalidStoredData)?;
-        if !eligible(c, graph, &h, out.source_cut.as_ref(), &mut validated)? {
+        let Some(bytes) = eligible(
+            c,
+            graph,
+            &h,
+            out.source_cut.as_ref(),
+            &mut validated,
+            &mut accepted_validated,
+        )?
+        else {
             out.frontier = OwnerReflectorFrontier::Blocked { at: coordinate(&h) };
             break;
-        }
+        };
         if out.headers.len() == limit {
             out.frontier = OwnerReflectorFrontier::PageLimit;
             break;
         }
-        let bytes: usize = c.query_row(
-            "SELECT encoded_bytes FROM historical_owner_outputs WHERE graph_scope=?1 AND id=?2",
-            params![graph, id],
-            |r| r.get(0),
-        )?;
         if bytes == 0 || bytes > MAX_APPEND_ENCODED_BYTES {
             return Err(StoreError::InvalidStoredData);
         }
@@ -301,6 +321,30 @@ fn page(
         }
     }
     Ok(out)
+}
+/// Reuse common selection and its saved examination cursor, never infer history
+/// examination from graph growth or from the historical Observer checkpoint.
+pub(super) fn history_drained(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    expected: &MemoryOwnerBinding,
+) -> Result<bool> {
+    let (locator, graph, rev) = context(c, scope, key, expected)?;
+    let p = read_progress(c, &locator, expected.active_window, rev)?;
+    let cut = source_cut(c, scope, key, expected)?;
+    let out = page(
+        c,
+        expected,
+        &graph,
+        rev,
+        &p,
+        rev,
+        cut,
+        MAX_REFLECTOR_RECORDS,
+        MAX_REFLECTOR_INPUT_BYTES,
+    )?;
+    Ok(out.headers.is_empty() && out.frontier == OwnerReflectorFrontier::EndOfCut)
 }
 impl MemoryStore {
     pub fn read_owner_reflector_progress(

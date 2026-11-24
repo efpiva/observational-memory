@@ -168,6 +168,56 @@ pub(super) fn insert_owner_records(
     records: &[MemoryRecord],
     lineage: &[Vec<TerminalSourceReference>],
 ) -> Result<u64> {
+    insert_owner_records_grounded(
+        c,
+        scope,
+        source_key,
+        expected,
+        window,
+        expected_revision,
+        records,
+        lineage,
+        None,
+    )
+}
+
+/// The private verified delivery is only constructed by the accepted stage after
+/// exact reconstruction in this effect transaction. Direct consumers retain the
+/// independent capture lookup below.
+pub(super) fn insert_accepted_owner_records(
+    c: &rusqlite::Transaction<'_>,
+    scope: &ScopeIdentity,
+    source_key: &str,
+    expected: &MemoryOwnerIdentity,
+    window: MemoryWindowId,
+    expected_revision: u64,
+    records: &[MemoryRecord],
+    lineage: &[Vec<TerminalSourceReference>],
+    accepted: &progress::VerifiedAccepted<'_>,
+) -> Result<u64> {
+    insert_owner_records_grounded(
+        c,
+        scope,
+        source_key,
+        expected,
+        window,
+        expected_revision,
+        records,
+        lineage,
+        Some(accepted),
+    )
+}
+fn insert_owner_records_grounded(
+    c: &rusqlite::Transaction<'_>,
+    scope: &ScopeIdentity,
+    source_key: &str,
+    expected: &MemoryOwnerIdentity,
+    window: MemoryWindowId,
+    expected_revision: u64,
+    records: &[MemoryRecord],
+    lineage: &[Vec<TerminalSourceReference>],
+    accepted: Option<&progress::VerifiedAccepted<'_>>,
+) -> Result<u64> {
     let (binding, locator, key, actual) = context(c, scope, source_key, expected)?;
     if window != binding.active_window {
         return Err(StoreError::ReadBindingMismatch);
@@ -214,7 +264,7 @@ pub(super) fn insert_owner_records(
                     return Err(invalid(ValidationError::InvalidSource));
                 }
                 for r in typed {
-                    ground_terminal(c, expected, r)?;
+                    ground_terminal(c, expected, r, accepted)?;
                 }
                 batch.lineage.insert(&record.id, typed);
                 typed
@@ -257,6 +307,7 @@ fn ground_terminal(
     c: &Connection,
     owner: &MemoryOwnerIdentity,
     r: &TerminalSourceReference,
+    accepted: Option<&progress::VerifiedAccepted<'_>>,
 ) -> Result<()> {
     terminal_source::request(&r.scope, owner, r)?;
     let key = scope_key(&r.scope)?;
@@ -264,6 +315,11 @@ fn ground_terminal(
         return Err(StoreError::ReadBindingMismatch);
     }
     match &r.origin {
+        TerminalSourceOrigin::Accepted { .. } if accepted.is_some() => {
+            accepted
+                .ok_or(StoreError::InvalidStoredData)?
+                .ground_terminal(c, r)?;
+        }
         TerminalSourceOrigin::Accepted { delivery } => {
             // An exact saved capture is independent evidence even when no legacy
             // observation or normalized binding exists. Rederive, then compare.

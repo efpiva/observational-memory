@@ -990,6 +990,7 @@ fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
         "DELETE FROM owner_reflector_progress WHERE locator=?1",
         [key],
     )?;
+    c.execute("DELETE FROM accepted_owner_outputs WHERE owner_locator=?1", [key])?;
     c.execute(
         "DELETE FROM historical_owner_outputs WHERE owner_locator=?1",
         [key],

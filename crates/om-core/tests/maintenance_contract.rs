@@ -1098,7 +1098,7 @@ fn retirement_schema_and_reserved_writer_boundaries() {
             0
         );
     }
-    assert_eq!(SCHEMA_VERSION, 17);
+    assert_eq!(SCHEMA_VERSION, 18);
     assert_eq!(om_core::BINDING_API_VERSION, 28);
     for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();

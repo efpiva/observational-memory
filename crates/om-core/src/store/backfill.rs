@@ -282,7 +282,7 @@ fn examined(c: &Connection, locator: &str) -> Result<bool> {
 /// Bounded joined metadata only. Deliberately never SELECTs messages_json, not
 /// even to validate its JSON. Completeness is pinned on insertion and immutable
 /// capture references prohibit later updates/deletion under normal SQL rules.
-fn read(
+pub(super) fn read(
     c: &Connection,
     locator: &str,
     expected: &MemoryOwnerIdentity,
