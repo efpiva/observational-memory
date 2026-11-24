@@ -931,6 +931,10 @@ pub(super) fn locator_retired(c: &Connection, key: &str) -> Result<bool> {
     }
 }
 fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
+    // Common graph dependencies must go before any terminal source association.
+    let graph_key = format!("owner:{key}");
+    c.execute("DELETE FROM edges WHERE scope=?1", [&graph_key])?;
+    c.execute("DELETE FROM records WHERE scope=?1", [&graph_key])?;
     for table in [
         "historical_records",
         "historical_fragments",
@@ -956,6 +960,7 @@ fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
         c.execute(&format!("DELETE FROM {table} WHERE scope IN (SELECT identity FROM scopes WHERE managed_locator=?1)"), [key])?;
     }
     c.execute("DELETE FROM managed_source_owners WHERE locator=?1", [key])?;
+    c.execute("DELETE FROM record_namespaces WHERE owner_locator=?1 OR source_scope IN (SELECT identity FROM scopes WHERE managed_locator=?1)", [key])?;
     c.execute("DELETE FROM scopes WHERE managed_locator=?1", [key])?;
     c.execute("DELETE FROM memory_windows WHERE locator=?1", [key])?;
     c.execute("DELETE FROM memory_owners WHERE locator=?1", [key])?;

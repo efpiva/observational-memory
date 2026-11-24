@@ -623,7 +623,7 @@ fn normalized_edges_sources_and_parent_coordinates_must_match() {
         "UPDATE edges SET ordinal=1 WHERE child='a'",
         "UPDATE edges SET source_id='missing' WHERE child='a'",
         "UPDATE edges SET source_id=NULL,parent_id='a' WHERE child='a'",
-        "INSERT INTO edges VALUES ((SELECT scope FROM records WHERE id='a'),'a',1,'extra',NULL)",
+        "INSERT INTO edges(scope,child,ordinal,source_id,parent_id,source_scope) VALUES ((SELECT scope FROM records WHERE id='a'),'a',1,'extra',NULL,(SELECT scope FROM records WHERE id='a'))",
         "DELETE FROM sources",
         "UPDATE sources SET binding='{}'",
         "UPDATE sources SET binding=json_set(binding,'$.content_digest','changed')",

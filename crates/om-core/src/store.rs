@@ -36,6 +36,8 @@ pub(crate) use membership::{memory_snapshot_digest, validate_action, validate_pr
 mod progress;
 pub(crate) use progress::valid_position;
 mod owner;
+mod result_graph;
+pub use result_graph::*;
 mod runtime;
 pub use owner::MemoryOwnerBinding;
 mod window_memory;
@@ -416,6 +418,16 @@ impl MemoryStore {
 /// Shared validation/insertion under the caller's transaction. Does not publish
 /// scope revision or commit, so stage records and examination progress are atomic.
 fn insert_records(tx: &Connection, scope: &str, next: u64, records: &[MemoryRecord]) -> Result<()> {
+    insert_records_in(tx, scope, next, records, None)
+}
+
+fn insert_records_in(
+    tx: &Connection,
+    scope: &str,
+    next: u64,
+    records: &[MemoryRecord],
+    owner: Option<&result_graph::OwnerBatch<'_>>,
+) -> Result<()> {
     if records.len() > MAX_APPEND_RECORDS {
         return Err(invalid(ValidationError::RequestTooLarge));
     }
@@ -465,36 +477,25 @@ fn insert_records(tx: &Connection, scope: &str, next: u64, records: &[MemoryReco
         }
     }
     for (ordinal, (record, payload)) in records.iter().zip(payloads).enumerate() {
+        let integrity = owner
+            .map(|o| result_graph::integrity_for(next, ordinal, record, o))
+            .transpose()?;
         tx.execute(
-                "INSERT INTO records(scope,id,kind,payload,created_revision,append_ordinal,admitted_classification,payload_digest) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO records(scope,id,kind,payload,created_revision,append_ordinal,admitted_classification,payload_digest,owner_locator,birth_window,owner_integrity,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![scope, record.id, kind_code(record.kind()), payload, next as i64, ordinal as i64,
-                    encode(&record.metadata.admitted_classification)?, record_payload_digest(&payload)],
+                    encode(&record.metadata.admitted_classification)?, record_payload_digest(&payload),
+                    owner.map(|o| o.locator.as_str()), owner.map(|o| o.window.get() as i64), integrity, owner.map(|o| o.created_at_ms)],
             )?;
         match &record.derivation {
             Derivation::Observation { sources } => {
                 for (ordinal, source) in sources.iter().enumerate() {
-                    let binding = encode(source)?;
-                    let existing: Option<String> = tx
-                        .query_row(
-                            "SELECT binding FROM sources WHERE scope=?1 AND id=?2",
-                            params![scope, source.entry_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(existing) = existing {
-                        let existing: SourceReference = decode(&existing)?;
-                        if existing != *source {
-                            return Err(invalid(ValidationError::SourceConflict));
-                        }
-                    } else {
-                        tx.execute(
-                            "INSERT INTO sources(scope,id,binding) VALUES (?1,?2,?3)",
-                            params![scope, source.entry_id, binding],
-                        )?;
-                    }
+                    let terminal = owner.map(|o| &o.lineage[record.id.as_str()][ordinal]);
+                    let source_scope = terminal.map(|r| scope_key(&r.scope)).transpose()?;
+                    let source_scope = source_scope.as_deref().unwrap_or(scope);
+                    insert_source_reference(tx, source_scope, source)?;
                     tx.execute(
-                        "INSERT INTO edges(scope,child,ordinal,source_id) VALUES (?1,?2,?3,?4)",
-                        params![scope, record.id, ordinal as i64, source.entry_id],
+                        "INSERT INTO edges(scope,child,ordinal,source_id,source_scope,terminal_reference,owner_locator) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        params![scope, record.id, ordinal as i64, source.entry_id, source_scope, terminal.map(encode).transpose()?, owner.map(|o| o.locator.as_str())],
                     )?;
                 }
             }
@@ -503,12 +504,31 @@ fn insert_records(tx: &Connection, scope: &str, next: u64, records: &[MemoryReco
                     memory_parents(derivation).ok_or(StoreError::InvalidStoredData)?;
                 for (ordinal, parent) in parents.iter().enumerate() {
                     tx.execute(
-                        "INSERT INTO edges(scope,child,ordinal,parent_id) VALUES (?1,?2,?3,?4)",
-                        params![scope, record.id, ordinal as i64, parent],
+                        "INSERT INTO edges(scope,child,ordinal,parent_id,owner_locator) VALUES (?1,?2,?3,?4,?5)",
+                        params![scope, record.id, ordinal as i64, parent, owner.map(|o| o.locator.as_str())],
                     )?;
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn insert_source_reference(c: &Connection, key: &str, source: &SourceReference) -> Result<()> {
+    let binding = encode(source)?;
+    let existing: Option<String> = c.query_row(
+        "SELECT CASE WHEN typeof(binding)='text' AND length(CAST(binding AS BLOB))<=?3 THEN binding END FROM sources WHERE scope=?1 AND id=?2",
+        params![key, source.entry_id, MAX_APPEND_ENCODED_BYTES as i64], |r| r.get(0),
+    ).optional()?;
+    if let Some(existing) = existing {
+        if decode::<SourceReference>(&existing)? != *source {
+            return Err(invalid(ValidationError::SourceConflict));
+        }
+    } else {
+        c.execute(
+            "INSERT INTO sources(scope,id,binding) VALUES (?1,?2,?3)",
+            params![key, source.entry_id, binding],
+        )?;
     }
     Ok(())
 }
@@ -808,6 +828,7 @@ CREATE TABLE memory_owners (
     persistence_singleton INTEGER NOT NULL CHECK(persistence_singleton=1) REFERENCES persistence_identity(singleton),
     identity TEXT UNIQUE NOT NULL CHECK(typeof(identity)='text' AND length(CAST(identity AS BLOB))<=16384),
     active_window INTEGER NOT NULL CHECK(typeof(active_window)='integer' AND active_window>0),
+    graph_revision INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_revision)='integer' AND graph_revision>=0),
     FOREIGN KEY(locator,active_window) REFERENCES memory_windows(locator,id) DEFERRABLE INITIALLY DEFERRED
 ) WITHOUT ROWID;
 CREATE TABLE memory_windows (
@@ -820,6 +841,7 @@ BEGIN SELECT RAISE(ABORT,'immutable memory window'); END;
 CREATE TABLE managed_source_owners (
     scope TEXT PRIMARY KEY NOT NULL,
     locator TEXT NOT NULL REFERENCES memory_owners(locator),
+    UNIQUE(scope,locator),
     FOREIGN KEY(scope,locator) REFERENCES scopes(identity,managed_locator)
 ) WITHOUT ROWID;
 -- Historical intake is isolated from ordinary records and accepted progress.
@@ -896,8 +918,26 @@ CREATE TABLE historical_records (
     UNIQUE(scope,import_id,kind,stage_revision,append_ordinal),
     FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
 ) WITHOUT ROWID;
+-- Private, disjoint authority domains. A key is exactly one real source OR owner.
+CREATE TABLE record_namespaces (
+    identity TEXT PRIMARY KEY NOT NULL,
+    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+    source_scope TEXT UNIQUE REFERENCES scopes(identity) ON DELETE CASCADE,
+    owner_locator TEXT UNIQUE REFERENCES memory_owners(locator),
+    UNIQUE(identity,owner_locator),
+    CHECK((kind=0 AND source_scope IS NOT NULL AND owner_locator IS NULL AND identity=source_scope)
+       OR (kind=1 AND source_scope IS NULL AND owner_locator IS NOT NULL AND identity='owner:'||owner_locator))
+) WITHOUT ROWID;
+CREATE TRIGGER source_record_namespace AFTER INSERT ON scopes
+BEGIN INSERT INTO record_namespaces(identity,kind,source_scope) VALUES (NEW.identity,0,NEW.identity); END;
+CREATE TRIGGER owner_record_namespace AFTER INSERT ON memory_owners
+BEGIN INSERT INTO record_namespaces(identity,kind,owner_locator) VALUES ('owner:'||NEW.locator,1,NEW.locator); END;
 CREATE TABLE records (
-    scope TEXT NOT NULL REFERENCES scopes(identity),
+    scope TEXT NOT NULL REFERENCES record_namespaces(identity),
+    owner_locator TEXT,
+    birth_window INTEGER,
+    owner_integrity TEXT,
+    created_at_ms INTEGER,
     id TEXT NOT NULL,
     kind INTEGER NOT NULL CHECK(kind IN (0,1)),
     payload TEXT NOT NULL,
@@ -906,8 +946,21 @@ CREATE TABLE records (
     created_revision INTEGER NOT NULL CHECK(typeof(created_revision)='integer' AND created_revision > 0),
     append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal >= 0 AND append_ordinal < 64),
     PRIMARY KEY(scope,id),
-    UNIQUE(scope,created_revision,append_ordinal)
+    UNIQUE(scope,created_revision,append_ordinal),
+    CHECK((owner_locator IS NULL AND birth_window IS NULL AND owner_integrity IS NULL AND created_at_ms IS NULL)
+       OR (owner_locator IS NOT NULL AND typeof(birth_window)='integer' AND birth_window>0 AND owner_integrity IS NOT NULL AND typeof(created_at_ms)='integer' AND created_at_ms>=0)),
+    CHECK(owner_locator IS NULL OR length(CAST(owner_integrity AS BLOB))=64),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,birth_window) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER record_namespace_kind BEFORE INSERT ON records
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'record namespace mismatch'); END;
+CREATE TRIGGER record_namespace_update BEFORE UPDATE OF scope,owner_locator ON records
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'record namespace mismatch'); END;
+CREATE TRIGGER owner_record_immutable BEFORE UPDATE ON records WHEN OLD.owner_locator IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'immutable owner record'); END;
 -- Empty under ordinary writes. This bounded scalar index lets page reads reject
 -- invalid coordinates even outside the selected window, without scanning payloads.
 CREATE INDEX records_invalid_coordinates ON records(scope)
@@ -937,14 +990,29 @@ CREATE TABLE edges (
     ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
     source_id TEXT,
     parent_id TEXT,
+    source_scope TEXT,
+    terminal_reference TEXT,
+    owner_locator TEXT,
+    CHECK(source_id IS NULL OR ((owner_locator IS NULL AND terminal_reference IS NULL AND source_scope=scope) OR (owner_locator IS NOT NULL AND terminal_reference IS NOT NULL))),
+    CHECK((source_id IS NULL AND source_scope IS NULL AND terminal_reference IS NULL)
+       OR (source_id IS NOT NULL AND source_scope IS NOT NULL)),
     PRIMARY KEY(scope,child,ordinal),
     UNIQUE(scope,child,source_id),
     UNIQUE(scope,child,parent_id),
     CHECK((source_id IS NULL) != (parent_id IS NULL)),
     FOREIGN KEY(scope,child) REFERENCES records(scope,id),
-    FOREIGN KEY(scope,source_id) REFERENCES sources(scope,id),
+    FOREIGN KEY(source_scope,source_id) REFERENCES sources(scope,id),
+    FOREIGN KEY(source_scope,source_id,terminal_reference) REFERENCES terminal_bindings(scope,id,reference),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(source_scope,owner_locator) REFERENCES managed_source_owners(scope,locator),
     FOREIGN KEY(scope,parent_id) REFERENCES records(scope,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER edge_namespace_kind BEFORE INSERT ON edges
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'edge namespace mismatch'); END;
+CREATE TRIGGER edge_namespace_update BEFORE UPDATE OF scope,owner_locator ON edges
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'edge namespace mismatch'); END;
 CREATE TABLE admission_targets (
     scope TEXT NOT NULL REFERENCES scopes(identity),
     advancement_id TEXT NOT NULL,
@@ -958,6 +1026,15 @@ CREATE TABLE admission_targets (
 CREATE TABLE source_bindings (
     scope TEXT NOT NULL, id TEXT NOT NULL, origin TEXT NOT NULL,
     PRIMARY KEY(scope,id),
+    FOREIGN KEY(scope,id) REFERENCES sources(scope,id) ON DELETE CASCADE
+) WITHOUT ROWID;
+-- Exact typed lineage binding, including origin. One bare source ID cannot
+-- acquire a second meaning even when all of its bare metadata is unchanged.
+CREATE TABLE terminal_bindings (
+    scope TEXT NOT NULL, id TEXT NOT NULL,
+    reference TEXT NOT NULL CHECK(typeof(reference)='text' AND length(CAST(reference AS BLOB))<=131072),
+    PRIMARY KEY(scope,id),
+    UNIQUE(scope,id,reference),
     FOREIGN KEY(scope,id) REFERENCES sources(scope,id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 CREATE TABLE record_positions (

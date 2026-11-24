@@ -133,7 +133,7 @@ fn limit(bytes: usize, ceiling: usize) -> Result<()> {
     }
     Ok(())
 }
-fn request(
+pub(super) fn request(
     scope: &ScopeIdentity,
     owner: &MemoryOwnerIdentity,
     r: &TerminalSourceReference,

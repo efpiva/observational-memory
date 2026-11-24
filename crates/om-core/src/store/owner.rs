@@ -1,4 +1,4 @@
-//! Managed owner metadata only. Source and result bodies remain source-local.
+//! Managed owner metadata only. Never reads source or result bodies.
 use super::*;
 use serde::Deserialize;
 

@@ -504,11 +504,12 @@ fn schema_one_is_refused_without_changing_bytes_identity_or_metadata() {
         ("scopes", "identity"),
         ("records", "scope"),
         ("sources", "scope"),
-        ("edges", "scope"),
     ] {
         tx.execute(&format!("UPDATE {table} SET {column}=?1"), [&legacy_key])
             .unwrap();
     }
+    tx.execute("UPDATE edges SET scope=?1,source_scope=?1", [&legacy_key])
+        .unwrap();
     tx.pragma_update(None, "user_version", 1).unwrap();
     tx.commit().unwrap();
     let metadata = |db: &Connection| {

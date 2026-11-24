@@ -265,29 +265,11 @@ impl MemoryStore {
                 unreachable!()
             };
             for source in sources {
-                let message = input
-                    .messages
-                    .iter()
-                    .find(|m| m.binding.source == *source)
+                let message = current
+                    .as_ref()
+                    .and_then(|i| i.messages.iter().find(|m| m.binding.source == *source))
                     .ok_or(StoreError::InvalidStoredData)?;
-                let origin = encode(&message.binding.origin)?;
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT origin FROM source_bindings WHERE scope=?1 AND id=?2",
-                        params![self.scope_key, source.entry_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(existing) = existing {
-                    if existing != origin {
-                        return Err(invalid(ValidationError::SourceConflict));
-                    }
-                } else {
-                    tx.execute(
-                        "INSERT INTO source_bindings(scope,id,origin) VALUES (?1,?2,?3)",
-                        params![self.scope_key, source.entry_id, origin],
-                    )?;
-                }
+                insert_accepted_binding(&tx, &self.scope_key, &message.binding)?;
             }
         }
         save_positions(
@@ -458,6 +440,33 @@ impl MemoryStore {
         tx.commit()?;
         Ok(result)
     }
+}
+
+/// Exact insert-or-compare. Callers must supply rederived accepted data from
+/// this transaction, never a caller-asserted origin or a bare source ID.
+pub(super) fn insert_accepted_binding(
+    c: &Connection,
+    key: &str,
+    binding: &AcceptedSourceBinding,
+) -> Result<()> {
+    source_read::validate_binding(binding)?;
+    insert_source_reference(c, key, &binding.source)?;
+    let origin = encode(&binding.origin)?;
+    let existing: Option<String> = c.query_row(
+        "SELECT CASE WHEN typeof(origin)='text' AND length(CAST(origin AS BLOB))<=16384 THEN origin END FROM source_bindings WHERE scope=?1 AND id=?2",
+        params![key, binding.source.entry_id], |r| r.get(0),
+    ).optional()?;
+    if let Some(existing) = existing {
+        if existing != origin {
+            return Err(invalid(ValidationError::SourceConflict));
+        }
+    } else {
+        c.execute(
+            "INSERT INTO source_bindings(scope,id,origin) VALUES (?1,?2,?3)",
+            params![key, binding.source.entry_id, origin],
+        )?;
+    }
+    Ok(())
 }
 
 fn observer_input(
