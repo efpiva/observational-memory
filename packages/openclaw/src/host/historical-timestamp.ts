@@ -15,4 +15,3 @@ export function historicalSourceTimestamp(value: unknown): EvidenceTimestamp {
   }
   return Object.freeze(millis === undefined ? { kind: "unknown" } : { kind: "unix_millis", value: String(millis) });
 }
-

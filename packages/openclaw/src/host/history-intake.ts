@@ -48,7 +48,30 @@ export interface NativeHistoryContainerCapability {
   checkCurrent(binding: NativeHistoryContainerBinding): Promise<void>;
   guard<T>(binding: NativeHistoryContainerBinding, read: () => Promise<T>): Promise<T>;
 }
-type PreparedSnapshot = Extract<InitialHistorySnapshotResult, { status: "prepared" }>;
+export type PreparedSnapshot = Extract<InitialHistorySnapshotResult, { status: "prepared" }>;
+declare const acquisitionBrand: unique symbol;
+/** Invocation-owned lazy source, minted only by this acquisition consumer. */
+export type InitialHistorySnapshotAcquisition = (() => Promise<PreparedSnapshot>) & { readonly [acquisitionBrand]: true };
+const acquisitions = new WeakMap<InitialHistorySnapshotAcquisition, NativeHistoryContainerBinding>();
+/** Internal identity check, not an authorization grant. */
+export function historyAcquisitionBinding(acquire: InitialHistorySnapshotAcquisition): NativeHistoryContainerBinding {
+  const binding = acquisitions.get(acquire);
+  if (!binding) return unavailable();
+  return binding;
+}
+
+/** A service invocation may reuse its already-owned prepared snapshot. A restarted
+ * invocation omits it and must reacquire under fresh container authority. Storage still
+ * independently validates the exact descriptor, extent and chunks before any mutation.
+ * Merely constructing this function performs no source read or policy check.
+ */
+export function createInitialHistorySnapshotAcquisition(request: HistoryIntakeRequest, capability: NativeHistoryContainerCapability,
+  prepared?: PreparedSnapshot, loadModule: HistoryIntakeModuleLoader = specifier => import(specifier)): InitialHistorySnapshotAcquisition {
+  const { binding, firstDeliveredMessage } = ownRequest(request);
+  const acquire = (async () => prepared ?? acquireOwnedSnapshot(binding, firstDeliveredMessage, capability, loadModule)) as InitialHistorySnapshotAcquisition;
+  acquisitions.set(acquire, binding);
+  return Object.freeze(acquire);
+}
 const unavailable = (): never => { throw new Error("OM_HISTORY_INTAKE_UNAVAILABLE"); };
 function path(value: unknown): string {
   const p = text(value, 4096);
@@ -92,9 +115,14 @@ function ownRequest(value: HistoryIntakeRequest) {
 export async function acquireInitialHistorySnapshot(request: HistoryIntakeRequest, capability: NativeHistoryContainerCapability,
   loadModule: HistoryIntakeModuleLoader = specifier => import(specifier)): Promise<PreparedSnapshot> {
   try {
-    // All protected request data, including the complete saved byte container and its
-    // admission identity, is owned and checked synchronously before the first await.
     const { binding, firstDeliveredMessage } = ownRequest(request);
+    return await acquireOwnedSnapshot(binding, firstDeliveredMessage, capability, loadModule);
+  } catch { return unavailable(); }
+}
+
+async function acquireOwnedSnapshot(binding: NativeHistoryContainerBinding, firstDeliveredMessage: unknown,
+  capability: NativeHistoryContainerCapability, loadModule: HistoryIntakeModuleLoader): Promise<PreparedSnapshot> {
+  try {
     if (!capability || typeof capability.assertLive !== "function" || typeof capability.checkCurrent !== "function"
       || typeof capability.guard !== "function" || typeof loadModule !== "function") return unavailable();
     // Retain the capability's receiver and methods, not mutable caller selections.
