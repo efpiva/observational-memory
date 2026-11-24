@@ -621,6 +621,72 @@ test("opt-in policy authorizes only method-owned metadata and the exact combined
     } finally { p.boundary.dispose(); }
   } finally { await c.dispose(); await f.clean(); }
 });
+test("opt-in store calls have a synchronous live fence in their issuing turn", async () => {
+  const f = await captureFixture({ enabled: true }), store = actualStore(), c = f.consumer();
+  try {
+    await c.commitTurn(f.turn());
+    const { identity, databasePath, locator } = await stored(f);
+    const acquired = await store.acquire({ databasePath, locator, nativeGeneration: "historical-generation" });
+    assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
+    const turn = ownTurn(f.turn()), capture = { databasePath, scope: acquired.scope, target: descriptor(turn, f.nativeStore),
+      captureFormat: "delivered-messages-json-v1" as const, messagesJson: turn.messagesJson };
+    // A turn-local witness, not an async-call count or a production timing hook.
+    // Every await expires it, even when the previous helper checked just before resolving.
+    let checkedInTurn = false;
+    const issued: string[] = [], unfenced: string[] = [];
+    const p = capturePolicyBoundary({ scope: acquired.scope, identity, advancementId: turn.advancementKey, digest: turn.digest,
+      policyRevision: "synthetic-config", assertCurrent: async () => {},
+      assertLive() { checkedInTurn = true; queueMicrotask(() => { checkedInTurn = false; }); },
+      subscribe() { return () => {}; }, backfill: { capture, setup: { setupId: "synthetic", profileId: "openclaw-2026.11.5",
+        configId: "synthetic-config", sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: null } } });
+    try {
+      const result = await p.captureWithBackfill({ ...store,
+        async readMemoryOwnerBinding(request) {
+          issued.push("read"); if (!checkedInTurn) unfenced.push("read");
+          return store.readMemoryOwnerBinding(request);
+        },
+        async captureTurnWithBackfill(request) {
+          issued.push("write"); if (!checkedInTurn) unfenced.push("write");
+          return store.captureTurnWithBackfill(request);
+        },
+      });
+      assert.equal(result.status, "allowed");
+      assert.deepEqual(issued, ["read", "write"]);
+      assert.deepEqual(unfenced, [], "no store invocation may borrow a live check across an await");
+    } finally { p.boundary.dispose(); }
+  } finally { await c.dispose(); await f.clean(); }
+});
+test("opt-in closed lifecycle refuses owner reads and combined writes before issue", async () => {
+  for (const closeBefore of ["read", "write"] as const) {
+    const f = await captureFixture({ enabled: true }), store = actualStore(), c = f.consumer();
+    try {
+      await c.commitTurn(f.turn());
+      const { identity, databasePath, locator } = await stored(f);
+      const acquired = await store.acquire({ databasePath, locator, nativeGeneration: "historical-generation" });
+      assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
+      const turn = ownTurn(f.turn()), capture = { databasePath, scope: acquired.scope, target: descriptor(turn, f.nativeStore),
+        captureFormat: "delivered-messages-json-v1" as const, messagesJson: turn.messagesJson };
+      let closed = closeBefore === "read";
+      const issued: string[] = [];
+      const p = capturePolicyBoundary({ scope: acquired.scope, identity, advancementId: turn.advancementKey, digest: turn.digest,
+        policyRevision: "synthetic-config", assertCurrent: async () => {},
+        assertLive() { if (closed) throw Error("synthetic lifecycle closed"); }, subscribe() { return () => {}; },
+        backfill: { capture, setup: { setupId: "synthetic", profileId: "openclaw-2026.11.5", configId: "synthetic-config",
+          sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: null } } });
+      try {
+        const result = await p.captureWithBackfill({ ...store,
+          async readMemoryOwnerBinding(request) {
+            issued.push("read"); const reply = await store.readMemoryOwnerBinding(request);
+            closed = true; return reply;
+          },
+          async captureTurnWithBackfill() { issued.push("write"); assert.fail("closed lifecycle must not issue a write"); },
+        });
+        assert.notEqual(result.status, "allowed");
+        assert.deepEqual(issued, closeBefore === "read" ? [] : ["read"]);
+      } finally { p.boundary.dispose(); }
+    } finally { await c.dispose(); await f.clean(); }
+  }
+});
 test("concrete boundary permits exact capture commit only, never model/search/exposure/derived content", async () => {
   const f = await captureFixture();
   try {

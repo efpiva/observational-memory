@@ -72,7 +72,9 @@ export function capturePolicyBoundary(input: {
     reading = JSON.stringify(readManifest);
     try {
       const binding = await boundary.guard({ action: "record_access", manifest: readManifest }, async () => {
-        await current(); return store.readMemoryOwnerBinding(scoped);
+        await current();
+        input.assertLive(); // Synchronous config/lifecycle fence in the issuing continuation.
+        return store.readMemoryOwnerBinding(scoped);
       });
       if (binding.status !== "allowed") return binding;
       if (binding.value.status !== "ok") return { status: "allowed", value: binding.value };
@@ -80,7 +82,9 @@ export function capturePolicyBoundary(input: {
       const commitManifest = effectManifest("om-capture-with-backfill-v1", request);
       committing = JSON.stringify(commitManifest);
       return await boundary.guard({ action: "commit", manifest: commitManifest }, async () => {
-        await current(); return store.captureTurnWithBackfill(request);
+        await current();
+        input.assertLive(); // Do not borrow the helper's final check across an await.
+        return store.captureTurnWithBackfill(request);
       });
     } finally { reading = undefined; committing = undefined; }
   } };
