@@ -5,8 +5,9 @@ import type { AdmissionDescriptor } from "@efpiva/observational-memory/admission
 import type { CapturedTurn, RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import { historicalEntry, historicalDescriptor } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalDescriptor } from "@efpiva/observational-memory/historical-source-input";
-import type { HistoricalEntryPage } from "@efpiva/observational-memory/runtime-store";
-import { supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
+import type { HistoricalEntryPage, HistoricalInputEntry } from "@efpiva/observational-memory/runtime-store";
+import type { EvidenceTimestamp } from "@efpiva/observational-memory/recording-wire";
+import { HISTORICAL_RETAINED_SOURCE_FORMAT, supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
 import { decodeSourceEvent, MAX_CAPTURED_EVENT_BYTES, SOURCE_EVENT_PROFILE } from "./source-event.ts";
 
 /** Post-read ceilings, not bounds on the public reader's materialization. */
@@ -133,8 +134,7 @@ function validateEvent(event: Data, json: string): void {
  * not select model fields, assign dispositions, prove coverage or authorize persistence/access.
  * The header is optional, only at ordinal zero, and is never the first entry's parent.
  */
-export function matchInitialHistoryBoundary(request: HistoryCorrespondenceRequest): HistoryCorrespondenceResult {
-  try {
+function traverseInitialHistory(request: HistoryCorrespondenceRequest, prefix?: (json: string, ordinal: number) => void): HistoryPrefixExtent {
     const limits = { ...HISTORY_INTAKE_LIMITS, ...request.limits };
     for (const key of Object.keys(HISTORY_INTAKE_LIMITS) as (keyof typeof limits)[]) {
       if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > HISTORY_INTAKE_LIMITS[key]) refuse("INVALID_DATA");
@@ -179,11 +179,83 @@ export function matchInitialHistoryBoundary(request: HistoryCorrespondenceReques
         boundary = ordinal;
         prefixBytes = total - bytes;
       }
+      if (boundary < 0) prefix?.(json, ordinal);
     }
     if (boundary < 0) return refuse("ANCHOR_MISSING");
-    return Object.freeze({ status: "ok", extent: Object.freeze({ endOrdinalExclusive: boundary,
+    return Object.freeze({ endOrdinalExclusive: boundary,
       boundaryEntryId: target.admission.anchor.entryId, prefixEncodedBytes: prefixBytes,
-      retainedEventCount: events.length, retainedEncodedBytes: total }) });
+      retainedEventCount: events.length, retainedEncodedBytes: total });
+}
+
+/** Lightweight mapping only: does not retain the validated event representations. */
+export function matchInitialHistoryBoundary(request: HistoryCorrespondenceRequest): HistoryCorrespondenceResult {
+  try {
+    return Object.freeze({ status: "ok", extent: traverseInitialHistory(request) });
+  } catch (error) {
+    return Object.freeze({ status: "refused", code: error instanceof Refusal ? error.code : "INVALID_DATA" });
+  }
+}
+
+export interface InitialHistorySnapshotRequest extends Omit<HistoryCorrespondenceRequest, "scope"> {
+  readonly captureScope: Readonly<RuntimeScope>;
+  readonly historicalScope: Readonly<RuntimeScope>;
+  readonly importId: string;
+}
+/** Fields for one existing append command, without database access or authority. */
+export interface HistoricalAppendChunk {
+  readonly startOrdinal: string;
+  readonly entries: readonly HistoricalInputEntry[];
+}
+export type InitialHistorySnapshotResult = { readonly status: "prepared"; readonly extent: HistoryPrefixExtent;
+  readonly descriptor: HistoricalDescriptor; readonly chunks: readonly HistoricalAppendChunk[] }
+  | { readonly status: "refused"; readonly code: HistoryCorrespondenceCode };
+
+function sourceTimestamp(value: unknown): EvidenceTimestamp {
+  let millis: number | undefined;
+  if (typeof value === "number" && Number.isSafeInteger(value)) millis = value;
+  else if (typeof value === "string") {
+    // UTC calendar spelling only, with at most millisecond precision. Round-trip
+    // validation rejects rolled-over dates rather than guessing another source time.
+    const iso = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
+    if (iso) {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed) && new Date(parsed).toISOString() === `${iso[1]}.${(iso[2] ?? "").padEnd(3, "0")}Z`) millis = parsed;
+    }
+  }
+  return Object.freeze(millis === undefined ? { kind: "unknown" } : { kind: "unix_millis", value: String(millis) });
+}
+
+/** Pure post-read capture, not native acquisition or resource qualification. Captures
+ * canonical public-reader JSON, not original file byte spelling. Nothing is returned
+ * until the entire inventory, including the suffix, validates. Prepared protected data
+ * is not a sealed import, examination/completion evidence, coverage or authorization.
+ */
+export function prepareInitialHistorySnapshot(request: InitialHistorySnapshotRequest): InitialHistorySnapshotResult {
+  try {
+    const captureScope = ownedScope(request.captureScope), historicalScope = ownedScope(request.historicalScope);
+    for (const k of scopeKeys) if (k !== "nativeGeneration" && captureScope[k] !== historicalScope[k]) refuse("ANCHOR_MISMATCH");
+    const importId = id(request.importId), hash = createHash("sha256");
+    const groups: { startOrdinal: string; entries: HistoricalInputEntry[] }[] = [];
+    let groupBytes = 0;
+    const extent = traverseInitialHistory({ ...request, scope: captureScope }, (rawJson, ordinal) => {
+      // Metadata is derived from the exact string already validated by the shared
+      // traversal, never from a second serialization of the mutable reader object.
+      const raw = object(JSON.parse(rawJson));
+      const native = Object.freeze({ entryId: raw.id as string,
+        parentEntryId: raw.type === "session" ? null : raw.parentId as string | null, timestamp: sourceTimestamp(raw.timestamp) });
+      const bytes = Buffer.byteLength(rawJson);
+      let group = groups.at(-1);
+      if (!group || group.entries.length === 16 || groupBytes + bytes > 2 * 1024 * 1024) {
+        group = { startOrdinal: String(ordinal), entries: [] }; groups.push(group); groupBytes = 0;
+      }
+      group.entries.push(Object.freeze({ rawJson, native })); groupBytes += bytes;
+      hash.update(rawJson, "utf8").update("\n");
+    });
+    const descriptor = historicalDescriptor({ scope: historicalScope, importId, sourceFormat: HISTORICAL_RETAINED_SOURCE_FORMAT,
+      snapshotDigest: hash.digest("hex"), expectedEventCount: String(extent.endOrdinalExclusive),
+      expectedEncodedBytes: String(extent.prefixEncodedBytes) }, historicalScope);
+    const chunks = Object.freeze(groups.map(g => Object.freeze({ startOrdinal: g.startOrdinal, entries: Object.freeze(g.entries) })));
+    return Object.freeze({ status: "prepared", extent, descriptor, chunks });
   } catch (error) {
     return Object.freeze({ status: "refused", code: error instanceof Refusal ? error.code : "INVALID_DATA" });
   }

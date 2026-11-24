@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createHash } from "node:crypto";
+import { captureRuntimeRequest } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import { descriptor, ownTurn } from "./capture-data.ts";
-import { HISTORY_INTAKE_LIMITS, matchInitialHistoryBoundary } from "./history-correspondence.ts";
-import type { HistoryCorrespondenceCode, HistoryCorrespondenceRequest } from "./history-correspondence.ts";
+import { HISTORY_INTAKE_LIMITS, matchInitialHistoryBoundary, prepareInitialHistorySnapshot } from "./history-correspondence.ts";
+import type { HistoryCorrespondenceCode, HistoryCorrespondenceRequest, InitialHistorySnapshotRequest } from "./history-correspondence.ts";
 
 const scope: RuntimeScope = { hostNamespace: "synthetic", persistenceDomain: "local", agentId: "agent", nativeStoreId: "store",
   sessionKey: "key", sessionId: "session", lineageId: "lineage", nativeGeneration: "generation", pluginScopeEpoch: "epoch" };
@@ -38,6 +40,141 @@ function ok(r: HistoryCorrespondenceRequest) {
 }
 const event = (r: HistoryCorrespondenceRequest, ordinal: number) => r.events[ordinal] as any;
 const bytes = (events: readonly unknown[]) => events.reduce<number>((n, e) => n + Buffer.byteLength(JSON.stringify(e)) + 1, 0);
+
+function preparation(r = fixture()): InitialHistorySnapshotRequest {
+  const { scope: captureScope, ...input } = r;
+  return { ...input, captureScope, historicalScope: { ...captureScope, nativeGeneration: null }, importId: "initial-prefix" };
+}
+function prepared(r: InitialHistorySnapshotRequest) {
+  const result = prepareInitialHistorySnapshot(r);
+  assert.equal(result.status, "prepared", JSON.stringify(result));
+  if (result.status !== "prepared") assert.fail();
+  return result;
+}
+
+test("preparation captures exact canonical UTF-8/LF bytes, native metadata and only the prefix", () => {
+  const r = fixture();
+  event(r, 0).timestamp = "1970-01-01T00:00:00.001Z";
+  event(r, 1).message = { timestamp: 999, role: "user", content: "café 漢字\n" };
+  event(r, 1).timestamp = 123;
+  event(r, 3).timestamp = "unresolved";
+  const expected = [
+    '{"cwd":"/synthetic","id":"session","timestamp":"1970-01-01T00:00:00.001Z","type":"session","version":4}',
+    '{"id":"old","message":{"content":"café 漢字\\n","role":"user","timestamp":999},"parentId":null,"timestamp":123,"type":"message"}',
+    '{"content":"notice","customType":"openclaw.sessions_yield","display":false,"id":"notice","parentId":"old","type":"custom_message"}',
+    '{"firstKeptEntryId":"old","id":"summary","parentId":"notice","summary":"generated","timestamp":"unresolved","tokensBefore":12,"type":"compaction"}',
+  ];
+  const input = preparation(r), result = prepared(input), entries = result.chunks.flatMap(c => c.entries);
+  assert.deepEqual(result.extent, ok(r));
+  assert.deepEqual(entries.map(e => e.rawJson), expected);
+  const framed = expected.join("\n") + "\n";
+  assert.deepEqual(result.descriptor, { scope: input.historicalScope, importId: "initial-prefix",
+    sourceFormat: "openclaw-2026.11.5/retained-events-v1", snapshotDigest: createHash("sha256").update(framed, "utf8").digest("hex"),
+    expectedEventCount: "4", expectedEncodedBytes: String(Buffer.byteLength(framed)) });
+  assert.ok(Buffer.byteLength(framed) > framed.length);
+  assert.deepEqual(entries.map(e => e.native), [
+    { entryId: "session", parentEntryId: null, timestamp: { kind: "unix_millis", value: "1" } },
+    { entryId: "old", parentEntryId: null, timestamp: { kind: "unix_millis", value: "123" } },
+    { entryId: "notice", parentEntryId: "old", timestamp: { kind: "unknown" } },
+    { entryId: "summary", parentEntryId: "notice", timestamp: { kind: "unknown" } },
+  ]);
+  // Pure command encoding, not a store invocation, proves the store-shaped input.
+  for (const chunk of result.chunks) assert.doesNotThrow(() => captureRuntimeRequest("append_historical_entries",
+    { databasePath: "/synthetic/om.sqlite", scope: input.historicalScope, descriptor: result.descriptor, ...chunk }));
+  const s = fixture(); event(s, 6).message.content = "changed valid live suffix";
+  assert.deepEqual(prepared(preparation(s)).chunks, prepared(preparation()).chunks);
+});
+
+test("preparation does not return partial data for an invalid suffix or missing boundary", () => {
+  for (const change of [
+    (r: HistoryCorrespondenceRequest) => { event(r, 6).parentId = "old"; },
+    (r: HistoryCorrespondenceRequest) => { event(r, 6).type = "reset"; },
+    (r: HistoryCorrespondenceRequest) => { event(r, 6).id = "old"; },
+    (r: HistoryCorrespondenceRequest) => { event(r, 6).message.content = undefined; },
+    (r: HistoryCorrespondenceRequest) => { r.target.admission.anchor.entryId = "missing"; },
+  ]) {
+    const r = fixture(); change(r);
+    assert.deepEqual(prepareInitialHistorySnapshot(preparation(r)), matchInitialHistoryBoundary(r));
+  }
+  const r = fixture();
+  assert.deepEqual(prepareInitialHistorySnapshot(preparation({ ...r, limits: { maxEvents: 6 } })), { status: "refused", code: "LIMIT_EXCEEDED" });
+});
+
+test("preparation preserves separate exact historical identity and refuses foreign owners", () => {
+  for (const k of Object.keys(scope) as (keyof RuntimeScope)[]) {
+    if (k === "nativeGeneration") continue;
+    const r = preparation(); (r.historicalScope as RuntimeScope)[k] = "foreign";
+    assert.deepEqual(prepareInitialHistorySnapshot(r), { status: "refused", code: "ANCHOR_MISMATCH" });
+  }
+  for (const generation of [null, "historical-generation"]) {
+    const r = preparation(); (r.historicalScope as RuntimeScope).nativeGeneration = generation;
+    const result = prepared(r);
+    assert.equal(result.descriptor.scope.nativeGeneration, generation);
+    assert.equal(r.captureScope.nativeGeneration, "generation");
+  }
+  const r = preparation(); (r.captureScope as RuntimeScope).nativeGeneration = "foreign";
+  assert.deepEqual(prepareInitialHistorySnapshot(r), { status: "refused", code: "INVALID_DATA" });
+  assert.deepEqual(prepareInitialHistorySnapshot({ ...preparation(), importId: "" }), { status: "refused", code: "INVALID_DATA" });
+});
+
+test("preparation owns and freezes the captured representations and all metadata", () => {
+  const r = preparation(), result = prepared(r), before = JSON.stringify(result);
+  (r.events[1] as any).message.content = "caller mutation";
+  (r.events[0] as any).timestamp = 100;
+  (r.historicalScope as RuntimeScope).sessionId = "caller mutation";
+  (r.captureScope as RuntimeScope).sessionId = "caller mutation";
+  assert.equal(JSON.stringify(result), before);
+  for (const value of [result, result.extent, result.descriptor, result.descriptor.scope, result.chunks,
+    result.chunks[0], result.chunks[0].entries, ...result.chunks[0].entries.flatMap(e => [e, e.native, e.native.timestamp])]) assert.ok(Object.isFrozen(value));
+  assert.throws(() => { (result.chunks[0].entries as any).push(null); }, TypeError);
+  assert.throws(() => { (result.chunks[0].entries[0].native as any).entryId = "changed"; }, TypeError);
+});
+
+test("preparation timestamps use only safe Unix-ms numbers or exact supported UTC ISO calendar times", () => {
+  for (const [value, millis] of [
+    [undefined, null], [0, "0"], [-1, "-1"], [Number.MAX_SAFE_INTEGER, String(Number.MAX_SAFE_INTEGER)],
+    ["1970-01-01T00:00:00Z", "0"], ["1970-01-01T00:00:00.1Z", "100"], ["1970-01-01T00:00:00.12Z", "120"],
+    ["1970-01-01T00:00:00.123Z", "123"], ["1969-12-31T23:59:59.999Z", "-1"],
+    ["2024-02-29T00:00:00Z", "1709164800000"], ["2023-02-29T00:00:00Z", null],
+    ["2026-01-01T24:00:00Z", null], ["123", null], ["1970-01-01", null],
+    ["1970-01-01T00:00:00+00:00", null], ["1970-01-01T00:00:00.0001Z", null], ["yesterday", null],
+  ] as const) {
+    const r = fixture(), old = { ...event(r, 1), ...(value === undefined ? {} : { timestamp: value }) };
+    const result = prepared(preparation({ ...r, events: [old, { ...event(r, 4), parentId: "old" }] }));
+    const entry = result.chunks[0].entries[0];
+    assert.deepEqual(entry.native.timestamp, millis === null ? { kind: "unknown" } : { kind: "unix_millis", value: millis }, String(value));
+    assert.equal(JSON.parse(entry.rawJson).timestamp, value);
+  }
+});
+
+test("preparation groups contiguous appends by 16 entries and raw UTF-8 bytes excluding LF", () => {
+  const r = fixture();
+  const events = Array.from({ length: 33 }, (_, i) => ({ type: "message", id: `e${i}`, parentId: i ? `e${i - 1}` : null,
+    message: { role: "user", content: "earlier" } }));
+  const count = prepared(preparation({ ...r, events: [...events, { ...event(r, 4), parentId: "e32" }] }));
+  assert.deepEqual(count.chunks.map(c => [c.startOrdinal, c.entries.length]), [["0", 16], ["16", 16], ["32", 1]]);
+  const large = events.slice(0, 3);
+  for (const e of large.slice(0, 2)) {
+    e.message.content = "";
+    const remaining = 1024 * 1024 - Buffer.byteLength(JSON.stringify(e));
+    e.message.content = "é".repeat(Math.floor(remaining / 2)) + (remaining % 2 ? "x" : "");
+  }
+  const bytes = prepared(preparation({ ...r, events: [...large, { ...event(r, 4), parentId: "e2" }] }));
+  assert.deepEqual(bytes.chunks.map(c => [c.startOrdinal, c.entries.length]), [["0", 2], ["2", 1]]);
+  assert.equal(bytes.chunks[0].entries.reduce((n, e) => n + Buffer.byteLength(e.rawJson), 0), 2 * 1024 * 1024);
+  for (const c of [...count.chunks, ...bytes.chunks]) assert.ok(c.entries.length <= 16 && c.entries.reduce((n, e) => n + Buffer.byteLength(e.rawJson), 0) <= 2 * 1024 * 1024);
+  large[0].message.content = "x".repeat(2 * 1024 * 1024);
+  assert.deepEqual(prepareInitialHistorySnapshot(preparation({ ...r, events: [...large, { ...event(r, 4), parentId: "e2" }] })), { status: "refused", code: "LIMIT_EXCEEDED" });
+});
+
+test("empty pre-admission prefix has SHA256(empty), zero framed bytes and no chunks", () => {
+  const r = fixture(), input = preparation({ ...r, events: [{ ...event(r, 4), parentId: null }] });
+  const result = prepared(input);
+  assert.deepEqual(result.chunks, []);
+  assert.equal(result.descriptor.expectedEventCount, "0");
+  assert.equal(result.descriptor.expectedEncodedBytes, "0");
+  assert.equal(result.descriptor.snapshotDigest, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+});
 
 test("initial boundary is the exclusive exact admission, retaining header, notice and generated summary", () => {
   const r = fixture(), before = JSON.stringify(r), extent = ok(r);
