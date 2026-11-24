@@ -1,7 +1,12 @@
 import { types } from "node:util";
-import { admissionDescriptor, id, optionalId, plainData, scopeKeys, text } from "@efpiva/observational-memory/admission-wire";
+import { createHash } from "node:crypto";
+import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, text } from "@efpiva/observational-memory/admission-wire";
 import type { AdmissionDescriptor } from "@efpiva/observational-memory/admission-wire";
-import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import type { CapturedTurn, RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import { historicalEntry, historicalDescriptor } from "@efpiva/observational-memory/historical-source-input";
+import type { HistoricalDescriptor } from "@efpiva/observational-memory/historical-source-input";
+import type { HistoricalEntryPage } from "@efpiva/observational-memory/runtime-store";
+import { supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
 import { decodeSourceEvent, MAX_CAPTURED_EVENT_BYTES, SOURCE_EVENT_PROFILE } from "./source-event.ts";
 
 /** Post-read ceilings, not bounds on the public reader's materialization. */
@@ -179,6 +184,104 @@ export function matchInitialHistoryBoundary(request: HistoryCorrespondenceReques
     return Object.freeze({ status: "ok", extent: Object.freeze({ endOrdinalExclusive: boundary,
       boundaryEntryId: target.admission.anchor.entryId, prefixEncodedBytes: prefixBytes,
       retainedEventCount: events.length, retainedEncodedBytes: total }) });
+  } catch (error) {
+    return Object.freeze({ status: "refused", code: error instanceof Refusal ? error.code : "INVALID_DATA" });
+  }
+}
+
+/** One complete bound historical body read, not a whole-snapshot search budget. */
+export const DELAYED_OVERLAP_LIMITS = Object.freeze({ maxEntries: 16, maxEncodedBytes: 2 * 1024 * 1024,
+  maxDeliveryBytes: 4 * 1024 * 1024, maxDeliveryMessages: 4096 });
+export interface DelayedHistoryOverlapRequest {
+  readonly captureScope: Readonly<RuntimeScope>;
+  readonly capture: Readonly<CapturedTurn>;
+  /** Independent protected source binding. Never fill its generation from the capture. */
+  readonly historicalScope: Readonly<RuntimeScope>;
+  readonly descriptor: Readonly<HistoricalDescriptor>;
+  /** Previously verified sealed entries from a validated endpoint lookup, including every
+   * intervening event. The page carries its own descriptor for stale-binding checks. */
+  readonly interval: Readonly<HistoricalEntryPage>;
+}
+export interface DelayedHistoryOverlapCandidate {
+  readonly captureScope: Readonly<RuntimeScope>;
+  readonly recordedRevision: string;
+  readonly target: Readonly<AdmissionDescriptor>;
+  readonly descriptor: Readonly<HistoricalDescriptor>;
+  readonly startOrdinal: string;
+  readonly endOrdinalExclusive: string;
+}
+export type DelayedHistoryOverlapResult = { readonly status: "candidate"; readonly interval: DelayedHistoryOverlapCandidate }
+  | { readonly status: "refused"; readonly code: HistoryCorrespondenceCode };
+function ownedScope(value: unknown): RuntimeScope {
+  const s = plainData(value, scopeKeys);
+  for (const k of scopeKeys) s[k] = k === "nativeGeneration" ? optionalId(s[k]) : id(s[k]);
+  return Object.freeze({ ...s }) as unknown as RuntimeScope;
+}
+
+/** Pure complete-interval correspondence only. Preconditions: the descriptor names the
+ * already verified sealed initial prefix, and the lookup uses the sealed store's
+ * UNIQUE(scope, import_id, native_entry_id) plus the validated intake chain. A supplied
+ * slice cannot prove global endpoint uniqueness, sealing or the snapshot digest.
+ *
+ * A candidate proves neither historical examination nor accepted-source coverage. It is
+ * not a persisted disposition, scheduling decision, permission or cross-generation handoff.
+ * Any refusal, including missing/incomplete input, is not proof that a capture is new.
+ */
+export function matchDelayedHistoryOverlap(request: DelayedHistoryOverlapRequest): DelayedHistoryOverlapResult {
+  try {
+    const captureScope = ownedScope(request.captureScope), historicalScope = ownedScope(request.historicalScope);
+    // Compare the exact eight owner fields while retaining both full source scopes.
+    for (const k of scopeKeys) if (k !== "nativeGeneration" && captureScope[k] !== historicalScope[k]) refuse("ANCHOR_MISMATCH");
+    const descriptor = historicalDescriptor(request.descriptor, historicalScope);
+    if (!supportedHistoricalSourceFormat(descriptor.sourceFormat)) refuse("UNSUPPORTED_SOURCE");
+    const page = plainData(request.interval, ["descriptor", "entries", "nextOrdinal"]);
+    if (canonical(historicalDescriptor(page.descriptor, historicalScope), 32768) !== canonical(descriptor, 32768)) refuse("ANCHOR_MISMATCH");
+    const captured = plainData(request.capture, ["recordedRevision", "target", "captureFormat", "messagesJson"]);
+    const recordedRevision = counter(captured.recordedRevision, "9223372036854775807", true);
+    const target = admissionDescriptor(captured.target, captureScope as unknown as Data);
+    if (captured.captureFormat !== "delivered-messages-json-v1") refuse("INVALID_DATA");
+    const messagesJson = text(captured.messagesJson, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes);
+    // Hash the exact saved spelling, before parsing or canonical comparison.
+    if (createHash("sha256").update("om-delivered-messages-json-v1\0").update(messagesJson).digest("hex") !== target.deliveredMessagesDigest.value) refuse("ANCHOR_MISMATCH");
+    const messages: unknown = JSON.parse(messagesJson);
+    if (!Array.isArray(messages) || !messages.length) refuse("INVALID_DATA");
+    if (messages.length > DELAYED_OVERLAP_LIMITS.maxDeliveryMessages) refuse("LIMIT_EXCEEDED");
+    canonical(messages, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes);
+    if (object(messages[0]).role !== target.admission.role) refuse("ANCHOR_MISMATCH");
+    const es = page.entries;
+    if (!Array.isArray(es) || types.isProxy(es)) refuse("INVALID_DATA");
+    if (es.length > DELAYED_OVERLAP_LIMITS.maxEntries) refuse("LIMIT_EXCEEDED");
+    if (!es.length) refuse("ANCHOR_MISSING");
+    let total = 0, start = "", firstEntryId = "", previous: string | null = null;
+    const seen = new Set<string>(), bodies: unknown[] = [];
+    for (let i = 0; i < es.length; ++i) {
+      const item = Object.getOwnPropertyDescriptor(es, String(i));
+      if (!item || !("value" in item) || !item.enumerable) refuse("INVALID_DATA");
+      // Existing validator binds ordinal, descriptor-derived source ID, raw body digest,
+      // origin and native/source metadata. No snapshot rehydration or digest invention.
+      const e = historicalEntry(item.value, descriptor);
+      total += Buffer.byteLength(e.rawJson);
+      if (total > DELAYED_OVERLAP_LIMITS.maxEncodedBytes) refuse("LIMIT_EXCEEDED");
+      if (i === 0) { start = e.ordinal; firstEntryId = e.native.entryId; }
+      if (e.ordinal !== String(BigInt(start) + BigInt(i)) || seen.has(e.native.entryId)) refuse("INVALID_CHAIN");
+      seen.add(e.native.entryId);
+      const raw: unknown = JSON.parse(e.rawJson), json = canonical(raw, MAX_CAPTURED_EVENT_BYTES), event = object(raw);
+      if (event.id !== e.native.entryId || event.parentId !== e.native.parentEntryId) refuse("INVALID_CHAIN");
+      if (i && event.parentId !== previous) refuse("INVALID_CHAIN");
+      previous = e.native.entryId;
+      // Never strip a runtime/custom envelope or skip an interleaved non-message entry.
+      if (event.type !== "message" || !["user", "assistant", "toolResult"].includes(object(event.message).role as string)) refuse("UNSUPPORTED_SOURCE");
+      validateEvent(event, json);
+      bodies.push(event.message);
+    }
+    const endOrdinalExclusive = String(BigInt(start) + BigInt(es.length));
+    if (page.nextOrdinal !== endOrdinalExclusive) refuse("INVALID_CHAIN");
+    if (firstEntryId !== target.admission.anchor.entryId || previous !== target.terminal.entryId) refuse("ANCHOR_MISSING");
+    if (bodies.length !== messages.length || canonical(bodies, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes) !== canonical(messages, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes)) refuse("ANCHOR_MISMATCH");
+    Object.freeze(target.owner); Object.freeze(target.admission.anchor); Object.freeze(target.admission);
+    Object.freeze(target.terminal); Object.freeze(target.deliveredMessagesDigest); Object.freeze(target);
+    return Object.freeze({ status: "candidate", interval: Object.freeze({ captureScope, recordedRevision, target, descriptor,
+      startOrdinal: start, endOrdinalExclusive }) });
   } catch (error) {
     return Object.freeze({ status: "refused", code: error instanceof Refusal ? error.code : "INVALID_DATA" });
   }
