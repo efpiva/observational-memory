@@ -1,0 +1,134 @@
+import { id, plainData, scopeKeys, text } from "@efpiva/observational-memory/admission-wire";
+import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import type { CapturedTurn, RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import { digest } from "@efpiva/observational-memory/stage-store-wire";
+import { PLUGIN_ID } from "./capture-data.ts";
+import { HISTORY_INTAKE_LIMITS, ownHistoryCapturedTurn, prepareInitialHistorySnapshot } from "./history-correspondence.ts";
+import type { HistoryIntakeLimits, InitialHistorySnapshotResult } from "./history-correspondence.ts";
+import { HISTORICAL_RETAINED_SOURCE_FORMAT } from "./historical-source-profile.ts";
+import type { Placement } from "./storage-identity.ts";
+
+const PUBLIC_MODULE = "openclaw/plugin-sdk/session-store-runtime";
+export interface NativeHistoryRead {
+  readonly agentId: string; readonly sessionKey: string; readonly sessionId: string; readonly storePath: string;
+}
+/** Trusted public SDK module, loaded only inside this background acquisition. */
+export interface HistoryIntakeSdk { loadTranscriptEvents(request: NativeHistoryRead): Promise<unknown> }
+export type HistoryIntakeModuleLoader = (specifier: typeof PUBLIC_MODULE) => Promise<HistoryIntakeSdk>;
+export interface HistoryIntakeRequest {
+  /** Host-verified configured logical locator, not a path derived from a session key. */
+  readonly locator: NativeHistoryRead;
+  /** Separately verified association of that configured locator to the physical store. */
+  readonly physicalStore: Readonly<Placement>;
+  readonly captureScope: Readonly<RuntimeScope>;
+  readonly historicalScope: Readonly<RuntimeScope>;
+  readonly capture: Readonly<CapturedTurn>;
+  readonly windowId: string;
+  readonly configurationRevision: string;
+  readonly hostProfile: "openclaw-2026.11.5";
+  readonly sourceFormat: typeof HISTORICAL_RETAINED_SOURCE_FORMAT;
+  readonly importId: string;
+  readonly limits: Readonly<HistoryIntakeLimits>;
+}
+export interface NativeHistoryContainerBinding extends Omit<HistoryIntakeRequest, "capture"> {
+  readonly operation: "native_history_container_read";
+  readonly boundary: Readonly<Omit<CapturedTurn, "messagesJson">>;
+}
+/** REQUIRED private, invocation-local background capability, not a boolean or captured-body
+ * grant. The future SessionAccess/driver must implement this with actual container policy,
+ * durable initial-boundary verification and supervised lifecycle ownership. Both checkCurrent
+ * and guard must freshly verify exact session/configured locator/physical store, source owner,
+ * window, saved boundary, config/profile and operation-specific authority against this binding.
+ * guard must authorize this full container (including the suffix) before invoking read, then
+ * recheck authority before release. It must not lend a foreground fence or model/tool authority.
+ * This interface consumes a grant; it does not create one or attach any normal route.
+ */
+export interface NativeHistoryContainerCapability {
+  assertLive(): void;
+  checkCurrent(binding: NativeHistoryContainerBinding): Promise<void>;
+  guard<T>(binding: NativeHistoryContainerBinding, read: () => Promise<T>): Promise<T>;
+}
+type PreparedSnapshot = Extract<InitialHistorySnapshotResult, { status: "prepared" }>;
+const unavailable = (): never => { throw new Error("OM_HISTORY_INTAKE_UNAVAILABLE"); };
+function path(value: unknown): string {
+  const p = text(value, 4096);
+  if (p.includes("\0")) return unavailable();
+  return p; // Preserve the host-verified spelling; no resolution, environment or I/O.
+}
+function ownRequest(value: HistoryIntakeRequest) {
+  const r = plainData(value, ["locator", "physicalStore", "captureScope", "historicalScope", "capture", "windowId",
+    "configurationRevision", "hostProfile", "sourceFormat", "importId", "limits"]);
+  const captureScope = Object.freeze(runtimeScope(r.captureScope)), historicalScope = Object.freeze(runtimeScope(r.historicalScope));
+  for (const k of scopeKeys) if (k !== "nativeGeneration" && captureScope[k] !== historicalScope[k]) return unavailable();
+  const { capture, messages } = ownHistoryCapturedTurn(r.capture as CapturedTurn, captureScope);
+  if (capture.target.owner.engineId !== PLUGIN_ID || capture.target.owner.pluginId !== PLUGIN_ID) return unavailable();
+  const l = plainData(r.locator, ["agentId", "sessionKey", "sessionId", "storePath"]);
+  const locator = Object.freeze({ agentId: id(l.agentId), sessionKey: id(l.sessionKey), sessionId: id(l.sessionId), storePath: path(l.storePath) });
+  for (const k of ["agentId", "sessionKey", "sessionId"] as const) if (locator[k] !== captureScope[k]) return unavailable();
+  const p = plainData(r.physicalStore, ["stateRoot", "agentId", "nativeStoreId"]);
+  const physicalStore = Object.freeze({ stateRoot: path(p.stateRoot), agentId: id(p.agentId), nativeStoreId: id(p.nativeStoreId) });
+  if (physicalStore.agentId !== locator.agentId || physicalStore.nativeStoreId !== captureScope.nativeStoreId) return unavailable();
+  if (r.hostProfile !== "openclaw-2026.11.5" || r.sourceFormat !== HISTORICAL_RETAINED_SOURCE_FORMAT) return unavailable();
+  const rawLimits = plainData(r.limits, ["maxEvents", "maxEncodedBytes", "maxEventBytes"]);
+  for (const k of Object.keys(HISTORY_INTAKE_LIMITS) as (keyof HistoryIntakeLimits)[]) {
+    const n = rawLimits[k];
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > HISTORY_INTAKE_LIMITS[k]) return unavailable();
+  }
+  const limits = Object.freeze({ ...rawLimits }) as unknown as Readonly<HistoryIntakeLimits>;
+  const binding: NativeHistoryContainerBinding = Object.freeze({ operation: "native_history_container_read", locator, physicalStore,
+    captureScope, historicalScope, boundary: Object.freeze({ recordedRevision: capture.recordedRevision, target: capture.target, captureFormat: capture.captureFormat }),
+    windowId: id(r.windowId), configurationRevision: digest(r.configurationRevision), hostProfile: r.hostProfile,
+    sourceFormat: r.sourceFormat, importId: id(r.importId), limits });
+  return { binding, firstDeliveredMessage: messages[0] };
+}
+
+/** Internal acquisition consumer only. Inert until a private owner supplies real durable
+ * boundary/container authority (Tasks 3/4/6). No grant defaults, persistence or registration.
+ * The public full-array read has no cursor, generation token, maxBytes or cancellation.
+ * Its suffix is never returned. Post-read bounds are not native resource qualification.
+ * The returned promise holds through actual issued-read settlement even if guard revokes
+ * early; the owner must supervise this promise, not race it against local abort.
+ */
+export async function acquireInitialHistorySnapshot(request: HistoryIntakeRequest, capability: NativeHistoryContainerCapability,
+  loadModule: HistoryIntakeModuleLoader = specifier => import(specifier)): Promise<PreparedSnapshot> {
+  try {
+    // All protected request data, including the complete saved byte container and its
+    // admission identity, is owned and checked synchronously before the first await.
+    const { binding, firstDeliveredMessage } = ownRequest(request);
+    if (!capability || typeof capability.assertLive !== "function" || typeof capability.checkCurrent !== "function"
+      || typeof capability.guard !== "function" || typeof loadModule !== "function") return unavailable();
+    // Retain the capability's receiver and methods, not mutable caller selections.
+    const live = capability.assertLive.bind(capability), check = capability.checkCurrent.bind(capability), guard = capability.guard.bind(capability);
+    live(); await check(binding); live();
+    const sdk = await loadModule(PUBLIC_MODULE); live();
+    const method = sdk?.loadTranscriptEvents;
+    if (typeof method !== "function") return unavailable();
+    const read = method.bind(sdk);
+    const issued: { open: boolean; attempts: number; pending?: Promise<PreparedSnapshot> } = { open: true, attempts: 0 };
+    let failed = false;
+    try {
+      await guard(binding, () => {
+        if (!issued.open || ++issued.attempts !== 1) return unavailable();
+        live(); // Last synchronous check immediately before the single host call.
+        issued.pending = (async () => {
+          const raw = await read(binding.locator);
+          // Capture at delivery, before guard/checkCurrent can cross another await.
+          const snapshot = prepareInitialHistorySnapshot({ events: raw as readonly unknown[], captureScope: binding.captureScope,
+            historicalScope: binding.historicalScope, target: binding.boundary.target, firstDeliveredMessage,
+            importId: binding.importId, limits: binding.limits });
+          if (snapshot.status !== "prepared") return unavailable();
+          return snapshot;
+        })();
+        return issued.pending;
+      });
+    } catch { failed = true; }
+    finally { issued.open = false; }
+    // Even an early guard rejection must not release supervision while the host read
+    // is still in flight. No abort race, retry, second read or raw-result exposure.
+    let snapshot: PreparedSnapshot | undefined;
+    try { if (issued.pending) snapshot = await issued.pending; } catch { failed = true; }
+    if (failed || issued.attempts !== 1 || !snapshot) return unavailable();
+    live(); await check(binding); live();
+    return snapshot;
+  } catch { return unavailable(); } // Never echo host errors, paths, source bytes or policy details.
+}

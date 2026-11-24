@@ -290,6 +290,34 @@ function ownedScope(value: unknown): RuntimeScope {
   return Object.freeze({ ...s }) as unknown as RuntimeScope;
 }
 
+function freezeJson(value: unknown): void {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) freezeJson(child);
+    Object.freeze(value);
+  }
+}
+
+/** Internal protected-data ownership, not a read grant. Verify the complete saved byte
+ * container before deriving any first message. Shared by intake and delayed overlap. */
+export function ownHistoryCapturedTurn(value: Readonly<CapturedTurn>, scope: Readonly<RuntimeScope>): {
+  readonly capture: Readonly<CapturedTurn>; readonly messages: readonly unknown[];
+} {
+  const captured = plainData(value, ["recordedRevision", "target", "captureFormat", "messagesJson"]);
+  const recordedRevision = counter(captured.recordedRevision, "9223372036854775807", true);
+  const target = admissionDescriptor(captured.target, ownedScope(scope) as unknown as Data);
+  if (captured.captureFormat !== "delivered-messages-json-v1") refuse("INVALID_DATA");
+  const messagesJson = text(captured.messagesJson, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes);
+  // Hash the exact saved spelling, before parsing or canonical comparison.
+  if (createHash("sha256").update("om-delivered-messages-json-v1\0").update(messagesJson).digest("hex") !== target.deliveredMessagesDigest.value) refuse("ANCHOR_MISMATCH");
+  const messages: unknown = JSON.parse(messagesJson);
+  if (!Array.isArray(messages) || !messages.length) refuse("INVALID_DATA");
+  if (messages.length > DELAYED_OVERLAP_LIMITS.maxDeliveryMessages) refuse("LIMIT_EXCEEDED");
+  canonical(messages, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes);
+  if (object(messages[0]).role !== target.admission.role) refuse("ANCHOR_MISMATCH");
+  freezeJson(messages); freezeJson(target);
+  return Object.freeze({ capture: Object.freeze({ recordedRevision, target, captureFormat: "delivered-messages-json-v1", messagesJson }), messages });
+}
+
 /** Pure complete-interval correspondence only. Preconditions: the descriptor names the
  * already verified sealed initial prefix, and the lookup uses the sealed store's
  * UNIQUE(scope, import_id, native_entry_id) plus the validated intake chain. A supplied
@@ -308,18 +336,7 @@ export function matchDelayedHistoryOverlap(request: DelayedHistoryOverlapRequest
     if (!supportedHistoricalSourceFormat(descriptor.sourceFormat)) refuse("UNSUPPORTED_SOURCE");
     const page = plainData(request.interval, ["descriptor", "entries", "nextOrdinal"]);
     if (canonical(historicalDescriptor(page.descriptor, historicalScope), 32768) !== canonical(descriptor, 32768)) refuse("ANCHOR_MISMATCH");
-    const captured = plainData(request.capture, ["recordedRevision", "target", "captureFormat", "messagesJson"]);
-    const recordedRevision = counter(captured.recordedRevision, "9223372036854775807", true);
-    const target = admissionDescriptor(captured.target, captureScope as unknown as Data);
-    if (captured.captureFormat !== "delivered-messages-json-v1") refuse("INVALID_DATA");
-    const messagesJson = text(captured.messagesJson, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes);
-    // Hash the exact saved spelling, before parsing or canonical comparison.
-    if (createHash("sha256").update("om-delivered-messages-json-v1\0").update(messagesJson).digest("hex") !== target.deliveredMessagesDigest.value) refuse("ANCHOR_MISMATCH");
-    const messages: unknown = JSON.parse(messagesJson);
-    if (!Array.isArray(messages) || !messages.length) refuse("INVALID_DATA");
-    if (messages.length > DELAYED_OVERLAP_LIMITS.maxDeliveryMessages) refuse("LIMIT_EXCEEDED");
-    canonical(messages, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes);
-    if (object(messages[0]).role !== target.admission.role) refuse("ANCHOR_MISMATCH");
+    const { capture: { recordedRevision, target }, messages } = ownHistoryCapturedTurn(request.capture, captureScope);
     const es = page.entries;
     if (!Array.isArray(es) || types.isProxy(es)) refuse("INVALID_DATA");
     if (es.length > DELAYED_OVERLAP_LIMITS.maxEntries) refuse("LIMIT_EXCEEDED");
@@ -368,8 +385,6 @@ export function matchDelayedHistoryOverlap(request: DelayedHistoryOverlapRequest
     if (page.nextOrdinal !== endOrdinalExclusive) refuse("INVALID_CHAIN");
     if (firstEntryId !== target.admission.anchor.entryId || previous !== target.terminal.entryId) refuse("ANCHOR_MISSING");
     if (bodies.length !== messages.length || canonical(bodies, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes) !== canonical(messages, DELAYED_OVERLAP_LIMITS.maxDeliveryBytes)) refuse("ANCHOR_MISMATCH");
-    Object.freeze(target.owner); Object.freeze(target.admission.anchor); Object.freeze(target.admission);
-    Object.freeze(target.terminal); Object.freeze(target.deliveredMessagesDigest); Object.freeze(target);
     return Object.freeze({ status: "candidate", interval: Object.freeze({ captureScope, recordedRevision, target, descriptor,
       startOrdinal: start, endOrdinalExclusive }) });
   } catch (error) {
