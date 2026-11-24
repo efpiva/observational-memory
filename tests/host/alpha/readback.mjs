@@ -45,7 +45,7 @@ export async function carrierFormatter(installed) {
   return (await import(pathToFileURL(path.join(installed, 'dist/host/projection-content.js')))).projectionCarrier;
 }
 /** Recheck the installed native cost owner using exact audited selected originals. */
-export async function compactReduction(installed, selection, audit, finalWire) {
+export async function compactReduction(installed, selection, audit, finalWire, requests = []) {
   const { loadPackagedNativeBinding } = await installedCore(installed);
   const { projectionContent } = await import(pathToFileURL(path.join(installed, 'dist/host/projection-content.js')));
   const source = selection.selected.manifest.source;
@@ -58,7 +58,7 @@ export async function compactReduction(installed, selection, audit, finalWire) {
     return matches[0].message;
   });
   assert.equal(originals.length, source.selectedPrefixMessageCount);
-  const carrier = deliveredCarrier(finalWire, selection, await carrierFormatter(installed));
+  const carrier = deliveredCarrier(finalWire, selection, await carrierFormatter(installed), requests);
   const result = await loadPackagedNativeBinding().compareProjectionCost({
     scope: selection.selected.manifest.state.scope,
     next: { source, carrierText: carrier }, baseline: { kind: 'raw', reason: 'absent' }, originals: projectionContent(originals),

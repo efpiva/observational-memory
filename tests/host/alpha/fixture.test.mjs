@@ -62,17 +62,17 @@ const selection = { selected: { head: { selectionId: 'independent-saved-S1' }, m
   emittedBytes: Buffer.byteLength(rendering), textSha256: createHash('sha256').update(rendering).digest('hex'), selectedIds: ['record-id-1','record-id-2'],
 } } } };
 function run(carrier = projectionCarrier(rendering), metadata = selection, hookCarrier) {
-  return delivered({ event: { systemPrompt: 'guidance', historyMessages: [{ role: 'user', content: hookCarrier ?? 'removed seed' }], runId: 'actual-hook' } }, { messages: [
+  return delivered({ event: { systemPrompt: 'guidance', historyMessages: [{ role: 'user', content: hookCarrier ?? 'removed seed' }], runId: 'actual-hook' } }, { input: [
     { role: 'system', content: 'guidance' }, { role: 'user', content: `host frame\n${carrier}\nend frame` }, { role: 'user', content: 'UNIQUE_ALPHA_SUFFIX' }, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'UNIQUE_ALPHA_CURRENT' },
   ] }, { selection: metadata, projectionCarrier, removed: 'removed seed', suffix: 'UNIQUE_ALPHA_SUFFIX', current: 'UNIQUE_ALPHA_CURRENT' });
 }
 test('saved carrier singleton accepts different IDs with equal text and retains order checks', () => {
   const hook = { event: { systemPrompt: 'guidance', historyMessages: [{ role: 'user', content: 'removed seed' }], runId: 'actual-hook' } };
-  const wire = { messages: [{ role: 'user', content: projectionCarrier(rendering) }, { role: 'user', content: 'UNIQUE_ALPHA_SUFFIX' }, { role: 'user', content: 'UNIQUE_ALPHA_CURRENT' }] };
+  const wire = { input: [{ role: 'user', content: projectionCarrier(rendering) }, { role: 'user', content: 'UNIQUE_ALPHA_SUFFIX' }, { role: 'user', content: 'UNIQUE_ALPHA_CURRENT' }] };
   const input = { selection, projectionCarrier, removed: 'removed seed', suffix: 'UNIQUE_ALPHA_SUFFIX', current: 'UNIQUE_ALPHA_CURRENT' };
   assert.equal(delivered(hook, wire, input).selectedCarrierOnceInUser, true);
-  for (const messages of [[...wire.messages].reverse(), [...wire.messages, wire.messages[1]], [...wire.messages, { role: 'user', content: 'removed seed' }]])
-    assert.throws(() => delivered(hook, { messages }, input));
+  for (const items of [[...wire.input].reverse(), [...wire.input, wire.input[1]], [...wire.input, { role: 'user', content: 'removed seed' }]])
+    assert.throws(() => delivered(hook, { input: items }, input));
 });
 test('raw initial A with exact final user carrier passes; missing wrong duplicate and mismatched initial carrier refuse', () => {
   assert.equal(run().selectedCarrierOnceInUser, true);
@@ -84,19 +84,37 @@ test('raw initial A with exact final user carrier passes; missing wrong duplicat
   assert.throws(() => run(projectionCarrier(rendering), selection, projectionCarrier('different hook')));
   assert.throws(() => run(projectionCarrier(rendering), selection, projectionCarrier(rendering).repeat(2)));
 });
+test('available exact Responses chain retains carrier suffix and current order without promoting call payloads', () => {
+  const carrier = projectionCarrier(rendering);
+  const hook = { event: { historyMessages: [{ role: 'user', content: 'removed seed' }] } };
+  const body = { model: 'synthetic-source', input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: carrier }] }, { role: 'user', content: 'UNIQUE_ALPHA_SUFFIX' }] };
+  const prior = { body, response: { id: 'resp_invented_prior', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'invented reply' }] }] } };
+  const wire = { model: body.model, previous_response_id: prior.response.id, input: [{ role: 'user', content: 'UNIQUE_ALPHA_CURRENT' },
+    { type: 'function_call', arguments: carrier }, { type: 'function_call_output', output: carrier }, { type: 'reasoning', encrypted_content: carrier }], metadata: { text: carrier }, tools: [{ description: carrier }] };
+  const input = { selection, projectionCarrier, removed: 'removed seed', suffix: 'UNIQUE_ALPHA_SUFFIX', current: 'UNIQUE_ALPHA_CURRENT', requests: [prior] };
+  assert.equal(delivered(hook, wire, input).selectedCarrierOnceInUser, true);
+  assert.throws(() => delivered(hook, wire, { ...input, requests: [] }), /exact_prior_response_required/);
+  const changed = structuredClone(prior); changed.body.input[0].content[0].text = projectionCarrier('not saved');
+  assert.throws(() => delivered(hook, wire, { ...input, requests: [changed] }), /saved_rendering/);
+});
 test('system developer schemas and metadata cannot substitute for exact final user text', () => {
   const carrier = projectionCarrier(rendering);
   const hook = { event: { systemPrompt: 'guidance', historyMessages: [{ role: 'user', content: 'removed seed' }] } };
   const tail = [{ role: 'user', content: 'UNIQUE_ALPHA_SUFFIX' }, { role: 'user', content: 'UNIQUE_ALPHA_CURRENT' }];
   const input = { selection, projectionCarrier, removed: 'removed seed', suffix: 'UNIQUE_ALPHA_SUFFIX', current: 'UNIQUE_ALPHA_CURRENT' };
   for (const role of ['system', 'developer', 'assistant', 'tool'])
-    assert.throws(() => delivered(hook, { messages: [{ role, content: carrier }, ...tail] }, input));
-  for (const messages of [tail, [{ role: 'user', content: 'not carrier', metadata: carrier }, ...tail]])
-    assert.throws(() => delivered(hook, { messages, tools: [{ description: carrier }] }, input));
-  const wire = { messages: [{ role: 'user', content: [{ type: 'text', text: `host frame\n${carrier}\nend frame` }] }, ...tail] };
+    assert.throws(() => delivered(hook, { input: [{ role, content: carrier }, ...tail] }, input));
+  for (const items of [tail, [{ role: 'user', content: 'not carrier', metadata: carrier }, ...tail],
+    [{ type: 'function_call', arguments: carrier }, ...tail], [{ type: 'function_call_output', output: carrier }, ...tail],
+    [{ type: 'reasoning', encrypted_content: carrier }, ...tail]])
+    assert.throws(() => delivered(hook, { input: items, tools: [{ description: carrier }] }, input));
+  const wire = { input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `host frame\n${carrier}\nend frame` }] }, ...tail] };
   assert.equal(delivered(hook, wire, input).selectedCarrierOnceInUser, true);
   for (const role of ['system', 'developer'])
-    assert.throws(() => delivered(hook, { messages: [...wire.messages, { role, content: carrier }] }, input));
+    assert.throws(() => delivered(hook, { input: [...wire.input, { role, content: carrier }] }, input));
+  assert.throws(() => delivered(hook, { ...wire, instructions: carrier }, input));
+  assert.throws(() => delivered(hook, { ...wire, input: [{ role: 'user', content: [{ type: 'text', text: carrier }] }, ...tail] }, input));
+  assert.throws(() => delivered(hook, { ...wire, previous_response_id: 'resp_missing' }, input));
   assert.throws(() => delivered({ event: { ...hook.event, systemPrompt: carrier } }, wire, input));
   assert.throws(() => delivered({ event: { ...hook.event, historyMessages: [{ role: 'user', content: projectionCarrier('wrong') }] } }, wire, input));
 });

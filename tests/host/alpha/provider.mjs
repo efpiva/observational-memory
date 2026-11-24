@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { responsesInput, responseMessages, responseTools, responseToolResult } from './responses-wire.mjs';
 export const marker = 'OM_ALPHA_NONSENSITIVE_HARBOR';
 export const observation = `${marker} observation.`;
 export const reflection = `${marker} reflection.`;
@@ -21,24 +22,46 @@ export function observerHasSeed(candidate) {
 }
 export function createProvider({ root, rows, record, phase, fail }) {
   const requests = [], workers = new Map(), actors = new Map(), pending = new Set(), sockets = new Set();
+  const namespace = randomUUID().replaceAll('-', '');
   let count = 0;
-  function respond(res, body, text, call) {
-    const id = `alpha-${count}`, chunk = (delta, finish_reason = null) => ({ id, object: 'chat.completion.chunk', created: 1805750000, model: body.model, choices: [{ index: 0, delta, finish_reason }] });
-    const frames = [chunk({ role: 'assistant', content: '' }), chunk({ content: text }), ...(call ? [chunk({ tool_calls: [{ index: 0, ...call }] })] : []), chunk({}, call ? 'tool_calls' : 'stop'), { id, object: 'chat.completion.chunk', created: 1805750000, model: body.model, choices: [], usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 } }];
+  function respond(res, row, text, call) {
+    const id = `resp_${namespace}_${row.order}`, messageId = `msg_${namespace}_${row.order}`;
+    const part = { type: 'output_text', text, annotations: [], logprobs: [] };
+    const message = { type: 'message', id: messageId, role: 'assistant', status: 'completed', phase: call ? 'commentary' : 'final_answer', content: [part] };
+    const output = [message, ...(call ? [call] : [])];
+    const response = { id, object: 'response', created_at: 1805750000, model: row.body.model, status: 'completed', error: null, incomplete_details: null, output, usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 40, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 140 } };
+    const frames = [], frame = (type, fields) => frames.push({ type, sequence_number: frames.length, ...fields });
+    frame('response.created', { response: { ...response, status: 'in_progress', output: [], usage: null } });
+    frame('response.in_progress', { response: { ...response, status: 'in_progress', output: [], usage: null } });
+    frame('response.output_item.added', { output_index: 0, item: { ...message, status: 'in_progress', content: [] } });
+    frame('response.content_part.added', { output_index: 0, item_id: messageId, content_index: 0, part: { ...part, text: '' } });
+    frame('response.output_text.delta', { output_index: 0, item_id: messageId, content_index: 0, delta: text, logprobs: [] });
+    frame('response.output_text.done', { output_index: 0, item_id: messageId, content_index: 0, text, logprobs: [] });
+    frame('response.content_part.done', { output_index: 0, item_id: messageId, content_index: 0, part });
+    frame('response.output_item.done', { output_index: 0, item: message });
+    if (call) {
+      frame('response.output_item.added', { output_index: 1, item: { ...call, status: 'in_progress', arguments: '' } });
+      frame('response.function_call_arguments.delta', { output_index: 1, item_id: call.id, delta: call.arguments });
+      frame('response.function_call_arguments.done', { output_index: 1, item_id: call.id, name: call.name, arguments: call.arguments });
+      frame('response.output_item.done', { output_index: 1, item: call });
+    }
+    frame('response.completed', { response });
+    row.response = response;
     res.writeHead(200, { 'content-type': 'text/event-stream', Connection: 'close' });
-    res.end(frames.map(f => `data: ${JSON.stringify(f)}\n\n`).join('') + 'data: [DONE]\n\n');
+    res.end(frames.map(f => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join(''));
   }
   async function handle(req, res) {
     assert.ok(++count <= 64, 'finite_http_bound'); const order = count;
-    assert.equal(req.method, 'POST'); assert.equal(req.url, '/v1/chat/completions');
+    assert.equal(req.method, 'POST'); assert.equal(req.url, '/v1/responses');
     const chunks = []; let size = 0;
     for await (const chunk of req) { size += chunk.length; assert.ok(size <= 1048576); chunks.push(chunk); }
     const raw = Buffer.concat(chunks), body = JSON.parse(raw);
-    assert.equal(body.stream, true); assert.ok(body.messages.length <= 128);
+    assert.equal(body.stream, true);
+    const inputItems = responsesInput(body, requests), messages = responseMessages(body, requests), tools = responseTools(body);
     writeFileSync(`${root}/request-${order}.json`, raw, { mode: 0o600, flag: 'wx' });
     const row = { order, phase: phase(), body, sha256: createHash('sha256').update(raw).digest('hex') }; requests.push(row);
     record('http-request', { order, phase: phase(), model: body.model, sha256: row.sha256 });
-    const call = (name, args, id = `alpha-tool-${order}`) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+    const call = (name, args) => ({ id: `fc_${namespace}_${order}`, call_id: `call_${namespace}_${order}`, type: 'function_call', status: 'completed', name, arguments: JSON.stringify(args) });
     if (body.model === 'synthetic-http') {
       const inputs = rows().filter(r => r.kind === 'llm_input' && r.context.agentId === 'om-fixture-worker');
       const input = inputs.at(-1); assert.ok(input, 'public_worker_input_missing');
@@ -48,37 +71,43 @@ export function createProvider({ root, rows, record, phase, fail }) {
       assert.ok(['observer','reflector'].includes(candidate.stage));
       // Match the exact public input prompt to the transported user text, not
       // a marker appearing somewhere in tools/system/serialized metadata.
-      assert.ok(body.messages.some(m => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith(e.prompt)));
-      const key = e.runId; const turn = workers.get(key) ?? 0; assert.ok(turn < 2, 'worker_turn_bound'); workers.set(key, turn + 1);
+      assert.ok(messages.some(m => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith(e.prompt)));
+      const key = e.runId; const previous = workers.get(key); const turn = previous ? 1 : 0;
+      assert.ok(!previous?.complete, 'worker_turn_bound');
       const names = candidate.stage === 'observer' ? ['validate_source_entry_ids','record_observations'] : ['validate_supporting_observation_ids','record_reflections'];
-      assert.deepEqual(body.tools.map(t => t.function.name).sort(), [...names].sort());
+      assert.deepEqual(tools.map(t => t.name).sort(), [...names].sort());
       if (turn) {
-        const tool = body.messages.filter(m => m.role === 'tool').at(-1); assert.ok(tool); assert.equal(JSON.parse(tool.content).status, 'complete');
-        record('worker-complete-result', { runId: key, stage: candidate.stage, result: JSON.parse(tool.content) });
-        return respond(res, body, 'Canned submission finished.');
+        const result = responseToolResult(inputItems, previous.call); assert.equal(result.status, 'complete');
+        workers.set(key, { ...previous, complete: true });
+        record('worker-complete-result', { runId: key, stage: candidate.stage, result });
+        return respond(res, row, 'Canned submission finished.');
       }
       const observer = candidate.stage === 'observer';
       const hasSeed = observer ? observerHasSeed(candidate) : candidate.observations.some(o => o.text === observation);
       const ids = observer ? candidate.sourceMetadata.map(s => s.sourceId) : candidate.observations.map(o => o.id);
       const proposal = { outcome: 'complete', records: hasSeed ? [{ text: observer ? observation : reflection, importance: 'high', proposedClassification: { state: 'not_configured' }, [observer ? 'sourceEntryIds' : 'supportingObservationIds']: ids }] : [] };
       record('worker-proposal', { runId: key, candidate, proposal });
-      return respond(res, body, 'Submit canned bounded memory.', call(names[1], proposal));
+      const submission = call(names[1], proposal); workers.set(key, { call: submission, complete: false });
+      return respond(res, row, 'Submit canned bounded memory.', submission);
     }
     assert.equal(body.model, 'synthetic-source');
     const current = phase();
     if (['own','reset','foreign','deleted'].includes(current)) {
-      const turn = actors.get(current) ?? 0; assert.ok(turn < 2, 'actor_turn_bound'); actors.set(current, turn + 1);
+      const previous = actors.get(current); const turn = previous ? 1 : 0; assert.ok(!previous?.complete, 'actor_turn_bound');
       if (turn) {
-        const tool = body.messages.filter(m => m.role === 'tool').at(-1); assert.ok(tool);
-        record('actor-result', { phase: current, result: JSON.parse(tool.content) });
-        return respond(res, body, 'Canned recall finished.');
+        const result = responseToolResult(inputItems, previous.call);
+        actors.set(current, { ...previous, complete: true });
+        record('actor-result', { phase: current, result });
+        return respond(res, row, 'Canned recall finished.');
       }
       const input = rows().filter(r => r.kind === 'llm_input' && r.context.agentId === 'main').at(-1); assert.ok(input);
       const match = new RegExp(`OM_ALPHA_${current.toUpperCase()} id=([^\\s]+)`).exec(input.event.prompt); assert.ok(match, 'current_public_actor_prompt');
-      assert.ok(body.tools.some(t => t.function.name === 'om_recall'));
-      return respond(res, body, 'Read exact authorized memory.', call('om_recall', { id: match[1] }));
+      assert.ok(messages.some(m => m.role === 'user' && m.content.startsWith(input.event.prompt)), 'exact_actor_prompt');
+      assert.ok(tools.some(t => t.name === 'om_recall'));
+      const recall = call('om_recall', { id: match[1] }); actors.set(current, { call: recall, complete: false });
+      return respond(res, row, 'Read exact authorized memory.', recall);
     }
-    return respond(res, body, `OM_ALPHA_ANSWER_${current.toUpperCase()}`);
+    return respond(res, row, `OM_ALPHA_ANSWER_${current.toUpperCase()}`);
   }
   const server = http.createServer((req, res) => {
     const closed = new Promise(resolve => res.once('close', resolve));

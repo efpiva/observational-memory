@@ -2,6 +2,7 @@
 // projection assessment. No single-assembly-callback or global warning claim.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { responseMessages } from './responses-wire.mjs';
 export const canonical = v => v === null || typeof v !== 'object' ? JSON.stringify(v) : Array.isArray(v) ? `[${v.map(canonical).join(',')}]` : `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
 export const projectionMessageDigest = v => createHash('sha256').update('om-projection-message-json-v1\0').update(canonical(v)).digest('hex');
 export const visible = m => typeof m.content === 'string' ? m.content : (assert.ok(Array.isArray(m.content)), m.content.map(b => { assert.equal(b.type,'text'); return b.text; }).join(''));
@@ -72,25 +73,29 @@ export function recalled(result, evidence) {
 }
 /** Final HTTP content, never schemas/metadata, establishes actual delivery. Host
  * framing may surround the exact carrier. A raw initial hook is not final proof. */
-export function deliveredCarrier(wire, selection, projectionCarrier) {
-  const texts = wire.messages.map(visible), all = texts.join('\n');
+function carrierInMessages(messages, selection, projectionCarrier) {
+  const texts = messages.map(visible), all = texts.join('\n');
   for (const tag of ['<om-context-v2>', '</om-context-v2>'])
     assert.equal(all.split(tag).length - 1, 1, 'unique_wire_carrier_wrapper');
-  const matches = wire.messages.filter(m => visible(m).includes('<om-context-v2>'));
+  const matches = messages.filter(m => visible(m).includes('<om-context-v2>'));
   assert.equal(matches.length, 1, 'unique_wire_carrier_message');
   assert.equal(matches[0].role, 'user', 'carrier_only_in_user_text');
   return savedCarrier(visible(matches[0]), selection, projectionCarrier);
 }
-export function delivered(hook, wire, { selection, projectionCarrier, removed, suffix, current }) {
-  const carrier = deliveredCarrier(wire, selection, projectionCarrier);
-  const texts = wire.messages.map(visible);
+export function deliveredCarrier(wire, selection, projectionCarrier, requests = []) {
+  return carrierInMessages(responseMessages(wire, requests), selection, projectionCarrier);
+}
+export function delivered(hook, wire, { selection, projectionCarrier, removed, suffix, current, requests = [] }) {
+  const messages = responseMessages(wire, requests);
+  const carrier = carrierInMessages(messages, selection, projectionCarrier);
+  const texts = messages.map(visible);
   // Initial llm_input can precede a later successful message-only assembly.
   const initial = { messages: [{ role: 'system', content: hook.event.systemPrompt ?? '' }, ...(hook.event.historyMessages ?? [])] };
   if (initial.messages.map(visible).some(t => t.includes('<om-context-v2>') || t.includes('</om-context-v2>')))
-    assert.equal(deliveredCarrier(initial, selection, projectionCarrier), carrier, 'hook_wire_same_saved_carrier_if_present');
+    assert.equal(carrierInMessages(initial.messages, selection, projectionCarrier), carrier, 'hook_wire_same_saved_carrier_if_present');
   assert.ok(texts.every(s => !s.includes(removed)), 'processed_original_not_replaced');
-  const contains = part => { const matches = wire.messages.filter(m => visible(m).includes(part)); assert.equal(matches.length, 1, 'unique_retained_user'); assert.equal(matches[0].role, 'user'); return matches[0]; };
+  const contains = part => { const matches = messages.filter(m => visible(m).includes(part)); assert.equal(matches.length, 1, 'unique_retained_user'); assert.equal(matches[0].role, 'user'); return matches[0]; };
   const retainedSuffix = contains(suffix), retainedCurrent = contains(current);
-  assert.ok(wire.messages.indexOf(retainedSuffix) < wire.messages.indexOf(retainedCurrent));
+  assert.ok(messages.indexOf(retainedSuffix) < messages.indexOf(retainedCurrent));
   return { selectedCarrierOnceInUser: true, selectedHead: selection.selected.head, rendering: selection.selected.manifest.rendering, processedOriginalAbsent: true, suffix: retainedSuffix, current: retainedCurrent, hookRunId: hook.event.runId, retainedDigests: [retainedSuffix,retainedCurrent].map(projectionMessageDigest), path: 'exact saved carrier in final outgoing user text; initial public llm_input may still be raw; no assumption about assembly callback count' };
 }
