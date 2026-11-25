@@ -3,10 +3,9 @@ import { createRequire } from "node:module";
 import { prepareInstalledObserverCandidate, prepareStageCandidate } from "@efpiva/observational-memory/stage-candidate";
 import type { CandidateSource, InstalledObserverCandidateRequest } from "@efpiva/observational-memory/stage-candidate";
 import { createNativeStageWorkers } from "../workers.ts";
-import type { NativeStageParams } from "../workers.ts";
+import type { NativeStageParams, NativeStageTool } from "../workers.ts";
 import { clean, responsesTurn } from "../stage-worker-test-fixture.ts";
 import { candidateManifestHash, inputHash } from "../worker-input.ts";
-import { standalonePolicyFactory } from "../policy/standalone.ts";
 import { ACCEPTED_MESSAGE_PROFILE } from "./source-content.ts";
 import { selectAcceptedBatchFields } from "./source-prepare.ts";
 import { readFile } from "node:fs/promises";
@@ -435,6 +434,8 @@ test("owner orientation feeds the actual shared Observer constructor without gra
       const candidate=await prepareInstalledObserverCandidate(w=>{wire=w;return raw.prepareStageCandidate(w);},request,w=>raw.inspectJson(w));
       assert.equal(candidate.status,"candidate"); if(candidate.status!=="candidate") assert.fail(JSON.stringify(candidate));
       assert.equal(candidate.wireVersion,2); assert.equal(candidate.inputAccounting,"constructed_candidate_only");
+      assert.notEqual(candidateManifestHash(candidate), inputHash(JSON.stringify(candidate.inputInventory)));
+      assert.notEqual(candidateManifestHash({ ...candidate, ownerOrientationBinding: { ...candidate.ownerOrientationBinding, selected: [] } }), candidateManifestHash(candidate));
       assert.deepEqual(candidate.ownerOrientationBinding.identity,prior.identity);
       assert.deepEqual(candidate.ownerOrientationBinding.selected.map(v=>v.headerBinding),prior.selected.map(v=>v.headerBinding));
       assert.ok(candidate.ownerOrientationBinding.selected.every(v=>v.role==="owner_orientation"&&!v.citable));
@@ -641,7 +642,7 @@ function installedWorker(x: Awaited<ReturnType<typeof fixture>>, opts: {
   afterRun?: () => void | Promise<void>; beforeWorkspace?: () => void;
   binding?: Pick<ReturnType<typeof loadNativeBinding>, "prepareStageCandidate" | "createRecorder">;
 } = {}) {
-  const calls: NativeStageParams[] = [];
+  const calls: NativeStageParams[] = [], retained: NativeStageTool[][] = [];
   x.f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: true };
   const worker = createNativeStageWorkers({ config: x.f.config, binding: opts.binding ?? orientationNative,
     signal: x.f.controller.signal, environment: target,
@@ -650,7 +651,7 @@ function installedWorker(x: Awaited<ReturnType<typeof fixture>>, opts: {
       resolveAgentWorkspaceDir() { opts.beforeWorkspace?.(); return "/synthetic/worker"; },
       async runEmbeddedAgent(p) {
         calls.push(p);
-        const tools = worker.toolFactory(p); assert.ok(tools);
+        const tools = worker.toolFactory(p); assert.ok(tools); retained.push(tools);
         const event = { runId: p.runId, sessionId: p.sessionId, provider: p.provider, model: p.model,
           systemPrompt: p.extraSystemPrompt, prompt: p.prompt, historyMessages: [], imagesCount: 0, tools };
         worker.inputObserver(event, p); responsesTurn(p, worker, 1);
@@ -664,7 +665,7 @@ function installedWorker(x: Awaited<ReturnType<typeof fixture>>, opts: {
         await opts.afterRun?.(); return clean(p, event, tools);
       } },
   });
-  return { worker, calls };
+  return { worker, calls, retained };
 }
 
 async function seedExecutionPrior(x: Awaited<ReturnType<typeof fixture>>) {
@@ -693,78 +694,44 @@ test("installed service-prepared sealed work reaches the shared actual-addon wor
     const before = await readFile(access.identity.databasePath);
     const prepared = await access.prepareInstalledObserverExecution!(a.scope);
     assert.equal(prepared.kind, "prepared"); if (prepared.kind !== "prepared") assert.fail();
-    const pair = prepared.prepared, request = pair.request;
-    assert.equal(request.action, "installed_observer_disclosure");
-    assert.deepEqual(request.manifest.map(m => m.id), pair.candidate.inputInventory.map(m => m.id));
-    assert.deepEqual(request.disclosure.ownerOrientation.selected.map(v => v.id), ["execution-prior-0", "execution-prior-1"]);
-    assert.deepEqual(request.disclosure.worker, { agentId: "om-worker", provider: "synthetic", model: "synthetic", api: "openai-responses" });
-    assert.equal(Object.isFrozen(pair.candidate.ownerOrientationBinding.selected[0].headerBinding), true);
-    assert.notEqual(candidateManifestHash(pair.candidate), inputHash(JSON.stringify(pair.candidate.inputInventory)));
-    let effects = 0;
-    assert.equal((await pair.policy.guard(request, () => { effects++; })).status, "allowed");
-    for (const mutate of [
-      (r: any) => { delete r.disclosure.ownerOrientation; },
-      (r: any) => { r.disclosure.ownerOrientation.selected = []; },
-      (r: any) => { r.disclosure.ownerOrientation.selected.reverse(); },
-      (r: any) => { r.disclosure.ownerOrientation.selected[0].headerBinding.integrityDigest = "0".repeat(64); },
-      (r: any) => { r.manifest = []; },
-      (r: any) => { r.manifest.reverse(); },
-      (r: any) => { r.manifest[0].contentDigest = "substituted"; },
-      (r: any) => { r.disclosure.candidateDigest = "0".repeat(64); },
-      (r: any) => { r.disclosure.sourceAuthorityDigest = "0".repeat(64); },
-      (r: any) => { r.disclosure.worker.model = "other"; },
-      (r: any) => { r.disclosure.ownerOrientation.identity.owner.sessionId = "foreign"; },
-      (r: any) => { r.disclosure.ownerOrientation.selected[0].classification = { kind: "not_configured", labelIds: [] }; },
-      (r: any) => { r.disclosure.worker.api = "openai-completions"; },
-    ]) {
-      const changed = structuredClone(request); mutate(changed);
-      assert.notEqual((await pair.policy.guard(changed, () => { effects++; })).status, "allowed");
-    }
-    assert.notEqual((await pair.policy.guard({ action: "model_request", manifest: request.manifest }, () => { effects++; })).status, "allowed");
-    assert.equal(effects, 1);
-    assert.throws(() => new (pair.constructor as any)(Symbol("unissued"), pair.candidate, pair.request, pair.policy, pair.signal, pair.live, pair.configuration));
-    const substitutedOwner = { ...pair.candidate, ownerOrientationBinding: { ...pair.candidate.ownerOrientationBinding, selected: [] } };
-    assert.notEqual(candidateManifestHash(substitutedOwner), candidateManifestHash(pair.candidate));
+    const ticket = prepared.prepared;
+    assert.deepEqual(Reflect.ownKeys(ticket), []);
+    assert.deepEqual(Object.getOwnPropertyNames(Object.getPrototypeOf(ticket)).sort(), ["constructor", "dispose"]);
+    assert.equal(Object.isFrozen(ticket), true);
     runner = installedWorker(x);
-    assert.deepEqual(await runner.worker.runInstalledObserver(pair, { route: { provider: "synthetic", model: "other" } } as any), { status: "error", code: "INVALID_REQUEST" });
-    const result = await runner.worker.runInstalledObserver(pair);
+    assert.deepEqual(await runner.worker.runInstalledObserver(ticket, { route: { provider: "synthetic", model: "other" } } as any), { status: "error", code: "INVALID_REQUEST" });
+    const result = await runner.worker.runInstalledObserver(ticket);
     assert.equal(result.status, "finished", JSON.stringify(result)); if (result.status !== "finished") assert.fail();
     assert.equal(result.result.status, "draft"); if (result.result.status !== "draft") assert.fail();
     assert.equal(result.result.records.length, 1);
     assert.ok("sources" in result.result.records[0]);
-    assert.deepEqual(result.result.records[0].sources, [pair.candidate.recorderRequest.references[0].kind === "source" ? pair.candidate.recorderRequest.references[0].source : null]);
+    const sent = JSON.parse(runner.calls[0].prompt);
+    assert.deepEqual(result.result.records[0].sources.map(s => s.entryId), [sent.sourceFields.sources[0].sourceId]);
+    assert.deepEqual(sent.orientation.map((v: { id: string }) => v.id), ["execution-prior-0", "execution-prior-1"]);
+    assert.equal(runner.calls[0].provider, "synthetic"); assert.equal(runner.calls[0].model, "synthetic");
     assert.equal(result.preparedInput.profile, "openclaw-2026.11.5-installed-observer-input-v1");
-    assert.equal(result.preparedInput.manifestHash, candidateManifestHash(pair.candidate));
     assert.equal(result.responses.calls, 2); assert.equal(runner.calls.length, 1);
     assert.deepEqual(await readFile(access.identity.databasePath), before);
-    assert.deepEqual(await runner.worker.runInstalledObserver(pair), { status: "error", code: "POLICY_REFUSED" });
-    assert.deepEqual(await runner.worker.runInstalledObserver({ ...pair } as any), { status: "error", code: "POLICY_REFUSED" });
+    assert.deepEqual(await runner.worker.runInstalledObserver(ticket), { status: "error", code: "POLICY_REFUSED" });
+    ticket.dispose(); ticket.dispose();
   } finally { await runner?.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
 
-test("installed source-only permissions fail even with empty owner selection; old generic API-3 policies cannot opt in accidentally", async () => {
+test("unused installed ticket disposal is one-shot and prevents any worker execution", async () => {
   const x = await fixture(true, 2); let access: SessionAccess | undefined;
+  let runner: ReturnType<typeof installedWorker> | undefined;
   try {
     for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
     x.f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: true };
     const a = await x.attach(x.store, executionLoaders); access = a.access; await access.intakeHistory!(a.scope);
     const prepared = await access.prepareInstalledObserverExecution!(a.scope); if (prepared.kind !== "prepared") assert.fail();
-    const pair = prepared.prepared, scope = pair.candidate.recorderRequest.scope;
-    assert.deepEqual(pair.request.disclosure.ownerOrientation.selected, []);
-    assert.notEqual(candidateManifestHash(pair.candidate), inputHash(JSON.stringify(pair.candidate.inputInventory)));
-    let effects = 0;
-    assert.notEqual((await pair.policy.guard({ action: "model_request", manifest: pair.request.manifest }, () => { effects++; })).status, "allowed");
-    const host: PolicyHost = { apiVersion: 3, installedObserverDisclosureVersion: 1,
-      resolvePolicyContext: () => ({ scope, policyRevision: "synthetic", classificationMode: "not_configured", trustedCaller: "observational-memory" }),
-      authorizeAccess: () => ({ status: "allowed" }), attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
-    const generic = { apiVersion: 3, create: () => ({ ...standalonePolicyFactory.create(), installedObserverDisclosureVersion: undefined, authorizeAccess: () => ({ status: "allowed" }) }) };
-    for (const [h, p] of [[{ ...host, installedObserverDisclosureVersion: undefined }, standalonePolicyFactory], [host, generic]] as const) {
-      const made = createPolicyBoundary(scope, h, p); if (made.status !== "allowed") assert.fail();
-      try { assert.equal((await made.value.guard(pair.request, () => { effects++; })).status, "denied"); }
-      finally { made.value.dispose(); }
-    }
-    assert.equal(effects, 0); pair.policy.dispose();
-  } finally { await access?.dispose(); await x.f.clean(); }
+    const before = await readFile(access.identity.databasePath);
+    prepared.prepared.dispose(); prepared.prepared.dispose();
+    runner = installedWorker(x);
+    assert.deepEqual(await runner.worker.runInstalledObserver(prepared.prepared), { status: "error", code: "POLICY_REFUSED" });
+    assert.equal(runner.calls.length, 0);
+    assert.deepEqual(await readFile(access.identity.databasePath), before);
+  } finally { await runner?.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
 
 for (const phase of ["closed", "pre-dispatch", "before-return", "route", "source-header"] as const) test(`installed authority ${phase}: no stale draft and no pre-dispatch host issue`, async () => {
@@ -814,19 +781,19 @@ test("installed fragment disclosure binds only its rendered source, not its hydr
     let hydrated = 0;
     const a = await x.attach({ ...x.store, async readHistoricalEntriesBound(r) { hydrated++; return x.store.readHistoricalEntriesBound(r); } }, executionLoaders); access = a.access;
     const prepared = await access.prepareInstalledObserverExecution!(a.scope); if (prepared.kind !== "prepared") assert.fail();
-    const pair = prepared.prepared;
-    assert.equal(pair.request.manifest.length, 1);
+    const ticket = prepared.prepared;
     assert.equal(hydrated, 1);
     const raw = ok(await x.store.readBackfillImport({ databasePath: access.identity.databasePath, scope: a.scope,
       expected: ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: a.scope })) })); assert.ok(raw);
     const parent = ok(await x.store.readHistoricalSourceHeaders({ databasePath: access.identity.databasePath, scope: raw.storage.descriptor.scope,
       descriptor: raw.storage.descriptor, startOrdinal: "1", limit: 1, maxBytes: ownerBytes })).headers[0];
-    assert.notEqual(pair.request.manifest[0].id, parent.source.entryId);
-    assert.equal(pair.candidate.body.includes(x.events[1].message.content), false);
     const before = await readFile(access.identity.databasePath), entered = gate(), release = gate();
     runner = installedWorker(x);
-    const cleanDraft = await runner.worker.runInstalledObserver(pair);
+    const cleanDraft = await runner.worker.runInstalledObserver(ticket);
     assert.equal(cleanDraft.status, "finished", JSON.stringify(cleanDraft));
+    const sent = JSON.parse(runner.calls[0].prompt).sourceFields.sources;
+    assert.equal(sent.length, 1); assert.notEqual(sent[0].sourceId, parent.source.entryId);
+    assert.equal(runner.calls[0].prompt.includes(x.events[1].message.content), false);
     assert.equal(hydrated, 1, "clean renewals are metadata only");
     assert.deepEqual(await readFile(access.identity.databasePath), before);
     await runner.worker.dispose();
@@ -843,4 +810,40 @@ test("installed fragment disclosure binds only its rendered source, not its hydr
     assert.equal(hydrated, 2, "one body read per preparation, none during renewal");
     assert.deepEqual(await readFile(access.identity.databasePath), before);
   } finally { await runner?.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+test("installed native settlement closes tool admission before a deferred post-host renewal without aborting the clean draft", async () => {
+  const x = await fixture(true, 2, true, true), entered = gate(), release = gate();
+  let access: SessionAccess | undefined, runner: ReturnType<typeof installedWorker> | undefined;
+  let pending: ReturnType<ReturnType<typeof installedWorker>["worker"]["runInstalledObserver"]> | undefined;
+  try {
+    await seedExecutionPrior(x);
+    x.f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: true };
+    let hostSettled = false, deferred = false;
+    const a = await x.attach({ ...x.store, async readBackfillImport(r) {
+      if (hostSettled && !deferred) { deferred = true; entered.release(); await release.promise; }
+      return x.store.readBackfillImport(r);
+    } }, executionLoaders); access = a.access;
+    const prepared = await access.prepareInstalledObserverExecution!(a.scope); if (prepared.kind !== "prepared") assert.fail();
+    const before = await readFile(access.identity.databasePath);
+    runner = installedWorker(x, { afterRun() { hostSettled = true; } });
+    pending = runner.worker.runInstalledObserver(prepared.prepared);
+    let returned = false; void pending.then(() => { returned = true; });
+    await entered.promise;
+    assert.equal(returned, false);
+    const p = runner.calls[0], tools = runner.retained[0];
+    assert.equal(p.abortSignal.aborted, false, "closing successful admission must not abort completion");
+    assert.equal(runner.worker.toolFactory(p), null);
+    assert.throws(() => tools[0].prepareArguments({ ids: [] }), /om_worker_closed/);
+    await assert.rejects(tools[0].execute("after-terminal", { ids: [] }), /om_worker_closed/);
+    await Promise.resolve();
+    assert.equal(returned, false); assert.equal(runner.worker.toolFactory(p), null);
+    release.release();
+    const result = await pending;
+    assert.equal(result.status, "finished", JSON.stringify(result)); if (result.status !== "finished") assert.fail();
+    assert.equal(result.result.status, "draft");
+    assert.deepEqual(await readFile(access.identity.databasePath), before);
+  } finally {
+    release.release(); await pending; await runner?.worker.dispose(); await access?.dispose(); await x.f.clean();
+  }
 });

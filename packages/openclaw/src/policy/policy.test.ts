@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createPolicyBoundary } from "./boundary.ts";
 import { standalonePolicyFactory } from "./standalone.ts";
+import { canonical } from "../worker-input.ts";
+import type { InstalledObserverDisclosureRequest } from "@efpiva/observational-memory/policy/types";
 import { prepareEmbedding } from "../host/embeddings.ts";
 import { POLICY_LIMITS } from "@efpiva/observational-memory/policy/types";
 import type {
@@ -99,6 +101,56 @@ function permissivePolicy(overrides: Partial<Policy> = {}): PolicyFactory {
     admitClassification: (_c, r) => ({ status: "allowed", value: r.proposed }),
     authorizeExposure: () => ({ status: "allowed" }), authorizeStorage: () => ({ status: "allowed" }), ...overrides }) };
 }
+
+test("installed disclosure codec binds synthetic metadata without exposing a service ticket grant", async () => {
+  const { nativeGeneration: _generation, ...owner } = scope;
+  const request: InstalledObserverDisclosureRequest = { action: "installed_observer_disclosure", manifest: [item("source", nc, "source-1"), item("source", nc, "source-2")],
+    disclosure: { version: 1, promptVersion: "om-observer-v5", candidateDigest: "a".repeat(64), sourceAuthorityDigest: "b".repeat(64),
+      worker: { agentId: "om-worker", provider: "synthetic", model: "synthetic", api: "openai-responses" },
+      ownerOrientation: { purpose: "bounded_orientation", identity: { owner, window: "1", cut: "2", viewVersion: "2", snapshotDigest: "c".repeat(64) },
+        selected: [0, 1].map(n => ({ role: "owner_orientation", citable: false, id: `owner-${n}`, recordKind: "observation", classification: nc,
+          headerBinding: { integrityDigest: "d".repeat(64), payloadDigest: "om-record-payload-v1-sha256:" + "e".repeat(64), birthWindow: "1", createdRevision: "2", appendOrdinal: String(n) } })) } } };
+  // Synthetic metadata-only host seam, not a production disclosure capability.
+  const expected = canonical(request);
+  const host: PolicyHost = { apiVersion: 3, installedObserverDisclosureVersion: 1,
+    resolvePolicyContext: () => ({ scope, policyRevision: "synthetic", classificationMode: "not_configured", trustedCaller: "observational-memory" }),
+    authorizeAccess: binding => ({ status: canonical(binding.request) === expected ? "allowed" : "denied" }),
+    attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  const boundary = allowed(createPolicyBoundary(scope, host)); let effects = 0;
+  try {
+    allowed(await boundary.guard(request, () => { effects++; }));
+    for (const mutate of [
+      (r: any) => { delete r.disclosure.ownerOrientation; },
+      (r: any) => { r.disclosure.ownerOrientation.selected = []; },
+      (r: any) => { r.disclosure.ownerOrientation.selected.reverse(); },
+      (r: any) => { r.disclosure.ownerOrientation.selected[0].headerBinding.integrityDigest = "0".repeat(64); },
+      (r: any) => { r.manifest = []; }, (r: any) => { r.manifest.reverse(); },
+      (r: any) => { r.manifest[0].contentDigest = "substituted"; },
+      (r: any) => { r.disclosure.candidateDigest = "0".repeat(64); },
+      (r: any) => { r.disclosure.sourceAuthorityDigest = "0".repeat(64); },
+      (r: any) => { r.disclosure.worker.model = "other"; },
+      (r: any) => { r.disclosure.ownerOrientation.identity.owner.sessionId = "foreign"; },
+      (r: any) => { r.disclosure.ownerOrientation.selected[0].classification = { kind: "not_configured", labelIds: [] }; },
+      (r: any) => { r.disclosure.worker.api = "openai-completions"; },
+    ]) {
+      const changed = structuredClone(request); mutate(changed);
+      assert.notEqual((await boundary.guard(changed, () => { effects++; })).status, "allowed");
+    }
+    denied(await boundary.guard({ action: "model_request", manifest: request.manifest }, () => { effects++; }));
+    const empty = { ...request, disclosure: { ...request.disclosure, ownerOrientation: { ...request.disclosure.ownerOrientation, selected: [] } } };
+    const emptyBoundary = allowed(createPolicyBoundary(scope, { ...host, authorizeAccess: (binding: AccessBinding) => ({ status: canonical(binding.request) === canonical(empty) ? "allowed" : "denied" }) }));
+    try {
+      allowed(await emptyBoundary.guard(empty, () => { effects++; }));
+      denied(await emptyBoundary.guard({ action: "model_request", manifest: empty.manifest }, () => { effects++; }));
+    } finally { emptyBoundary.dispose(); }
+    const generic = permissivePolicy();
+    for (const [h, p] of [[{ ...host, installedObserverDisclosureVersion: undefined }, standalonePolicyFactory], [host, generic]] as const) {
+      const old = allowed(createPolicyBoundary(scope, h, p));
+      try { denied(await old.guard(request, () => { effects++; })); } finally { old.dispose(); }
+    }
+    assert.equal(effects, 2);
+  } finally { boundary.dispose(); }
+});
 
 test("embedding binding is required, closed, correspondence-exact and owned before authority awaits", async () => {
   const valid = embeddingRequest(), entered = deferred<void>(), release = deferred<void>();

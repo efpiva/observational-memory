@@ -7,11 +7,11 @@ import type { OmConfig } from "./config.ts";
 import { PLUGIN_ID } from "./host/capture-data.ts";
 import { selectHostProfile } from "./host/profile.ts";
 import type { HostEnvironment } from "./host/profile.ts";
-import type { InputManifest, PolicyBoundary, PolicyScope } from "@efpiva/observational-memory/policy/types";
+import type { InputManifest, PolicyBoundary, PolicyContext, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
 import type { FinishResult, RecorderInvocation } from "@efpiva/observational-memory/recording-wire";
 import { array, policyScope, scope } from "@efpiva/observational-memory/recording-wire";
 import { prepareStageArguments } from "./workers-schema.ts";
-import { correlatePreparedInput, inputFields, observePreparedInput } from "./worker-input.ts";
+import { canonical, correlatePreparedInput, inputFields, observePreparedInput } from "./worker-input.ts";
 import type { PreparedInputReceipt, PreparedObservation } from "./worker-input.ts";
 import type { SessionScopeAccess } from "./host/session-access.ts";
 import { captureMaintenanceRequest } from "@efpiva/observational-memory/maintenance-candidate";
@@ -24,9 +24,12 @@ import type { MaintenanceFullRead } from "./maintenance-tools.ts";
 import type { CapturedSourceHeader } from "@efpiva/observational-memory/runtime-store";
 import { createResponsesEvidence, configuredResponsesRoute } from "./responses-evidence.ts";
 import type { ResponsesReceipt } from "./responses-evidence.ts";
-import { claimInstalledObserver } from "./host/installed-observer-execution.ts";
-import type { PreparedInstalledObserver } from "./host/installed-observer-execution.ts";
+import { installedDisclosureRequest } from "./policy/installed-observer-binding.ts";
 import type { InstalledCandidate } from "./policy/installed-observer-binding.ts";
+import { createPolicyBoundary } from "./policy/boundary.ts";
+import type { CaptureHost } from "./host/accepted-capture.ts";
+import { prepareSessionHistoricalObserverAuthority } from "./host/session-history-observer.ts";
+import { prepareSessionOwnerOrientationAuthority } from "./host/session-owner-orientation.ts";
 
 type Facade = Record<string, any>;
 export const STAGE_TOOL_NAMES = Object.freeze(["validate_source_entry_ids", "record_observations", "validate_supporting_observation_ids", "record_reflections"]);
@@ -149,6 +152,132 @@ function terminal(result: unknown, runId: string, sourceSessionId: string, maxTu
     }
     return "clean";
   } catch { return "failure"; }
+}
+
+const refuseInstalled = (): never => { throw Error("OM_INSTALLED_OBSERVER_UNAVAILABLE"); };
+type InstalledObserverPayload = Readonly<{
+  candidate: InstalledCandidate; request: ReturnType<typeof installedDisclosureRequest>;
+  policy: PolicyBoundary; signal: AbortSignal; live(): void; configuration: string;
+  supervise<T>(operation: () => Promise<T>): Promise<T>;
+}>;
+const installedIssuer = Symbol("installed-observer-preparation");
+let consumeInstalledObserver: (ticket: PreparedInstalledObserver) => InstalledObserverPayload;
+/** The only public operation narrows an unused ticket. Redemption is lexical,
+ * non-virtual and colocated with the fixed worker, never a caller callback. */
+class PreparedObserver {
+  #payload: InstalledObserverPayload | undefined;
+  constructor(token: symbol, payload: InstalledObserverPayload) {
+    if (token !== installedIssuer) throw Error("OM_INSTALLED_OBSERVER_UNAVAILABLE");
+    this.#payload = payload; Object.freeze(this);
+  }
+  dispose() {
+    const payload = this.#payload; this.#payload = undefined;
+    payload?.policy.dispose();
+  }
+  static {
+    consumeInstalledObserver = ticket => {
+      if (!ticket || typeof ticket !== "object" || !(#payload in ticket) || !(ticket instanceof PreparedObserver)) return refuseInstalled();
+      const payload = ticket.#payload; ticket.#payload = undefined;
+      if (!payload) return refuseInstalled();
+      try { payload.live(); return payload; }
+      catch (error) { payload.policy.dispose(); throw error; }
+    };
+  }
+}
+Object.freeze(PreparedObserver.prototype); Object.freeze(PreparedObserver);
+export type PreparedInstalledObserver = PreparedObserver;
+
+/** First real issuer: sealed historical whole/fragment work. Only trusted
+ * preparation dependencies enter here, never a candidate or caller grant. */
+export async function prepareSessionInstalledObserver(input: Parameters<typeof prepareSessionHistoricalObserverAuthority>[0] & {
+  readonly config: OmConfig; readonly host: CaptureHost; readonly signal: AbortSignal; readonly environment?: HostEnvironment;
+  supervise<T>(operation: () => Promise<T>): Promise<T>;
+  loadSelection: Parameters<typeof prepareSessionOwnerOrientationAuthority>[0]["loadSelection"];
+  loadCandidate(): Promise<Pick<NativeBinding, "prepareInstalledObserverCandidate">>;
+}): Promise<Readonly<{ kind: "prepared"; prepared: PreparedInstalledObserver }> | Readonly<{ kind: "no_model"; reason: string }>> {
+  const source = await prepareSessionHistoricalObserverAuthority(input); input.live();
+  if (source.unit.kind !== "whole" && source.unit.kind !== "fragment") return Object.freeze({ kind: "no_model", reason: source.unit.kind });
+  const unit = source.unit;
+  const owner = await prepareSessionOwnerOrientationAuthority(input); input.live();
+  const config = input.config;
+  // Named overrides still require an exact allowed-model resolver adapter.
+  if (!config.enabled || !config.worker || config.observer.model !== null || config.observer.instructions !== "") return refuseInstalled();
+  const workerId = config.worker.agentId;
+  function modelLive() {
+    input.live();
+    const cfg = input.host.currentConfig();
+    const plugins = inputFields(cfg, ["plugins"]).plugins, entries = inputFields(plugins, ["entries"]).entries;
+    const plugin = inputFields(entries, [PLUGIN_ID])[PLUGIN_ID], hooks = inputFields(plugin, ["hooks"]).hooks;
+    if (inputFields(hooks, ["allowConversationAccess"]).allowConversationAccess !== true) return refuseInstalled();
+  }
+  async function route() {
+    const cfg = await input.host.currentConfig(); input.live();
+    const selected = selectHostProfile({ ...input.host.profileApi as object, config: cfg }, config.worker!, input.environment);
+    if (selected.status !== "selected" || selected.worker.agentId !== workerId) return refuseInstalled();
+    const api = input.host.profileApi as { runtime: { modelConfig: { resolveDefaultModelForAgent(p: unknown): unknown } } };
+    const resolver = api.runtime.modelConfig;
+    const raw = await resolver.resolveDefaultModelForAgent({ cfg, agentId: workerId }); input.live();
+    const r = plainData(raw, ["provider", "model"]), result = Object.freeze({ provider: text(r.provider, 1024), model: text(r.model, 1024) });
+    modelLive();
+    if (!configuredResponsesRoute(cfg, result)) return refuseInstalled();
+    return result;
+  }
+  const selectedRoute = await route(); input.live();
+  const native = await input.loadCandidate(); input.live();
+  const preparedCandidate = await native.prepareInstalledObserverCandidate({ stage: "installed_observer", expected: owner.expected,
+    scope: unit.sources[0].scope, sources: unit.sources, ownerOrientation: owner.orientation,
+    provenance: { kind: "historical_snapshot", acceptance: "acceptance_unknown" }, classificationMode: "not_configured", maxOutputBytes: 2 * 1024 * 1024 });
+  input.live();
+  if (preparedCandidate.status !== "candidate" || preparedCandidate.wireVersion !== 2) return refuseInstalled();
+  function freeze<T>(value: T): T {
+    if (value && typeof value === "object") { Object.values(value).forEach(freeze); Object.freeze(value); }
+    return value;
+  }
+  const candidate = freeze(structuredClone(preparedCandidate));
+  if (!source.sourceAuthorityDigest) return refuseInstalled();
+  const request = installedDisclosureRequest(candidate, { agentId: workerId, ...selectedRoute }, source.sourceAuthorityDigest);
+  const expected = canonical(request), scope = candidate.recorderRequest.scope;
+  const context: PolicyContext = Object.freeze({ scope, policyRevision: input.revision, classificationMode: "not_configured", trustedCaller: PLUGIN_ID });
+  const host: PolicyHost = {
+    apiVersion: 3, installedObserverDisclosureVersion: 1,
+    resolvePolicyContext() { modelLive(); return context; },
+    authorizeAccess(binding) {
+      modelLive();
+      return { status: canonical(binding.context) === canonical(context) && binding.request.action === "installed_observer_disclosure"
+        && canonical(binding.request) === expected ? "allowed" : "denied" };
+    },
+    attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }),
+    subscribeInvalidation(_scope, invalidate) { return input.subscribe(invalidate); },
+  };
+  const made = createPolicyBoundary(scope, host);
+  if (made.status !== "allowed") return refuseInstalled();
+  async function renew() {
+    input.live();
+    await input.current(); input.live(); // One managed session/store refresh per combined guard.
+    await source.renew(); input.live();
+    await owner.renew(); input.live();
+    if (canonical(await route()) !== canonical(selectedRoute)) return refuseInstalled();
+    input.live();
+  }
+  const policy = Object.freeze<PolicyBoundary>({
+    async guard(request, effect) {
+      return input.supervise(() => made.value.guard(request, async access => {
+        await renew(); input.live();
+        const result = await effect(access);
+        await renew(); input.live(); return result;
+      }));
+    },
+    admitClassification: async () => ({ status: "denied" as const, code: "policy_denied" as const }),
+    expose: async () => ({ status: "denied" as const, code: "policy_denied" as const }),
+    resolveStorage: async () => ({ status: "denied" as const, code: "storage_denied" as const }),
+    dispose() { made.value.dispose(); },
+  });
+  try {
+    await renew(); input.live();
+    const payload: InstalledObserverPayload = Object.freeze({ candidate, request, policy, signal: input.signal,
+      live: modelLive, configuration: JSON.stringify(config), supervise: operation => input.supervise(operation) });
+    return Object.freeze({ kind: "prepared", prepared: new PreparedObserver(installedIssuer, payload) });
+  } catch (error) { policy.dispose(); throw error; }
 }
 
 /** Thin native invocation owner. It neither admits source work nor persists drafts. */
@@ -298,14 +427,14 @@ export function createNativeStageWorkers(input: {
       };
     });
   }
-  async function perform(request: StageCandidateRequest | MaintenanceCandidateRequest | undefined, authority: PolicyBoundary | SessionScopeAccess, options: NativeStageOptions, mode: "extraction" | "maintenance", installed?: ReturnType<typeof claimInstalledObserver>): Promise<WorkerResult> {
+  async function perform(request: StageCandidateRequest | MaintenanceCandidateRequest | undefined, authority: PolicyBoundary | SessionScopeAccess, options: NativeStageOptions, mode: "extraction" | "maintenance", installed?: InstalledObserverPayload): Promise<WorkerResult> {
     const id = randomUUID(), key = `agent:${config.worker?.agentId}:om-worker:${id}`, controller = new AbortController();
     let ownedPolicy: PolicyBoundary | undefined = installed?.policy;
     let capturedMaintenance: MaintenanceCandidateRequest | undefined;
     const inv: Invocation = { id, key, controller, mode, admission: false, issued: new Set(), rejection: 0, repaired: 0, toolCalls: 0,
       close(reason) {
         inv.admission = false;
-        if (reason) { inv.reason ??= reason; inv.recorder?.abandon(); controller.abort(); }
+        if (reason) { inv.reason ??= reason; if (!installed) inv.recorder?.abandon(); controller.abort(); }
       } };
     invocations.set(id, inv);
     const shutdown = () => inv.close(disposed ? "DISPOSED" : "CANCELLED"), cancel = () => inv.close("CANCELLED");
@@ -409,14 +538,16 @@ export function createNativeStageWorkers(input: {
           if (inv.reason) return failure(inv.reason);
         }
         inv.route = route;
-        inv.admission = true;
+        if (!installed) inv.admission = true;
         const names = candidate.tools.map(t => t.name);
         let turns = 0, transformed = false, native: unknown;
         try {
           const dispatch = () => {
             installed?.live();
             if (inv.reason || controller.signal.aborted || disposed) throw Error("om_worker_closed");
-            return runNative({
+            if (installed) inv.admission = true;
+            try {
+              const running = runNative({
             agentId: selected.worker.agentId, sessionId: id, runId: id, sessionKey: key, sessionPersistence: "detached",
             workspaceDir, config: current, prompt: candidate.body, extraSystemPrompt: candidate.systemPrompt,
             ...(route ?? {}), ...(inv.maintenance ? { thinkLevel: "off" as const, reasoningLevel: "off" as const, streamParams: { maxTokens: MAINTENANCE_INPUT_LIMITS.maxTokens } } : {}), modelFallbacksOverride: [], promptMode: "minimal", blindPrompt: true,
@@ -435,7 +566,14 @@ export function createNativeStageWorkers(input: {
               if (!inv.admission || controller.signal.aborted) return;
               transformed = true; inv.close("UNSUPPORTED_INPUT");
             },
-            });
+              });
+              // First native-settlement continuation, before post-run renewal.
+              // Preserve the legacy promise path and do not abort clean completion.
+              return installed ? running.finally(() => inv.close()) : running;
+            } catch (error) {
+              if (installed) inv.close();
+              throw error;
+            }
           };
           if (installed) {
             // Renewal and disclosure authorization surround the actual issue,
@@ -489,8 +627,10 @@ export function createNativeStageWorkers(input: {
       return inv.reason ? failure(inv.reason) : guarded.value;
     } catch { inv.close("NATIVE_FAILURE"); return failure(inv.reason!); }
     finally {
-      inv.close(); inv.recorder?.abandon();
+      inv.close();
+      if (!installed) inv.recorder?.abandon();
       await Promise.allSettled([...inv.issued]);
+      if (installed) inv.recorder?.abandon();
       invocations.delete(id); ownedPolicy?.dispose(); clearTimeout(deadline);
       signal.removeEventListener("abort", shutdown); options.signal?.removeEventListener("abort", cancel);
       installed?.signal.removeEventListener("abort", revoke);
@@ -511,11 +651,13 @@ export function createNativeStageWorkers(input: {
         if (o.signal !== undefined && !(o.signal instanceof AbortSignal)) return Promise.resolve(failure("INVALID_REQUEST"));
         captured = Object.freeze({ signal: o.signal as AbortSignal | undefined });
       } catch { return Promise.resolve(failure("INVALID_REQUEST")); }
-      let installed: ReturnType<typeof claimInstalledObserver>;
-      try { installed = claimInstalledObserver(prepared); } catch { return Promise.resolve(failure("POLICY_REFUSED")); }
-      // Supervise the complete worker lifetime, including its finally-owned
-      // recorder abandonment and joins after any denied inner guard.
-      const run = installed.track(perform(undefined, installed.policy, captured, "extraction", installed) as Promise<NativeStageResult>); runs.add(run);
+      let installed: InstalledObserverPayload;
+      try { installed = consumeInstalledObserver(prepared); } catch { return Promise.resolve(failure("POLICY_REFUSED")); }
+      // Issue inside trusted supervision; keep finally-owned joins supervised.
+      let run: Promise<NativeStageResult>;
+      try { run = installed.supervise(() => perform(undefined, installed.policy, captured, "extraction", installed) as Promise<NativeStageResult>); }
+      catch { installed.policy.dispose(); return Promise.resolve(failure("POLICY_REFUSED")); }
+      runs.add(run);
       void run.then(() => runs.delete(run), () => runs.delete(run)); return run;
     },
     runMaintenance(request: MaintenanceCandidateRequest, access: SessionScopeAccess, options: NativeStageOptions = {}): Promise<NativeMaintenanceResult> {
