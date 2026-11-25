@@ -34,6 +34,7 @@ test("maintenance handoff retains initial and delivered-owner fences until synch
     const unused = async (): Promise<never> => { throw Error("unused synthetic operation"); };
     const prepared: Prepared = {
       status: "prepared", candidate: c,
+      get request(): Prepared["request"] { throw Error("unused synthetic publication capture"); },
       pressure: { identity: c.recorderRequest.binding.identity, recordCount: 0, emittedBytes: 0, estimatedTokens: 0,
         rendererVersion: "om-owner-memory-jsonl-v1", estimatorVersion: "utf8-ceil-div4-v1", pressureTokens: 1, targetTokens: 1, underPressure: true },
       get attachment(): Prepared["attachment"] { throw Error("unused synthetic attachment"); },

@@ -7,7 +7,7 @@ import type { OmConfig } from "./config.ts";
 import { PLUGIN_ID } from "./host/capture-data.ts";
 import { selectHostProfile } from "./host/profile.ts";
 import type { HostEnvironment } from "./host/profile.ts";
-import type { InputManifest, PolicyBoundary, PolicyContext, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
+import type { GuardRequest, InputManifest, PolicyBoundary, PolicyContext, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
 import type { FinishResult, RecorderInvocation } from "@efpiva/observational-memory/recording-wire";
 import { array, policyScope, scope } from "@efpiva/observational-memory/recording-wire";
 import { prepareStageArguments } from "./workers-schema.ts";
@@ -19,7 +19,7 @@ import type { MaintenanceCandidateRequest, MaintenanceCandidateResult } from "@e
 import type { MaintenanceFinishResult, MaintenanceRecorderInvocation } from "@efpiva/observational-memory/maintenance-recording-wire";
 import { createMaintenanceInputLedger, MAINTENANCE_INPUT_LIMITS } from "./maintenance-worker-input.ts";
 import type { MaintenanceAccountingReceipt } from "./maintenance-worker-input.ts";
-import { createMaintenanceTools } from "./maintenance-tools.ts";
+import { createMaintenanceTools, immutable } from "./maintenance-tools.ts";
 import type { MaintenanceFullRead } from "./maintenance-tools.ts";
 import type { CapturedSourceHeader, HistoricalCommitResult, InstalledObserverSelection, MemoryRecord, ObserverInput, StageCommitResult } from "@efpiva/observational-memory/runtime-store";
 import { captureRuntimeRequest, validateRuntimeReply, memoryOwnerBinding } from "@efpiva/observational-memory/runtime-store-wire";
@@ -46,6 +46,9 @@ import { maintenanceDisclosureRequest } from "./policy/installed-maintenance-bin
 import { memoryOwner } from "@efpiva/observational-memory/runtime-store-wire";
 import type { OwnerMaintenanceCandidate, OwnerMaintenanceRecorder, OwnerMaintenanceFinishResult, OwnerFullReadInput } from "@efpiva/observational-memory/bridge";
 import type { OwnerReflectorCommitResult } from "@efpiva/observational-memory/runtime-store";
+import { finalizeOwnerMaintenanceProposal } from "@efpiva/observational-memory/owner-maintenance-finalization";
+import { captureOwnerFullReads, registeredOwnerInventory, ownerReadReference } from "@efpiva/observational-memory/owner-maintenance-recording-wire";
+import type { OwnerMaintenanceAttempt, OwnerMaintenanceBatch, OwnerMaintenanceOperation } from "@efpiva/observational-memory/runtime-store";
 
 export type InstalledObserverPublicationResult =
   | Readonly<{ status: "saved" | "clean_empty" | "exclusions_only"; records: number } & (
@@ -682,11 +685,19 @@ export type InstalledMaintenancePreparationInput = Parameters<typeof prepareSess
 /** Issued only by trusted attachment composition. No candidate, policy callback,
  * target route or result provider is accepted, and only this fixed worker redeems. */
 export async function prepareSessionInstalledMaintenance(input:InstalledMaintenancePreparationInput,worker:object){
+  const result = await prepareInstalledMaintenance(input, worker);
+  return result.kind === "prepared" ? Object.freeze({ kind: "prepared" as const, prepared: result.prepared }) : result;
+}
+async function prepareInstalledMaintenance(input:InstalledMaintenancePreparationInput,worker:object, retain = false){
   const consumer=maintenanceConsumers.get(worker),refuse=():never=>{throw Error("OM_INSTALLED_MAINTENANCE_REFUSED");};
   if(!consumer)return refuse();
   const pair=await prepareSessionOwnerMaintenance(input);input.live();
   if(pair.status!=="prepared")return Object.freeze({kind:"no_model" as const,reason:"below_pressure"});
-  const prepared:MaintenancePrepared=pair;
+  const original:MaintenancePrepared=pair;
+  // Publication owns the original capture beyond worker teardown. The worker
+  // still closes its recorder, read adapters and all issued effects at F1.
+  const prepared:MaintenancePrepared=retain ? Object.freeze({...original, dispose(){}}) : original;
+  const deliveries = new Map<string, { scope: PolicyScope; request: GuardRequest }>();
   let index:Awaited<ReturnType<typeof createSessionOwnerIndex>>|undefined,policy:PolicyBoundary|undefined;
   try{
     const config=input.config,stage=config[input.recordKind==="observation"?"observationMaintenance":"reflectionMaintenance"];
@@ -721,7 +732,9 @@ export async function prepareSessionInstalledMaintenance(input:InstalledMaintena
         if(r.action==="installed_maintenance_disclosure")return {status:canonical(r)===canonical(request)&&canonical(binding.context.scope)===canonical(scope)?"allowed":"denied"};
         if(r.action!=="installed_maintenance_tool_delivery"||!invocationId||r.delivery.invocationId!==invocationId||canonical(r.delivery.initial)!==canonical(request))return {status:"denied"};
         memoryOwner(request.disclosure.identity.owner,binding.context.scope);
-        return {status:r.delivery.part==="source"||canonical(binding.context.scope)===canonical(scope)?"allowed":"denied"};},
+        const allowed = r.delivery.part==="source"||canonical(binding.context.scope)===canonical(scope);
+        if (allowed && retain) deliveries.set(canonical([binding.context.scope,r]), {scope:binding.context.scope,request:r});
+        return {status:allowed?"allowed":"denied"};},
       attachExposure:()=>({status:"denied"}),resolveStorage:()=>({status:"denied"}),subscribeInvalidation:(s,f)=>input.subscribe(f)};
     const made=createPolicyBoundary(scope,host);if(made.status!=="allowed")return refuse();policy=made.value;
     const guarded:PolicyBoundary={...made.value,guard:(r,effect)=>input.supervise(()=>made.value.guard(r,async access=>{await renew();const v=await effect(access);await renew();return v;})),dispose(){}};
@@ -729,8 +742,206 @@ export async function prepareSessionInstalledMaintenance(input:InstalledMaintena
     const payload:InstalledMaintenancePayload=Object.freeze({candidate:prepared.candidate,recorder:prepared.candidate.recorder,scope,request,policy:guarded,host,prepared,index,
       consumer,signal:input.signal,configuration:JSON.stringify(config),live,claim(id){if(invocationId)return refuse();invocationId=id;},supervise:input.supervise,
       quiesce:()=>index!.dispose(),dispose(){prepared.dispose();policy!.dispose();}});
-    return Object.freeze({kind:"prepared" as const,prepared:new PreparedInstalledMaintenance(maintenanceIssuer,payload)});
-  }catch(error){prepared.dispose();await index?.dispose();policy?.dispose();throw error;}
+    return Object.freeze({kind:"prepared" as const,prepared:new PreparedInstalledMaintenance(maintenanceIssuer,payload),
+      publication: { original, scope, request, host, deliveries,
+        async renew(){live();await input.current();await original.renew();if(canonical(await route())!==canonical(selected))return refuse();live();},
+        async dispose(){original.dispose();await index!.dispose();policy!.dispose();} }});
+  }catch(error){original.dispose();await index?.dispose();policy?.dispose();throw error;}
+}
+
+export type InstalledMaintenancePublicationResult =
+  | Readonly<{ status: "saved" | "no_progress"; batch: OwnerMaintenanceBatch }>
+  | Readonly<{ status: "skipped"; reason: "below_pressure" | "unchanged_trigger" }>
+  | Readonly<{ status: "refused" | "failed" | "unconfirmed" }>;
+
+/** Private finite owner. No result, candidate, identity or grant is supplied by
+ * the caller. The original complete capture survives the fixed worker's F1. */
+export async function runSessionInstalledMaintenancePublication(
+  input: InstalledMaintenancePreparationInput & { loadComparison(): Promise<Pick<NativeBinding, "compareOwnerMaintenance">> },
+  worker: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledMaintenance">,
+): Promise<InstalledMaintenancePublicationResult> {
+  const refuse = (): never => { throw Error("OM_INSTALLED_MAINTENANCE_PUBLICATION_REFUSED"); };
+  let held: Extract<Awaited<ReturnType<typeof prepareInstalledMaintenance>>, { kind: "prepared" }> | undefined;
+  let attempt: OwnerMaintenanceAttempt | undefined;
+  let final: Awaited<ReturnType<typeof finalizeOwnerMaintenanceProposal>> | undefined;
+  let uncertain: "begin" | "publish" | "fail" | undefined;
+  const write = createSessionHistoryPolicy(input);
+  const scoped = { databasePath: input.identity.databasePath, scope: input.scope };
+  function checker(op: OwnerMaintenanceOperation, args: Record<string, unknown>) {
+    // Capture before issue, including the identical immutable proposal/digest.
+    const captured = captureRuntimeRequest(op, args);
+    return (raw: unknown) => {
+      const r = raw as { status?: string };
+      return validateRuntimeReply(JSON.stringify(r?.status === "ok" ? { ...r, operation: op } : r), captured);
+    };
+  }
+  // Only definite precommit refusals clear uncertainty. Transport, storage,
+  // malformed replies and unclassified codes never prove absence of a write.
+  function known(code: string) {
+    return ["INVALID_REQUEST", "INCOMPATIBLE_WIRE", "UNSUPPORTED_SCHEMA", "UNRELATED_DATABASE", "SCOPE_NOT_FOUND", "RETIRED_SCOPE",
+      "STALE_PROGRESS", "BATCH_CONFLICT", "UNEXAMINED_OBSERVATION", "UNCHANGED_MAINTENANCE_TRIGGER", "MAINTENANCE_CONFLICT", "READ_BINDING_MISMATCH"].includes(code);
+  }
+  async function cumulative<T>(effect: () => Promise<T>): Promise<T> {
+    const owner = held!.publication, fences: { invalid: boolean; boundary: PolicyBoundary }[] = [];
+    const grants = [{ scope: owner.scope, request: owner.request }, ...owner.deliveries.values()];
+    async function acquire(at: number): Promise<T> {
+      if (at === grants.length) {
+        await owner.renew(); input.live();
+        if (fences.some(f => f.invalid)) return refuse();
+        return effect(); // No await between the final fence check and issue.
+      }
+      const grant = grants[at], fence = { invalid: false, boundary: undefined as unknown as PolicyBoundary };
+      const host: PolicyHost = { ...owner.host,
+        subscribeInvalidation(scope, invalidate) { return owner.host.subscribeInvalidation(scope, () => { fence.invalid = true; invalidate(); }); } };
+      const made = createPolicyBoundary(grant.scope, host); if (made.status !== "allowed") return refuse();
+      fence.boundary = made.value; fences.push(fence);
+      const result = await made.value.guard(grant.request, () => acquire(at + 1));
+      input.live(); if (result.status !== "allowed" || fences.some(f => f.invalid)) return refuse();
+      return result.value;
+    }
+    try { await owner.renew(); return await acquire(0); }
+    finally { for (const f of fences) f.boundary.dispose(); }
+  }
+  async function exact<T>(domain: string, args: Record<string, unknown>, effect: () => Promise<T>, delivered = false): Promise<T> {
+    await held!.publication.renew(); input.live();
+    let invalidated = false;
+    const authority = createSessionHistoryPolicy({ ...input, subscribe(invalidate) {
+      return input.subscribe(() => { invalidated = true; invalidate(); });
+    } });
+    const issue = () => { input.live(); if (invalidated) return refuse(); return effect(); };
+    return authority.metadata(domain, args, async () => {
+      if (delivered) return cumulative(issue);
+      await held!.publication.renew(); return issue();
+    }, "commit");
+  }
+  function saved(batch: OwnerMaintenanceBatch): InstalledMaintenancePublicationResult {
+    return Object.freeze({ status: batch.outcome === "completed" ? "saved" : "no_progress", batch });
+  }
+  try {
+    const prepared = await prepareInstalledMaintenance(input, worker, true);
+    if (prepared.kind !== "prepared") return { status: "skipped", reason: "below_pressure" };
+    held = prepared;
+    const original = held.publication.original, { request, pressure, candidate } = original;
+    if (!pressure.underPressure) return refuse();
+    const args = immutable({ ...scoped, snapshot: request.snapshot, kind: input.recordKind, attemptId: randomUUID(),
+      identity: { pressure: request.pressureTokens, target: request.targetTokens, renderer: pressure.rendererVersion,
+        estimator: pressure.estimatorVersion, policy: input.revision, operatorRetry: null } });
+    const begun = checker("begin_owner_maintenance", args);
+    let started: ReturnType<typeof begun>;
+    try {
+      started = await exact("om-installed-maintenance-begin-v1", args, async () => {
+        uncertain = "begin";
+        const r = begun(await input.store.beginOwnerMaintenance(args));
+        if (r.status === "error") { if (known(r.code)) uncertain = undefined; else return refuse(); }
+        return r;
+      });
+    } catch (error) {
+      if (uncertain !== "begin") throw error;
+      // A lost begin may be confirmed by this exact issued ID only. No new
+      // attempt, trigger or candidate is allocated, and the begin is not retried.
+      const confirmArgs = immutable({ ...scoped, owner: request.snapshot.owner, window: request.snapshot.window, kind: input.recordKind, attemptId: args.attemptId });
+      const confirmation = checker("read_owner_maintenance_attempt", confirmArgs);
+      started = await exact("om-installed-maintenance-confirm-attempt-v1", confirmArgs, async () => {
+        const r = confirmation(await input.store.readOwnerMaintenanceAttempt(confirmArgs));
+        if (r.status !== "ok" || !("result" in r) || !r.result || !("outcome" in r.result) || r.result.outcome !== "started") return refuse();
+        return begun({ wireVersion: 3, status: "ok", scope: input.scope, result: r.result.attempt });
+      });
+    }
+    if (started.status !== "ok" || !("result" in started)) {
+      if (started.status === "error" && started.code === "UNCHANGED_MAINTENANCE_TRIGGER") return { status: "skipped", reason: "unchanged_trigger" };
+      return { status: uncertain ? "unconfirmed" : "refused" };
+    }
+    attempt = started.result as OwnerMaintenanceAttempt; uncertain = undefined;
+    const result = await worker.runInstalledMaintenance(held.prepared);
+    input.live();
+    if (result.status !== "finished" || result.result.status !== "draft"
+      || result.delivery.invocationId !== result.preparedInput.runId
+      || result.delivery.candidateDigest !== held.publication.request.disclosure.candidateDigest
+      || canonical(result.result.binding) !== canonical(candidate.recorderRequest.binding)) return refuse();
+    await held.publication.renew();
+    const publicationManifest = write.manifest("om-installed-maintenance-publication-v1", { attempt, result });
+    const context: PolicyContext = { scope: held.publication.scope, policyRevision: input.revision, classificationMode: "not_configured", trustedCaller: PLUGIN_ID };
+    const admissionHost: PolicyHost = { apiVersion: 3,
+      resolvePolicyContext() { input.live(); return context; },
+      authorizeAccess(binding) { input.live(); return { status: canonical(binding.context) === canonical(context)
+        && binding.request.action === "classification_admission" && canonical(binding.request.manifest) === canonical(publicationManifest)
+        && canonical(binding.request.proposed) === canonical({ kind: "not_configured" }) ? "allowed" : "denied" }; },
+      attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }),
+      subscribeInvalidation(_scope, invalidate) { return input.subscribe(invalidate); } };
+    const made = createPolicyBoundary(context.scope, admissionHost);
+    if (made.status !== "allowed") return refuse();
+    const admissions = [];
+    try {
+      for (const a of result.result.additions) {
+        const admitted = await cumulative(() => made.value.admitClassification({ manifest: publicationManifest, proposed: a.proposedClassification }));
+        if (admitted.status !== "allowed") return refuse();
+        admissions.push({ localKey: a.localKey, admission: admitted.value });
+      }
+    } finally { made.value.dispose(); }
+    // Constructor references were delivered in the checked initial prompt.
+    // Dynamic support comes only from this worker's actual full deliveries.
+    const initial: OwnerFullReadInput[] = candidate.recorderRequest.references.map(ref => {
+      const record = request.snapshot.active.find(p => p.header.id === ref.id), body = request.bodies.find(b => b.header.id === ref.id);
+      if (!record || !body) return refuse();
+      return { membership: { record, state: "active", event: null }, body };
+    });
+    const reads = new Map(initial.map(r => [r.body.header.id, r]));
+    for (const r of result.fullReads) reads.set(r.body.header.id, r);
+    const captured = { binding: candidate.recorderRequest.binding, references: candidate.recorderRequest.references, active: request.snapshot.active.map(p => ownerReadReference(p)) };
+    const added = captureOwnerFullReads(result.fullReads, captured);
+    const recorded = { ...captured, references: registeredOwnerInventory(captured, added.references) };
+    const binding = await input.loadComparison(); await held.publication.renew();
+    final = await finalizeOwnerMaintenanceProposal({ request, candidate, draft: result.result, recorded, fullReads: [...reads.values()], attempt,
+      batchId: randomUUID(), additionIds: result.result.additions.map(a => ({ localKey: a.localKey, id: randomUUID() })), admissions,
+      policyRevision: input.revision }, binding);
+    const comparison = final.comparison;
+    if (canonical(comparison.identity) !== canonical(pressure.identity) || comparison.before.emittedBytes !== pressure.emittedBytes
+      || comparison.before.estimatedTokens !== pressure.estimatedTokens || comparison.rendererVersion !== pressure.rendererVersion
+      || comparison.estimatorVersion !== pressure.estimatorVersion || comparison.targetTokens !== request.targetTokens) return refuse();
+    const publishArgs = immutable({ ...scoped, proposal: final.proposal, expectedComparedDigest: final.expectedComparedDigest });
+    const publication = checker("publish_owner_maintenance", publishArgs);
+    const published = await exact("om-installed-maintenance-publish-v1", publishArgs, async () => {
+      uncertain = "publish";
+      const r = publication(await input.store.publishOwnerMaintenance(publishArgs));
+      if (r.status === "error") { if (known(r.code)) uncertain = undefined; return refuse(); }
+      if (!("result" in r)) return refuse();
+      return r.result as OwnerMaintenanceBatch;
+    }, true);
+    uncertain = undefined; return saved(published);
+  } catch {
+    if (uncertain === "publish" && held && final) {
+      // Exactly one authorized identity/digest read. Never retry a write.
+      try {
+        const { snapshot, batchId } = final.proposal;
+        const args = immutable({ ...scoped, owner: snapshot.owner, window: snapshot.window, batchId, expectedDigest: final.expectedComparedDigest });
+        const readback = checker("read_owner_maintenance_batch", args);
+        const publication = checker("publish_owner_maintenance", { ...scoped, proposal: final.proposal, expectedComparedDigest: final.expectedComparedDigest });
+        const batch = await exact("om-installed-maintenance-confirm-v1", args, async () => {
+          const r = readback(await input.store.readOwnerMaintenanceBatch(args));
+          if (r.status !== "ok" || !("result" in r) || !r.result) return refuse();
+          const value = r.result as OwnerMaintenanceBatch;
+          // Readback must satisfy the original publication reply, not only ID.
+          const confirmed = publication({ wireVersion: 3, status: "ok", scope: input.scope, result: value });
+          if (confirmed.status !== "ok") return refuse(); return value;
+        }, true);
+        return saved(batch);
+      } catch { return { status: "unconfirmed" }; }
+    }
+    if (uncertain) return { status: "unconfirmed" };
+    if (held && attempt) {
+      try {
+        const args = immutable({ ...scoped, attempt });
+        const failed = checker("fail_owner_maintenance", args);
+        await exact("om-installed-maintenance-fail-v1", args, async () => {
+          uncertain = "fail";
+          const r = failed(await input.store.failOwnerMaintenance(args));
+          if (r.status === "error") { if (known(r.code)) uncertain = undefined; return refuse(); }
+        }, true);
+        uncertain = undefined; return { status: "failed" };
+      } catch { return { status: uncertain ? "unconfirmed" : "refused" }; }
+    }
+    return { status: "refused" };
+  } finally { if (held) { await held.prepared.dispose(); await held.publication.dispose(); } }
 }
 
 /** Thin native invocation owner. It neither admits source work nor persists drafts. */

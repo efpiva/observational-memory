@@ -77,6 +77,16 @@
       "types": "./dist/stage-candidate.d.ts",
       "default": "./dist/stage-candidate.js"
     },
+    "./owner-maintenance-finalization": {
+      "development": "./src/owner-maintenance-finalization.ts",
+      "types": "./dist/owner-maintenance-finalization.d.ts",
+      "default": "./dist/owner-maintenance-finalization.js"
+    },
+    "./owner-maintenance-recording-wire": {
+      "development": "./src/owner-maintenance-recording-wire.ts",
+      "types": "./dist/owner-maintenance-recording-wire.d.ts",
+      "default": "./dist/owner-maintenance-recording-wire.js"
+    },
     "./maintenance-candidate": {
       "development": "./src/maintenance-candidate.ts",
       "types": "./dist/maintenance-candidate.d.ts",

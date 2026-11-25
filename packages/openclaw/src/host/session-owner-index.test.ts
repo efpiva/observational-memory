@@ -22,7 +22,7 @@ import { createPolicyBoundary } from "../policy/boundary.ts";
 import { standalonePolicyFactory } from "../policy/standalone.ts";
 import { responsesToolId } from "../responses-content.ts";
 import type { InstalledMaintenanceToolDeliveryRequest, PolicyHost } from "@efpiva/observational-memory/policy/types";
-import { createNativeStageWorkers, prepareSessionInstalledMaintenance } from "../workers.ts";
+import { createNativeStageWorkers, prepareSessionInstalledMaintenance, runSessionInstalledMaintenancePublication } from "../workers.ts";
 import { driveMaintenance } from "../maintenance-worker-test-fixture.ts";
 import type { Context } from "../maintenance-worker-test-fixture.ts";
 
@@ -116,8 +116,12 @@ function watch(f: Awaited<ReturnType<typeof fixture>>) {
   }; return {store,counts,cuts};
 }
 
-async function installedWorker(kind:"observation"|"reflection",scenario:(c:Context)=>Promise<unknown>,wrap:(store:RuntimeStore)=>RuntimeStore=store=>store,embeddings=true){
-  const targetId=kind==="observation"?"historical":"reflection", f=await fixture(2,false,true,{},targetId);
+async function installedWorker(kind:"observation"|"reflection",scenario:(c:Context)=>Promise<unknown>,wrap:(store:RuntimeStore)=>RuntimeStore=store=>store,embeddings=true,publication?:Partial<SessionAccessOptions>){
+  const targetId=kind==="observation"?"historical":"reflection", f=await fixture(2,false,!publication,{},targetId);
+  if (publication) {
+    const input = ok(await f.store.prepareOwnerReflector({ ...f.owned, limit: 64, maxBytes: INDEX_BYTES }));
+    ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "publication-examined", input, records: [] }));
+  }
   f.f.cfg.plugins.entries["observational-memory"].hooks={allowConversationAccess:true};
   if(!embeddings)delete f.f.cfg.plugins.entries["observational-memory"].config.embeddings;
   const parsed=parseOmConfig(f.f.cfg.plugins.entries["observational-memory"].config);if(parsed.status!=="enabled")assert.fail();
@@ -125,12 +129,217 @@ async function installedWorker(kind:"observation"|"reflection",scenario:(c:Conte
   const runner=createNativeStageWorkers({config:parsed.config,binding:native,signal:f.f.host.signal,environment:target,
     host:{profileApi:f.f.api,currentConfig:()=>f.f.cfg,resolveAgentWorkspaceDir:()=>f.f.root,resolveDefaultModelForAgent:()=>route,
       async runEmbeddedAgent(p){calls++;return driveMaintenance(p,runner,scenario,route);}}});
-  const a=await f.attach(wrap(f.store),f.dependencies,{installedMaintenanceWorkers:runner,loadOwnerMemoryRendering:async()=>native,loadInstalledMaintenanceCandidate:async()=>native});
+  const a=await f.attach(wrap(f.store),f.dependencies,{installedMaintenanceWorkers:runner,loadOwnerMemoryRendering:async()=>native,loadInstalledMaintenanceCandidate:async()=>native,loadOwnerMaintenanceComparison:async()=>native,...publication});
   if(embeddings)available(await a.index.indexPage(pageRequest));
   return {f,a,runner,targetId,calls:()=>calls,
     async ticket(){const r=await a.access.prepareInstalledMaintenanceExecution!(a.scope,kind);if(r.kind!=="prepared")assert.fail();return r.prepared;},
     async close(){await runner.dispose();await f.close();}};
 }
+
+for (const kind of ["observation", "reflection"] as const) test(`installed publication ${kind}: actual worker compares once, saves exact proposal and reopens`, async () => {
+  let comparisons = 0, writes = 0, compared: unknown, issued: any;
+  const f = await installedWorker(kind, async c => {
+    const ids = kind === "observation" ? ["historical", "accepted-0", "accepted-1"] : ["reflection"];
+    await c.call("read_memory", { ids });
+    const additions = kind === "observation" ? [{ localKey: "summary", text: "Short summary", importance: "high", proposedClassification: { state: "not_configured" }, parentIds: ids }] : [];
+    const changes = ids.map(recordId => ({ recordId, action: { action: "remove", reason: kind === "observation" ? "superseded" : "low_value", rationale: "synthetic bounded maintenance", replacements: additions.length ? [{ kind: "addition", localKey: "summary" }] : [] } }));
+    assert.equal((await c.call(`record_${kind}_maintenance`, { outcome: "complete", additions, changes })).status, "complete");
+    c.turn([]); return c.finish();
+  }, store => ({ ...store, async publishOwnerMaintenance(args) { writes++; issued = args; return store.publishOwnerMaintenance(args); } }), false, {
+    loadOwnerMaintenanceComparison: async () => ({ async compareOwnerMaintenance(args) { comparisons++; compared = args.proposal; return native.compareOwnerMaintenance(args); } }),
+  });
+  try {
+    const progress = await f.f.progress();
+    const result = await f.a.access.publishInstalledMaintenance!(f.a.scope, kind);
+    assert.equal(result.status, "saved", JSON.stringify(result)); if (result.status !== "saved") assert.fail();
+    assert.equal(comparisons, 1); assert.equal(writes, 1); assert.equal(issued.proposal, compared, "submit the identical compared object");
+    assert.ok(Object.isFrozen(issued.proposal)); assert.ok(Object.isFrozen(issued));
+    assert.equal(result.batch.digest, issued.expectedComparedDigest);
+    const reopened = await f.f.attach();
+    const snapshot = ok(await f.f.store.readOwnerActiveMemorySnapshot({ ...f.f.scoped, scope: reopened.scope, owner: f.f.expected.owner, window: f.f.expected.activeWindow, upperRevision: null }));
+    assert.ok(!snapshot.active.some(p => p.header.id === f.targetId));
+    if (kind === "observation") {
+      assert.equal(result.batch.addedIds.length, 1);
+      assert.ok(snapshot.active.some(p => p.header.id === result.batch.addedIds[0]));
+    }
+    assert.deepEqual(await f.f.progress(), progress, "maintenance does not advance extraction cursors");
+  } finally { await f.close(); }
+});
+
+test("installed publication: dynamic inactive support is delivered by the same worker and the original snapshot is not rebuilt", async () => {
+  let snapshotReads = 0, proposal: any;
+  const f = await installedWorker("observation", async c => {
+    await c.call("read_memory", { ids: ["historical"] });
+    const changes = [{ recordId: "historical", action: { action: "restore", rationale: "synthetic original removed support" } },
+      ...["accepted-0", "accepted-1"].map(recordId => ({ recordId, action: { action: "remove", reason: "low_value", rationale: "synthetic reduction", replacements: [] } }))];
+    assert.equal((await c.call("record_observation_maintenance", { outcome: "complete", additions: [], changes })).status, "complete");
+    c.turn([]); return c.finish();
+  }, store => ({ ...store,
+    async readOwnerActiveMemorySnapshot(args) { snapshotReads++; return store.readOwnerActiveMemorySnapshot(args); },
+    async publishOwnerMaintenance(args) { proposal = args.proposal; return store.publishOwnerMaintenance(args); },
+  }), false);
+  try {
+    snapshotReads = 0;
+    const result = await f.a.access.publishInstalledMaintenance!(f.a.scope, "observation");
+    assert.equal(result.status, "saved", JSON.stringify(result)); assert.equal(snapshotReads, 1);
+    assert.ok(!proposal.snapshot.active.some((p: any) => p.header.id === "historical"));
+    assert.equal(proposal.fullyRead.find((m: any) => m.record.header.id === "historical").state, "removed");
+    const snapshot = ok(await f.f.store.readOwnerActiveMemorySnapshot({ ...f.f.scoped, owner: f.f.expected.owner, window: f.f.expected.activeWindow, upperRevision: null }));
+    assert.ok(snapshot.active.some(p => p.header.id === "historical"));
+    assert.ok(!snapshot.active.some(p => ["accepted-0", "accepted-1"].includes(p.header.id)));
+  } finally { await f.close(); }
+});
+
+test("installed publication: no progress consumes trigger, unchanged and no pressure never dispatch", async () => {
+  let begins = 0, writes = 0;
+  const f = await installedWorker("observation", async c => {
+    await c.call("record_observation_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
+  }, store => ({ ...store, async beginOwnerMaintenance(args) { begins++; return store.beginOwnerMaintenance(args); },
+    async publishOwnerMaintenance(args) { writes++; return store.publishOwnerMaintenance(args); } }), false, {});
+  try {
+    assert.equal((await f.a.access.publishInstalledMaintenance!(f.a.scope, "observation")).status, "no_progress");
+    assert.deepEqual(await f.a.access.publishInstalledMaintenance!(f.a.scope, "observation"), { status: "skipped", reason: "unchanged_trigger" });
+    assert.equal(begins, 2); assert.equal(writes, 1); assert.equal(f.calls(), 1);
+    await f.a.access.dispose();
+    f.f.f.cfg.plugins.entries["observational-memory"].config.memory = { pressureTokens: 1000000, targetTokens: 1 };
+    const high = await f.f.attach(f.f.store, f.f.dependencies, { installedMaintenanceWorkers: f.runner, loadOwnerMemoryRendering: async () => native,
+      loadInstalledMaintenanceCandidate: async () => native, loadOwnerMaintenanceComparison: async () => native });
+    const before = await readFile(f.f.scoped.databasePath);
+    assert.deepEqual(await high.access.publishInstalledMaintenance!(high.scope, "observation"), { status: "skipped", reason: "below_pressure" });
+    assert.equal(f.calls(), 1); assert.deepEqual(await readFile(f.f.scoped.databasePath), before);
+  } finally { await f.close(); }
+});
+
+for (const mode of ["committed-lost", "not-issued-lost", "denied-confirmation", "mismatched-readback", "unclassified-error", "known-conflict"] as const) test(`installed publication: ${mode} has no retry or false success`, async () => {
+  let writes = 0, reads = 0, failures = 0;
+  const f = await installedWorker("reflection", async c => {
+    await c.call("record_reflection_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
+  }, store => ({ ...store,
+    async publishOwnerMaintenance(args) {
+      writes++;
+      if (mode === "known-conflict") return { wireVersion: 3, status: "error", code: "MAINTENANCE_CONFLICT" };
+      if (mode === "unclassified-error") return { wireVersion: 3, status: "error", code: "INVALID_STORED_DATA" };
+      if (mode !== "not-issued-lost") ok(await store.publishOwnerMaintenance(args));
+      if (mode === "denied-confirmation") f.f.f.cfg.plugins.entries["observational-memory"].hooks.allowConversationAccess = false;
+      throw Error("synthetic lost result");
+    },
+    async readOwnerMaintenanceBatch(args) {
+      reads++; const r = await store.readOwnerMaintenanceBatch(args);
+      return mode === "mismatched-readback" && r.status === "ok" && r.result ? { ...r, result: { ...r.result, digest: "0".repeat(64) } } : r;
+    },
+    async failOwnerMaintenance(args) { failures++; return store.failOwnerMaintenance(args); },
+  }), false, {});
+  try {
+    const result = await f.a.access.publishInstalledMaintenance!(f.a.scope, "reflection");
+    assert.equal(result.status, mode === "committed-lost" ? "no_progress" : mode === "known-conflict" ? "failed" : "unconfirmed", JSON.stringify(result));
+    assert.equal(writes, 1); assert.equal(reads, ["committed-lost", "not-issued-lost", "mismatched-readback", "unclassified-error"].includes(mode) ? 1 : 0);
+    assert.equal(failures, mode === "known-conflict" ? 1 : 0, "unknown publication must never fail or retry the attempt");
+  } finally { await f.close(); }
+});
+
+for (const lostFailure of [false, true]) test(`installed publication: worse proposal fails once, lost failure receipt=${lostFailure} stays uncertain`, async () => {
+  let comparisons = 0, writes = 0, failures = 0;
+  const f = await installedWorker("observation", async c => {
+    const recorded = await c.call("record_observation_maintenance", { outcome: "complete", additions: [{ localKey: "worse", text: "synthetic extra text ".repeat(100),
+      importance: "high", proposedClassification: { state: "not_configured" }, parentIds: ["historical", "accepted-0"] }], changes: [] });
+    assert.equal(recorded.status, "complete");
+    c.turn([]); return c.finish();
+  }, store => ({ ...store,
+    async publishOwnerMaintenance(args) { writes++; return store.publishOwnerMaintenance(args); },
+    async failOwnerMaintenance(args) { failures++; const result = await store.failOwnerMaintenance(args); if (lostFailure) throw Error("synthetic lost failure receipt"); return result; },
+  }), false, { loadOwnerMaintenanceComparison: async () => ({ async compareOwnerMaintenance(args) { comparisons++; return native.compareOwnerMaintenance(args); } }) });
+  try {
+    assert.deepEqual(await f.a.access.publishInstalledMaintenance!(f.a.scope, "observation"), { status: lostFailure ? "unconfirmed" : "failed" });
+    assert.equal(comparisons, 1); assert.equal(writes, 0); assert.equal(failures, 1);
+  } finally { await f.close(); }
+});
+
+for (const committed of [false, true]) test(`installed publication: lost begin committed=${committed} uses one exact attempt read, never a new attempt`, async () => {
+  let begins = 0, reads = 0, writes = 0, issued: any;
+  const f = await installedWorker("observation", async c => {
+    await c.call("record_observation_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
+  }, store => ({ ...store,
+    async beginOwnerMaintenance(args) { begins++; issued = args; if (committed) ok(await store.beginOwnerMaintenance(args)); throw Error("synthetic lost begin"); },
+    async readOwnerMaintenanceAttempt(args) { reads++; assert.equal(args.attemptId, issued.attemptId); assert.equal(args.window, issued.snapshot.window); return store.readOwnerMaintenanceAttempt(args); },
+    async publishOwnerMaintenance(args) { writes++; return store.publishOwnerMaintenance(args); },
+  }), false, {});
+  try {
+    assert.equal((await f.a.access.publishInstalledMaintenance!(f.a.scope, "observation")).status, committed ? "no_progress" : "unconfirmed");
+    assert.equal(begins, 1); assert.equal(reads, 1); assert.equal(writes, Number(committed)); assert.equal(f.calls(), Number(committed));
+  } finally { await f.close(); }
+});
+
+test("installed publication: closure joins the issued publication and cannot confirm after revocation", async () => {
+  const entered = gate(), release = gate(); let writes = 0, reads = 0;
+  const f = await installedWorker("reflection", async c => {
+    await c.call("record_reflection_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
+  }, store => ({ ...store,
+    async publishOwnerMaintenance(args) { writes++; const result = await store.publishOwnerMaintenance(args); entered.release(); await release.promise; return result; },
+    async readOwnerMaintenanceBatch(args) { reads++; return store.readOwnerMaintenanceBatch(args); },
+  }), false, {});
+  try {
+    const run = f.a.access.publishInstalledMaintenance!(f.a.scope, "reflection");
+    await entered.promise;
+    let joined = false; const closing = f.a.access.dispose().then(() => { joined = true; });
+    await new Promise<void>(resolve => setImmediate(resolve)); assert.equal(joined, false);
+    release.release(); assert.deepEqual(await run, { status: "unconfirmed" }); await closing;
+    assert.equal(joined, true); assert.equal(writes, 1); assert.equal(reads, 0);
+  } finally { release.release(); await f.close(); }
+});
+
+test("installed publication: exact write invalidation during later evidence renewals prevents issue", async () => {
+  let compared = false, revoked = false, writes = 0;
+  const active = new Set<() => void>();
+  const f = await installedWorker("reflection", async c => {
+    await c.call("record_reflection_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
+  }, store => ({ ...store, async publishOwnerMaintenance(args) { writes++; return store.publishOwnerMaintenance(args); } }), false, {});
+  try {
+    const result = await runSessionInstalledMaintenancePublication({ ...f.a.input, recordKind: "reflection", loadRendering: async () => native, loadCandidate: async () => native,
+      loadComparison: async () => ({ async compareOwnerMaintenance(args) { const result = await native.compareOwnerMaintenance(args); compared = true; return result; } }),
+      subscribe(invalidate) {
+        if (compared && !revoked && active.size) { revoked = true; [...active][0](); }
+        if (compared) active.add(invalidate);
+        const unsubscribe = f.a.input.subscribe(invalidate);
+        return () => { active.delete(invalidate); unsubscribe(); };
+      },
+    }, f.runner);
+    assert.equal(compared, true); assert.equal(revoked, true); assert.equal(writes, 0);
+    assert.equal(result.status, "failed"); assert.equal(active.size, 0);
+  } finally { await f.close(); }
+});
+
+test("installed publication: comparison-time original terminal-source revocation withholds write and failure compensation", async () => {
+  let revoke = false, checks = 0, writes = 0, failures = 0, comparisons = 0;
+  const f = await installedWorker("observation", async c => {
+    await c.call("read_memory", { ids: ["historical"] });
+    await c.call("record_observation_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
+  }, store => ({ ...store,
+    async readMemoryOwnerBinding(args) {
+      const r = await store.readMemoryOwnerBinding(args);
+      if (revoke && args.scope.nativeGeneration === null && r.status === "ok") { checks++; return { ...r, result: { ...r.result, activeWindow: "2" } }; }
+      return r;
+    },
+    async publishOwnerMaintenance(args) { writes++; return store.publishOwnerMaintenance(args); },
+    async failOwnerMaintenance(args) { failures++; return store.failOwnerMaintenance(args); },
+  }), false, { loadOwnerMaintenanceComparison: async () => ({ async compareOwnerMaintenance(args) { comparisons++; const r = await native.compareOwnerMaintenance(args); revoke = true; return r; } }) });
+  try {
+    const result = await f.a.access.publishInstalledMaintenance!(f.a.scope, "observation");
+    assert.deepEqual(result, { status: "refused" }); assert.equal(comparisons, 1); assert.ok(checks > 0);
+    assert.equal(writes, 0); assert.equal(failures, 0);
+  } finally { await f.close(); }
+});
+
+test("installed publication: pre-begin denied lifecycle performs no maintenance write or dispatch", async () => {
+  let begins = 0;
+  const f = await installedWorker("observation", async () => assert.fail("denied worker dispatched"), store => ({ ...store,
+    async beginOwnerMaintenance(args) { begins++; return store.beginOwnerMaintenance(args); },
+  }), false, {});
+  try {
+    f.f.f.cfg.plugins.entries["observational-memory"].hooks.allowConversationAccess = false;
+    assert.deepEqual(await f.a.access.publishInstalledMaintenance!(f.a.scope, "observation"), { status: "refused" });
+    assert.equal(begins, 0); assert.equal(f.calls(), 0);
+  } finally { await f.close(); }
+});
 
 for(const kind of ["observation","reflection"] as const)test(`installed worker ${kind}: search, full read, validation and record share exact paired accounting without publication`,async()=>{
   let saved:Context|undefined,phase="before dispatch";

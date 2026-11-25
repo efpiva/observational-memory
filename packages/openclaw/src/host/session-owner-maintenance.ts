@@ -32,9 +32,10 @@ export async function prepareSessionOwnerMaintenance(input: OwnerMemoryReadInput
   const native = await input.loadCandidate();
   await memory.renew(); input.live();
   if (typeof native?.prepareInstalledMaintenanceCandidate !== "function") return refuse();
-  const candidate = await native.prepareInstalledMaintenanceCandidate({ ...memory.captured, stage: "installed_maintenance",
+  const request = Object.freeze({ ...memory.captured, stage: "installed_maintenance" as const,
     recordKind: kind, classificationMode: "not_configured", pressureTokens: String(pressureTokens), targetTokens: String(targetTokens),
     maxCandidates: 64, maxCandidateTextBytes: 65536, maxOrientationRecords: 64, maxOrientationTextBytes: 65536, maxOutputBytes: 2 * 1024 * 1024 });
+  const candidate = await native.prepareInstalledMaintenanceCandidate(request);
   if (candidate.status !== "candidate") return refuse();
   const { recorder } = candidate;
   let unsubscribe = () => {};
@@ -55,7 +56,7 @@ export async function prepareSessionOwnerMaintenance(input: OwnerMemoryReadInput
     await renew(); input.live();
     if (!same(candidate.recorderRequest.binding.identity, pressure.identity) || candidate.recorderRequest.binding.recordKind !== kind
       || candidate.stage !== `${kind}_maintenance`) return refuse();
-    return Object.freeze({ status: "prepared" as const, pressure, candidate, attachment: ownerMemoryAttachment(input, memory.expected),
+    return Object.freeze({ status: "prepared" as const, pressure, request, candidate, attachment: ownerMemoryAttachment(input, memory.expected),
       searchLimits: Object.freeze({ ...input.config.maintenance.search }), renew: () => guarded(async () => {}), dispose,
       // Complete protected evidence, not implicit registerFullReads or egress.
       readKnown: (header: OwnerRecordHeader) => guarded(() => memory.readKnown(header, kind)),

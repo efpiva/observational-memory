@@ -46,7 +46,7 @@ import { verifySessionInstalledExtraction } from "./session-installed-extraction
 import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
 import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
 import { prepareSessionInstalledObserver } from "./installed-observer-execution.ts";
-import { prepareSessionInstalledMaintenance, runSessionInstalledReflectorPublication, runSessionInstalledObserverPublication } from "../workers.ts";
+import { prepareSessionInstalledMaintenance, runSessionInstalledMaintenancePublication, runSessionInstalledReflectorPublication, runSessionInstalledObserverPublication } from "../workers.ts";
 import type { createNativeStageWorkers, InstalledObserverPublicationResult, InstalledReflectorPublicationResult } from "../workers.ts";
 import { prepareSessionHistoricalObserver } from "./session-history-observer.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
@@ -123,6 +123,8 @@ export interface SessionAccess {
   publishInstalledReflector?(scope: RuntimeScope): Promise<InstalledReflectorPublicationResult>;
   /** Fixed background-only one-shot worker ticket; no candidate/grant parameter. */
   prepareInstalledMaintenanceExecution?(scope: RuntimeScope, kind: "observation" | "reflection"): ReturnType<typeof prepareSessionInstalledMaintenance>;
+  /** Private finite installed maintenance publication. Never a dispatch route. */
+  publishInstalledMaintenance?(scope: RuntimeScope, kind: "observation" | "reflection"): ReturnType<typeof runSessionInstalledMaintenancePublication>;
   /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
   prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
   /** Trusted background-only complete owner accounting. No maintenance or disclosure grant. */
@@ -163,6 +165,8 @@ export interface SessionAccessOptions {
   /** Fixed construction-time maintenance worker and checked pair, never tool inputs. */
   installedMaintenanceWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledMaintenance">;
   loadInstalledMaintenanceCandidate?(): Promise<Pick<NativeBinding,"prepareInstalledMaintenanceCandidate">>;
+  /** Matched pure comparison only. Absence keeps publication unavailable. */
+  loadOwnerMaintenanceComparison?(): Promise<Pick<NativeBinding, "compareOwnerMaintenance">>;
   /** Actor-only live native authority. Background stages intentionally omit it. */
   assertActorInvocationCurrent?: () => void;
   /** Projection-only live callback authority. Mutually exclusive with actor mode. */
@@ -955,6 +959,15 @@ export async function createSessionAccess(activation: SessionActivation, options
           const scope = historyScope(value);
           return supervise(() => prepareSessionAcceptedDelivery({ scope, identity, store, revision: env.revision,
             live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemoryRendering && options.loadInstalledMaintenanceCandidate && options.loadOwnerMaintenanceComparison && maintenanceWorker ? {
+        publishInstalledMaintenance(value: RuntimeScope, recordKind: "observation" | "reflection") {
+          const scope = historyScope(value);
+          return supervise(() => runSessionInstalledMaintenancePublication({ scope, identity, store, revision: env.revision, config: options.config, host, signal: controller.signal,
+            environment: options.environment, supervise, recordKind, live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadRendering: options.loadOwnerMemoryRendering!, loadCandidate: options.loadInstalledMaintenanceCandidate!, loadComparison: options.loadOwnerMaintenanceComparison!,
+            embeddingDependencies: options.embeddingDependencies }, maintenanceWorker));
         },
       } : {}),
       ...(!foregroundCurrent && options.loadOwnerMemoryRendering && options.loadInstalledMaintenanceCandidate && maintenanceWorker ? {
