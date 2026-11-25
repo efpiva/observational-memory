@@ -1,6 +1,7 @@
 import type { NativeBinding } from "@efpiva/observational-memory/bridge";
 import type { OwnerRecordHeader } from "@efpiva/observational-memory/runtime-store";
 import type { OmConfig } from "../config.ts";
+import { ownerMemoryAttachment } from "./session-owner-memory.ts";
 import type { OwnerMemoryReadInput } from "./session-owner-memory.ts";
 import { collectSessionOwnerPressure } from "./session-owner-pressure.ts";
 import { verifySessionInstalledExtraction } from "./session-installed-extraction.ts";
@@ -54,9 +55,12 @@ export async function prepareSessionOwnerMaintenance(input: OwnerMemoryReadInput
     await renew(); input.live();
     if (!same(candidate.recorderRequest.binding.identity, pressure.identity) || candidate.recorderRequest.binding.recordKind !== kind
       || candidate.stage !== `${kind}_maintenance`) return refuse();
-    return Object.freeze({ status: "prepared" as const, pressure, candidate, renew: () => guarded(async () => {}), dispose,
+    return Object.freeze({ status: "prepared" as const, pressure, candidate, attachment: ownerMemoryAttachment(input, memory.expected),
+      searchLimits: Object.freeze({ ...input.config.maintenance.search }), renew: () => guarded(async () => {}), dispose,
       // Complete protected evidence, not implicit registerFullReads or egress.
       readKnown: (header: OwnerRecordHeader) => guarded(() => memory.readKnown(header, kind)),
+      // Ranked rediscovery only, never full-read registration or model delivery.
+      readSearchExcerpt: (...args: Parameters<typeof memory.readSearchExcerpt>) => guarded(() => memory.readSearchExcerpt(...args)),
       // Private inspection only. Neither opposite-kind nodes nor terminal bytes
       // have readKnown's citable support shape. Handles never leave this caller.
       readNode: (recordId: string) => guarded(() => memory.readNode(recordId, kind)),

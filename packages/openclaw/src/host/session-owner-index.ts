@@ -13,6 +13,7 @@ import { indexHeaderPage, searchHeaderPages, indexItems, indexSpace, ownHeaderSe
 import type { HeaderSearchRequest, HeaderSearchResult, IndexDocument, IndexPageRequest, IndexPageResult, IndexUnavailable } from "./indexing.ts";
 import { createSessionHistoryPolicy, historyHash } from "./session-history-policy.ts";
 import { verifySessionInstalledExtraction } from "./session-installed-extraction.ts";
+import { ownerMemoryAttachment } from "./session-owner-memory.ts";
 import type { OwnerMemoryReadInput } from "./session-owner-memory.ts";
 
 type Header = OwnerRecordHeader;
@@ -179,6 +180,7 @@ export async function createSessionOwnerIndex(input: OwnerMemoryReadInput & {
         });
       });
     }
-    return Object.freeze({ indexPage, searchHeaders, close, dispose });
+    return Object.freeze({ attachment: ownerMemoryAttachment(input, expected), indexPage, searchHeaders, close, dispose,
+      renew: () => track(async () => { live(); await renew(live); }) });
   } catch (error) { await dispose(); throw error; }
 }
