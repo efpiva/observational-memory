@@ -5,6 +5,8 @@ import type { MemoryRecord, RuntimeResult } from "@efpiva/observational-memory/r
 import { captureFixture, addonPath, target } from "./capture-test-fixture.ts";
 import { createSessionAccess } from "./session-access.ts";
 import { mapProjectionAssembly } from "./projection-source.ts";
+import { createProjectionEngineManager } from "../projection-engine.ts";
+import { projectionAssemblyEstimate } from "./projection-content.ts";
 
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") assert.fail(); return r.result; }
 const activation = { agentId: "main", sessionKey: "agent:main:main", sessionId: "old" };
@@ -23,7 +25,7 @@ test("common session uses authorized receipt metadata and exact bodies, never ar
       return { ...t,
         admission: { ...t.admission, entryId: `user-${n}`, logicalTurnId: `logical-${n}`, effectiveParentId: n ? `end-${n - 1}` : null, rawSeq: n * 2, activeMessagePosition: n * 2 },
         terminal: { ...t.terminal, entryId: `end-${n}`, effectiveParentId: `user-${n}`, rawSeq: n * 2 + 1, activeMessagePosition: n * 2 + 1 },
-        messages: [{ role: "user", content: `question-${n}`, opaque: { retained: true } }, { role: "assistant", content: `answer-${n}` }],
+        messages: [{ role: "user", content: `question-${n}` }, { role: "assistant", content: `answer-${n}` }],
       };
     });
     for (const n of [0, 2, 1]) assert.equal((await consumer.commitTurn(turns[n])).status, "committed");
@@ -78,7 +80,7 @@ test("common session uses authorized receipt metadata and exact bodies, never ar
         await assert.rejects(projection.prepareOwnerContext!());
         assert.deepEqual(reads, ["metadata"]); assert.equal(nativeReads, 0);
       } else {
-        const prepared = await projection.prepareOwnerContext!(); assert.ok(prepared);
+        const prepared = await projection.prepareOwnerContext!(); assert.ok(prepared); assert.ok(prepared.correspondence);
         assert.deepEqual(reads, ["metadata", "turn-0", "turn-1"]);
         assert.deepEqual(prepared.correspondence.reconciled.map(r => r.recordedRevision), receipts.receipts.map(r => r.capturedRevision));
         const mapped = mapProjectionAssembly({ correspondence: prepared.correspondence, assembly: events.map(e => e.message) });
@@ -88,5 +90,53 @@ test("common session uses authorized receipt metadata and exact bodies, never ar
       }
       await attached.binding.dispose();
     }
+    // Reuse the persisted interrupted fixture through the actual assembly manager.
+    // Each callback reopens the store; only the public transcript facade is synthetic.
+    const messages = [...events.map(e => e.message), { role: "user", content: "current input" }];
+    const original = structuredClone(messages);
+    const recentTokens = Math.ceil((Buffer.byteLength(JSON.stringify(turns[1].messages))
+      + Buffer.byteLength(JSON.stringify(turns[2].messages)) + 2) / 4);
+    async function assemble(recent: number | undefined, revoke = false) {
+      f.cfg.plugins.entries["observational-memory"].config.context = recent === undefined ? {} : { recentTokens: recent };
+      const manager = createProjectionEngineManager({ host: f.host,
+        config: { ...config, context: { ...config.context, ...(recent === undefined ? {} : { recentTokens: recent }) } },
+        environment: target, binding: native, loadSdk: async () => f.sdk, loadStore: async () => store,
+        loadOwnerMemoryRendering: async () => ({ async renderOwnerCurrentMemory(r) {
+          const result = await native.renderOwnerCurrentMemory(r);
+          if (revoke) f.setSession("replacement");
+          return result;
+        } }),
+        loadMemoryPromptSdk: async () => ({ buildMemorySystemPromptAddition: () => "synthetic native guidance" }),
+        loadProjectionSdk: async () => ({ SessionTranscriptReadFenceError: class extends Error {}, async readSessionTranscriptVisibleMessageDelta(r) {
+          const after = r.cursor === undefined ? 0 : Number(r.cursor), entries = events.slice(after, after + r.maxMessages);
+          return { kind: "page", cursor: String(after + entries.length), entries, hasMore: after + entries.length < events.length, serializedBytes: entries.length * 100 };
+        } }),
+      });
+      try {
+        const result = await manager.createEngine().assemble({ ...activation, messages, tokenBudget: 100000 });
+        return { ...result, messages: JSON.parse(JSON.stringify(result.messages)) };
+      }
+      finally { f.setSession("old"); await manager.dispose(); }
+    }
+    function carrier(result: Awaited<ReturnType<typeof assemble>>) {
+      assert.match(result.messages[0].content[0].text, /retained examined source/);
+      assert.equal(result.estimatedTokens, projectionAssemblyEstimate(result.messages, result.systemPromptAddition));
+      assert.deepEqual(messages, original, "assembly never mutates the caller's raw messages");
+    }
+    const recent = await assemble(recentTokens); carrier(recent);
+    assert.deepEqual(recent.messages.slice(1), messages.slice(2), "only older whole A is removed; examined B, unfinished C and current remain raw and ordered");
+    const additive = await assemble(undefined); carrier(additive);
+    assert.deepEqual(additive.messages.slice(1), messages, "default recent budget adds complete context without removing raw input");
+    assert.deepEqual((await assemble(recentTokens, true)).messages, messages, "revoked session authority after rendering returns raw only");
+    const ready = ok(await store.prepareInstalledObserver({ ...owned, maxBytes: 1024 * 1024 }));
+    assert.equal(ready.status, "ready"); if (ready.status !== "ready") assert.fail();
+    assert.equal(ready.input.target.advancementId, "turn-2", "reopen resumes unfinished C, never repeats A or B");
+    ok(await store.commitInstalledObserver({ ...owned, input: ready.input, batchId: "observed-2", records: [] }));
+    assert.deepEqual(ok(await store.readAcceptedReceipts({ ...owned, maxBytes: 1024 * 1024 })).receipts.map(r => r.target.advancementId), ["turn-0", "turn-1", "turn-2"]);
+    const completed = await assemble(1); carrier(completed);
+    assert.deepEqual(completed.messages.slice(1), messages.slice(-1), "completed C becomes removable with A/B, but current input is never removed");
+    const completedRecent = await assemble(recentTokens); carrier(completedRecent);
+    assert.deepEqual(completedRecent.messages.slice(1), messages.slice(2), "recent target still preserves whole B/C after C completion");
+    assert.equal(ok(await store.readSelectedProjection(scoped)).selected, null, "recomputed context persists no replacement selection");
   } finally { await Promise.all(attachments.map(a => a.dispose())); await consumer.dispose(); await f.clean(); }
 });

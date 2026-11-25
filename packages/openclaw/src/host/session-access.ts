@@ -725,16 +725,21 @@ export async function createSessionAccess(activation: SessionActivation, options
             // complete owner cut. Later Observer work cannot widen this prefix
             // or renumber captures. Coverage grants removal only, not additive access.
             const covered = await checkpoint(scope);
-            const scoped = { databasePath: identity!.databasePath, scope };
-            const expected = await protectedRead("record_access", [], () => ownStoreRead("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped)));
-            const args = { ...scoped, expected, maxBytes: 1024 * 1024 };
-            const receipts = await protectedRead("record_access", [], () => ownStoreRead("read_accepted_receipts", args, () => store.readAcceptedReceipts(args)));
+            let receipts: AcceptedReceiptSource | undefined;
+            // Historical-only attachments have no accepted-delivery route. Empty
+            // accepted coverage needs no removal proof, but still prepares the owner.
+            if (covered.current !== covered.start) {
+              const scoped = { databasePath: identity!.databasePath, scope };
+              const expected = await protectedRead("record_access", [], () => ownStoreRead("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped)));
+              const args = { ...scoped, expected, maxBytes: 1024 * 1024 };
+              receipts = await protectedRead("record_access", [], () => ownStoreRead("read_accepted_receipts", args, () => store.readAcceptedReceipts(args)));
+            }
             const prepared = await prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
               live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
               loadRendering: options.loadOwnerMemoryRendering! });
             if (!prepared) return undefined;
             const result = Object.freeze({ ...prepared, checkpoint: covered });
-            receiptSources.set(result, receipts);
+            if (receipts) receiptSources.set(result, receipts);
             return result;
           },
         } : {}),
