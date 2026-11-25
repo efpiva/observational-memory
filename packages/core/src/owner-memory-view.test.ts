@@ -5,11 +5,63 @@ import { test } from "node:test";
 import { loadNativeBinding } from "./bridge.ts";
 import { renderOwnerCurrentMemory, selectOwnerMemoryOrientation } from "./owner-memory-view.ts";
 import type { CapturedOwnerMemoryInput } from "./owner-memory-view.ts";
-import { compareOwnerPosition, ownerSnapshotDigest, parseOwnerReply } from "./owner-memory-wire.ts";
+import { compareOwnerPosition, coreOwnerPositioned, ownerHash, ownerSnapshotDigest, parseOwnerReply } from "./owner-memory-wire.ts";
+import type { OwnerSourcePosition } from "./owner-memory-wire.ts";
+import { ownerComparisonFixture } from "./owner-maintenance-test-fixture.ts";
+import { createRuntimeStore } from "./runtime-store.ts";
 const addon = fileURLToPath(new URL("../../../.native/om-node.node",import.meta.url));
 const native = loadNativeBinding(addon), raw = createRequire(import.meta.url)(addon) as { prepareMemoryView(s:string):Promise<string> };
 const empty = (): CapturedOwnerMemoryInput => ({ snapshot:{ owner:{ hostNamespace:"host",persistenceDomain:"domain",agentId:"agent",nativeStoreId:"store",sessionKey:"key",sessionId:"session",lineageId:"lineage",pluginScopeEpoch:"epoch" },window:"9223372036854775807",cut:"0",viewVersion:"0",active:[] },bodies:[] });
 const error = (code:string) => ({ wireVersion:1,status:"error",code });
+function positionedInput(overrides: Partial<OwnerSourcePosition> = {}): CapturedOwnerMemoryInput {
+  const c = ownerComparisonFixture(), i = overrides.segment === "history" ? 0 : 1;
+  const position = { ...c.snapshot.active[i].bounds.start, item:"257", ...overrides };
+  const record = { ...c.snapshot.active[i], bounds:{ start:position,end:position }, positionDigest:"" };
+  record.positionDigest = ownerHash("om-owner-position-v1",coreOwnerPositioned(record));
+  return { snapshot:{ ...c.snapshot,active:[record] },bodies:[c.bodies[i]] };
+}
+function readSnapshot(c: CapturedOwnerMemoryInput) {
+  const scope = { ...c.snapshot.owner,nativeGeneration:"generation" };
+  return createRuntimeStore(() => JSON.stringify({ wireVersion:3,status:"ok",operation:"read_owner_active_memory_snapshot",scope,result:c.snapshot }))
+    .readOwnerActiveMemorySnapshot({ databasePath:"/synthetic/owner.sqlite",scope,owner:c.snapshot.owner,window:c.snapshot.window,upperRevision:c.snapshot.cut });
+}
+test("owner snapshot and bounded orientation accept nonempty records beyond delivery 256 without decimal loss",async()=>{
+  for (const item of ["256","257","261","9007199254740993","9223372036854775807"]) {
+    const c = positionedInput({ item,message:"4095" }), snapshot = await readSnapshot(c);
+    assert.equal(snapshot.status,"ok",item); if (snapshot.status !== "ok") assert.fail();
+    assert.deepEqual(snapshot.result,c.snapshot);
+    const orientation = await native.selectOwnerMemoryOrientation({ snapshot:snapshot.result,bodies:c.bodies,maxRecords:1,maxTextBytes:Buffer.byteLength(c.bodies[0].record.text) });
+    assert.equal(orientation.status,"owner_orientation",item); if (orientation.status !== "owner_orientation") assert.fail();
+    assert.deepEqual(orientation.result.selected,c.snapshot.active);
+    assert.equal(orientation.result.selected[0].bounds.end.item,item);
+    assert.equal(orientation.result.selectedTextBytes,Buffer.byteLength(c.bodies[0].record.text));
+    assert.equal(orientation.result.identity.snapshotDigest,ownerSnapshotDigest(c.snapshot));
+  }
+  const history = positionedInput({ segment:"history",item:"99999",message:"0",fragment:"1023" });
+  assert.equal((await readSnapshot(history)).status,"ok");
+  assert.equal((await native.selectOwnerMemoryOrientation({ ...history,maxRecords:1,maxTextBytes:65536 })).status,"owner_orientation");
+});
+test("owner positions still refuse malformed decimals, segment limits and unbound position changes on public paths",async()=>{
+  const bad = [
+    ...["0","-1","9223372036854775808","18446744073709551615"].map(item=>positionedInput({ item })),
+    positionedInput({ message:"4096" }),positionedInput({ fragment:"0" }),
+    positionedInput({ segment:"history",item:"100000" }),
+    positionedInput({ segment:"history",item:"0",message:"1" }),
+    positionedInput({ segment:"history",item:"0",fragment:"1024" }),
+  ];
+  for (const item of ["0257","257.0","2.57e2",257,null]) {
+    const c = positionedInput();
+    bad.push({ ...c,snapshot:{ ...c.snapshot,active:c.snapshot.active.map(p=>({ ...p,bounds:{ ...p.bounds,start:{ ...p.bounds.start,item:item as string } } })) } });
+  }
+  const staleDigest = positionedInput();
+  bad.push({ ...staleDigest,snapshot:{ ...staleDigest.snapshot,active:staleDigest.snapshot.active.map(p=>({ ...p,bounds:{ ...p.bounds,end:{ ...p.bounds.end,item:"261" } } })) } });
+  let calls = 0;
+  for (const c of bad) {
+    assert.deepEqual(await readSnapshot(c),{ wireVersion:3,status:"error",code:"INVALID_REPLY" });
+    assert.deepEqual(await selectOwnerMemoryOrientation(()=>{ calls++;throw Error("must not run"); },{ ...c,maxRecords:1,maxTextBytes:65536 }),error("INVALID_REQUEST"));
+  }
+  assert.equal(calls,0);
+});
 test("owner view: owner window is independent of graph cut; empty real-addon render and zero orientation have distinct protected identities",async()=>{
   const c = empty(), r = await native.renderOwnerCurrentMemory(c), o = await native.selectOwnerMemoryOrientation({ ...c,maxRecords:0,maxTextBytes:0 });
   assert.equal(r.status,"owner_rendered"); if (r.status !== "owner_rendered") assert.fail();

@@ -21,7 +21,7 @@ export function compareOwnerPosition(a: OwnerSourcePosition, b: OwnerSourcePosit
 function position(v: unknown): OwnerSourcePosition {
   const p = plainData(v, ["window", "segment", "item", "message", "fragment"]), window = revision(p.window, true);
   if (p.segment !== "history" && p.segment !== "accepted") invalid();
-  const item = counter(p.item, p.segment === "history" ? "99999" : "256", p.segment === "accepted"), message = counter(p.message, p.segment === "history" ? "0" : "4095"), fragment = p.fragment === null ? null : counter(p.fragment, "1023");
+  const item = p.segment === "history" ? counter(p.item, "99999") : revision(p.item, true), message = counter(p.message, p.segment === "history" ? "0" : "4095"), fragment = p.fragment === null ? null : counter(p.fragment, "1023");
   if (p.segment === "accepted" && fragment !== null) invalid();
   return Object.freeze({ window, segment: p.segment, item, message, fragment });
 }
