@@ -4,23 +4,23 @@ import type { OmConfig } from "../config.ts";
 import type { InputManifest } from "@efpiva/observational-memory/policy/types";
 import { EMBEDDING_LIMITS } from "../policy/embedding-binding.ts";
 import { recordHeader } from "@efpiva/observational-memory/exact-record-wire";
-import type { RecordHeader, RuntimeScope, VectorSpace, RankedVector, VectorInput } from "@efpiva/observational-memory/runtime-store";
+import type { RecordHeader, RuntimeScope, VectorSpace, RankedVector, VectorInput, RecordHeaderPage, VectorMetadataPage, VectorRanking, VectorPutOutcome } from "@efpiva/observational-memory/runtime-store";
 import { embeddingConfiguration, assertEmbeddingCorrespondence } from "./embeddings.ts";
 import type { EmbeddingResult, EmbeddingUnavailableCode, PreparedEmbedding } from "./embeddings.ts";
 
 export const INDEX_BYTES = 2 * 1024 * 1024;
 export type IndexUnavailable = { readonly status: "unavailable"; readonly code: EmbeddingUnavailableCode | "commit_unconfirmed" };
-export type IndexPageRequest = { readonly after: RecordHeader | null; readonly upperRevision: string | null; readonly signal?: AbortSignal };
+export type IndexPageRequest<H = RecordHeader> = { readonly after: H | null; readonly upperRevision: string | null; readonly signal?: AbortSignal };
 export type HeaderSearchRequest = { readonly text: string; readonly limit: number; readonly maxRecords: number; readonly upperRevision?: string; readonly signal?: AbortSignal };
-export type IndexPageResult = IndexUnavailable | {
-  readonly status: "ok"; readonly coverage: "page_metadata_only"; readonly upperRevision: string; readonly after: RecordHeader | null;
+export type IndexPageResult<H = RecordHeader> = IndexUnavailable | {
+  readonly status: "ok"; readonly coverage: "page_metadata_only"; readonly upperRevision: string; readonly after: H | null;
   readonly hasMore: boolean; readonly space: VectorSpace;
   readonly examined: number; readonly present: number; readonly inserted: number; readonly existing: number;
 };
-export type HeaderSearchResult = IndexUnavailable | {
+export type HeaderSearchResult<H = RecordHeader> = IndexUnavailable | {
   readonly status: "ok"; readonly availability: "complete" | "partial";
   readonly partialReasons: readonly ("missing_vectors" | "scan_limit")[];
-  readonly hits: readonly RankedVector[]; readonly space: VectorSpace; readonly upperRevision: string;
+  readonly hits: readonly RankedVector<H>[]; readonly space: VectorSpace; readonly upperRevision: string;
   readonly examined: number; readonly missing: number; readonly hasMore: boolean;
 };
 const invalid = (): never => { throw new Error("OM_INDEX_INVALID"); };
@@ -28,9 +28,10 @@ function signal(value: unknown): AbortSignal | undefined {
   if (value !== undefined && !(value instanceof AbortSignal)) invalid();
   return value as AbortSignal | undefined;
 }
-export function ownIndexPage(input: IndexPageRequest, scope: RuntimeScope): IndexPageRequest {
+export function ownIndexPage<H extends { readonly createdRevision: string } = RecordHeader>(input: IndexPageRequest<H>, scope: RuntimeScope,
+  decode: (value: unknown) => H = value => recordHeader(value, scope) as unknown as H): IndexPageRequest<H> {
   const r = plainData(input, ["after", "upperRevision", "signal"], ["signal"]);
-  const after = r.after === null ? null : recordHeader(r.after, scope);
+  const after = r.after === null ? null : decode(r.after);
   const upperRevision = r.upperRevision === null ? null : counter(r.upperRevision, "9223372036854775807");
   if (after && (upperRevision === null || BigInt(after.createdRevision) > BigInt(upperRevision))) invalid();
   return Object.freeze({ after, upperRevision, signal: signal(r.signal) });
@@ -50,10 +51,10 @@ function boundSpace(profile: ReturnType<typeof embeddingConfiguration>["profile"
     profileVersion: profile.profileVersion, dimensions: profile.dimensions, textRecipe: "raw-text-json-string-v1",
     endpointDigest: `om-embedding-endpoint-v1-sha256:${createHash("sha256").update("om-embedding-endpoint-v1\0").update(url).digest("hex")}` });
 }
-export interface IndexDocument { readonly header: RecordHeader; readonly manifest: InputManifest[number]; readonly text: string }
+export interface IndexDocument<H = RecordHeader> { readonly header: H; readonly manifest: InputManifest[number]; readonly text: string }
 /** No fragmentation. An otherwise valid page can require several sequential HTTP calls. */
-export function documentBatches(documents: readonly IndexDocument[]): readonly (readonly IndexDocument[])[] {
-  const batches: IndexDocument[][] = []; let batch: IndexDocument[] = [], bytes = 0;
+export function documentBatches<H>(documents: readonly IndexDocument<H>[]): readonly (readonly IndexDocument<H>[])[] {
+  const batches: IndexDocument<H>[][] = []; let batch: IndexDocument<H>[] = [], bytes = 0;
   for (const document of documents) {
     const size = Buffer.byteLength(document.text);
     if (size > EMBEDDING_LIMITS.documentBytes) invalid();
@@ -78,11 +79,68 @@ export function verifyIndexEmbedding(prepared: PreparedEmbedding, result: Embedd
     if (vector.id !== input.id || vector.kind !== input.kind || vector.values.length !== p.dimensions) invalid();
   }
 }
-export function indexItems(documents: readonly IndexDocument[], prepared: PreparedEmbedding, result: EmbeddingResult, space: VectorSpace): readonly VectorInput[] {
+export function indexItems<H>(documents: readonly IndexDocument<H>[], prepared: PreparedEmbedding, result: EmbeddingResult, space: VectorSpace): readonly VectorInput<H>[] {
   verifyIndexEmbedding(prepared, result, space);
   if (prepared.request.embedding.purpose !== "documents" || documents.length !== result.manifest.length) invalid();
   return Object.freeze(documents.map((document, i) => {
     if (JSON.stringify(document.manifest) !== JSON.stringify(result.manifest[i])) invalid();
     return Object.freeze({ header: document.header, inputDigest: result.embedding.inputs[i].serializedDigest, values: result.vectors[i].values });
   }));
+}
+/** Common bounded orchestration. Adapters retain their own exact guards, cut
+ * selection and store codecs. Neither helper receives asserted vectors. */
+export async function indexHeaderPage<H>(request: IndexPageRequest<H>, space: VectorSpace, page: RecordHeaderPage<H>, ops: {
+  check(): void;
+  metadata(headers: readonly H[]): Promise<VectorMetadataPage>;
+  document(header: H, cut: string): Promise<IndexDocument<H>>;
+  prepare(documents: readonly IndexDocument<H>[]): PreparedEmbedding;
+  embed(prepared: PreparedEmbedding): Promise<EmbeddingResult>;
+  put(documents: readonly IndexDocument<H>[], prepared: PreparedEmbedding, result: EmbeddingResult): Promise<VectorPutOutcome | IndexUnavailable>;
+}): Promise<IndexPageResult<H>> {
+  let present = 0, inserted = 0, existing = 0;
+  if (page.headers.length) {
+    const metadata = await ops.metadata(page.headers), documents: IndexDocument<H>[] = [];
+    for (const [i, entry] of metadata.entries.entries()) {
+      if (entry.metadata) { present++; continue; }
+      ops.check(); documents.push(await ops.document(page.headers[i], page.upperRevision)); ops.check();
+    }
+    for (const batch of documentBatches(documents)) {
+      ops.check(); const prepared = ops.prepare(batch), result = await ops.embed(prepared);
+      if (result.status !== "ok") return result;
+      ops.check(); const outcome = await ops.put(batch, prepared, result);
+      if ("status" in outcome) return outcome;
+      inserted += outcome.inserted; existing += outcome.existing;
+    }
+  }
+  ops.check();
+  return Object.freeze({ status: "ok", coverage: "page_metadata_only" as const, space, upperRevision: page.upperRevision,
+    after: page.headers.at(-1) ?? request.after, hasMore: page.hasMore, examined: page.headers.length, present, inserted, existing });
+}
+export async function searchHeaderPages<H>(request: HeaderSearchRequest, space: VectorSpace, ops: {
+  check(): void;
+  page(after: H | null, cut: string | null, limit: number): Promise<RecordHeaderPage<H>>;
+  prepare(cut: string): PreparedEmbedding;
+  authorizeEmpty(prepared: PreparedEmbedding): Promise<void>;
+  embed(prepared: PreparedEmbedding, cut: string): Promise<EmbeddingResult>;
+  rank(headers: readonly H[], cut: string, prepared: PreparedEmbedding, result: EmbeddingResult): Promise<VectorRanking<H>>;
+}): Promise<HeaderSearchResult<H>> {
+  let page = await ops.page(null, request.upperRevision ?? null, Math.min(64, request.maxRecords));
+  const cut = page.upperRevision, prepared = ops.prepare(cut);
+  let examined = 0, missing = 0, hits: VectorRanking<H>["hits"] = Object.freeze([]);
+  if (!page.headers.length) await ops.authorizeEmpty(prepared);
+  else {
+    const result = await ops.embed(prepared, cut);
+    if (result.status !== "ok") return result;
+    verifyIndexEmbedding(prepared, result, space); ops.check();
+    while (true) {
+      const ranking = await ops.rank(Object.freeze([...page.headers, ...hits.map(h => h.header)]), cut, prepared, result);
+      examined += page.headers.length; missing += ranking.missingIds.length; hits = ranking.hits;
+      if (!page.hasMore || examined === request.maxRecords) break;
+      page = await ops.page(page.headers.at(-1)!, cut, Math.min(64, request.maxRecords - examined));
+    }
+  }
+  ops.check();
+  const partialReasons = Object.freeze([...(missing ? ["missing_vectors" as const] : []), ...(page.hasMore ? ["scan_limit" as const] : [])]);
+  return Object.freeze({ status: "ok", availability: partialReasons.length ? "partial" : "complete", partialReasons,
+    space, upperRevision: cut, examined, missing, hasMore: page.hasMore, hits });
 }

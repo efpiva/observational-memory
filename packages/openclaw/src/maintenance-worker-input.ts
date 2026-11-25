@@ -1,9 +1,10 @@
-import { inputFields, inputHash, canonical, schemaCopy } from "./worker-input.ts";
+import { candidateManifestHash, observePreparedInput, inputFields, inputHash, canonical, schemaCopy } from "./worker-input.ts";
 import type { PreparedObservation, PreparedInputReceipt } from "./worker-input.ts";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
 import { array } from "@efpiva/observational-memory/recording-wire";
 import { prepareStageArguments } from "./workers-schema.ts";
 import type { StageTool } from "@efpiva/observational-memory/stage-candidate";
+import type { OwnerMaintenanceCandidate } from "@efpiva/observational-memory/bridge";
 import { RESPONSES_PROFILE, verifyResponsesReceipt } from "./responses-evidence.ts";
 import type { ResponsesReceipt } from "./responses-evidence.ts";
 import { responsesContent, responsesDiagnostic, responsesToolId } from "./responses-content.ts";
@@ -54,9 +55,22 @@ function usage(value: unknown, context: number): Usage {
   return { input, output, cacheRead, cacheWrite, total, ...(reasoningTokens !== undefined ? { reasoningTokens } : {}) };
 }
 export type MaintenanceAccountingReceipt = ReturnType<ReturnType<typeof createMaintenanceInputLedger>["finish"]>;
-/** Invocation-local, retrospective acceptance. No host message mutation or persistence. */
-export function createMaintenanceInputLedger(input: { body: string; tools: readonly StageTool[]; maxTurns: number }) {
-  const L = MAINTENANCE_INPUT_LIMITS;
+type LedgerInput = { body: string; tools: readonly StageTool[]; maxTurns: number }
+  | { candidate: OwnerMaintenanceCandidate; maxTurns: number };
+/** Invocation-local, retrospective acceptance, never disclosure authority. Installed
+ * expectations come only from the checked candidate, before any callback/receipt. */
+export function createMaintenanceInputLedger(input: LedgerInput) {
+  // Copy only candidate data, never its native recorder holder. Keep the body an
+  // opaque string, including numeric/time lexemes beyond JS integer precision.
+  const candidate = "candidate" in input ? structuredClone(inputFields(input.candidate, ["wireVersion", "status", "stage", "completeness", "inputAccounting", "tokenFit",
+    "promptVersion", "systemPrompt", "body", "requestBytes", "tools", "recorderRequest", "inputInventory", "excluded"])) as OwnerMaintenanceCandidate : undefined;
+  if (candidate && candidate.recorderRequest.profile !== "installed_owner_maintenance_v1") invalid();
+  const profile = candidate ? "openclaw-2026.11.5-installed-maintenance-input-v1" : "openclaw-2026.11.5-llm-input-v1";
+  const expected = candidate && { manifestHash: candidateManifestHash(candidate), promptVersion: candidate.promptVersion,
+    bodyHash: inputHash(candidate.body), bodyChars: candidate.body.length };
+  const body = candidate ? candidate.body : (input as Extract<LedgerInput, { body: string }>).body;
+  const tools: readonly StageTool[] = candidate ? candidate.tools : copy((input as Extract<LedgerInput, { body: string }>).tools,256*1024);
+  const maxTurns = input.maxTurns, L = MAINTENANCE_INPUT_LIMITS;
   let initial: PreparedObservation | undefined, userPrompt: string | undefined;
   let context = 0, provider = "", model = "", active = false, awaitingAssistant = false, assistants = 0;
   let localBytes = 0, retainedBytes = 0, resultBytes = 0, resultWeight = 0, cumulativeWeight = 0, frames = 0;
@@ -92,12 +106,14 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
   }
   return Object.freeze({
     initial(event: unknown, observed: PreparedObservation) {
+      if (candidate && expected && (observed.manifestHash !== expected.manifestHash || observed.bodyHash !== expected.bodyHash
+        || observed.bodyChars !== expected.bodyChars || canonical(observePreparedInput(event,candidate)) !== canonical(observed))) invalid();
       if (initial) { if (initial.observationHash !== observed.observationHash) invalid(); return; }
       const e = inputFields(event, ["systemPrompt","prompt","historyMessages"]);
       const system = text(e.systemPrompt,512*1024), prompt = text(e.prompt,2*1024*1024+128);
-      const representation = JSON.stringify({ system, prompt, history: copy(e.historyMessages,4096), tools: input.tools });
+      const representation = JSON.stringify({ system, prompt, history: copy(e.historyMessages,4096), tools });
       charge("initial",representation); initialBytes = Buffer.byteLength(representation); initialWeight = nativeWeightedChars(representation);
-      cumulativeWeight += initialWeight; frames++; initial = observed;
+      cumulativeWeight += initialWeight; frames++; initial = Object.freeze({ ...observed });
       if (context && (observed.provider !== provider || observed.model !== model)) invalid(); fit();
     },
     model(event: unknown, end: boolean) {
@@ -123,12 +139,12 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
         const blocks = array(m.content,1); if (blocks.length !== 1) invalid();
         const b = plainData(blocks[0],["type","text"]); if (b.type !== "text") invalid();
         const prompt = text(b.text,2*1024*1024+128);
-        if (prompt !== input.body) invalid();
+        if (prompt !== body) invalid();
         userPrompt = prompt; charge("user-observation",JSON.stringify({ content: prompt })); return;
       }
       if (!initial || !context || !userPrompt) invalid();
       if (m.role === "assistant") {
-        if (active || !awaitingAssistant || assistants >= input.maxTurns || m.api !== "openai-responses" || m.provider !== provider || m.model !== model || m.errorMessage !== undefined) invalid();
+        if (active || !awaitingAssistant || assistants >= maxTurns || m.api !== "openai-responses" || m.provider !== provider || m.model !== model || m.errorMessage !== undefined) invalid();
         const blocks = responsesContent(m.content,L.assistantBytes);
         const hasTools = blocks.some(b => b.type === "toolCall");
         if (m.stopReason !== (hasTools ? "toolUse" : "stop")) invalid();
@@ -142,7 +158,7 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
         usages.push(usage(m.usage,context)); assistants++; retainedBytes += bytes;
         charge("assistant",observed); cumulativeWeight += nativeWeightedChars(representation); frames++; fit();
         for (const [block,b] of blocks.entries()) if (b.type === "toolCall") {
-          const rawId = b.id!, projectedId = projectedToolId(rawId), descriptor = input.tools.find(t => t.name === b.name);
+          const rawId = b.id!, projectedId = projectedToolId(rawId), descriptor = tools.find(t => t.name === b.name);
           if (!descriptor || rawIds.has(rawId) || projectedIds.has(projectedId)) return invalid();
           rawIds.add(rawId); projectedIds.add(projectedId);
           let invalidArgs = false; try { prepareStageArguments(descriptor.inputSchema,b.arguments); } catch { invalidArgs = true; }
@@ -171,7 +187,9 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
     finish(native: unknown, prepared: PreparedInputReceipt, responses: ResponsesReceipt) {
       if (!initial || !context || active || awaitingAssistant || !assistants || lastWasTool || calls.some(c => !c.observed)
         || prepared.manifestHash !== initial.manifestHash || prepared.observationHash !== initial.observationHash
-        || !verifyResponsesReceipt(responses,prepared) || responses.calls !== assistants) invalid();
+        || (expected && (prepared.manifestHash !== expected.manifestHash || prepared.promptVersion !== expected.promptVersion
+          || prepared.bodyHash !== expected.bodyHash || prepared.bodyChars !== expected.bodyChars))
+        || !verifyResponsesReceipt(responses,prepared,profile) || responses.calls !== assistants) invalid();
       if (prepared.budget.contextTokenBudget !== context || integer(prepared.budget.estimatedPromptTokens) + L.finalReserve + L.nextOutputReserve + L.framingTokens > context) invalid();
       const a = inputFields(inputFields(inputFields(native,["meta"]).meta,["agentMeta"]).agentMeta,["usage","assistantTurns"]);
       if (a.assistantTurns !== assistants) invalid();

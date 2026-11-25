@@ -36,7 +36,7 @@ import type { StorageIdentity } from "./storage-identity.ts";
 import type { MemoryView } from "@efpiva/observational-memory/stage-candidate";
 import { captureVectorCommand, validateVectorReply } from "@efpiva/observational-memory/vector-index-wire";
 import type { RecordHeaderPage, VectorMetadataPage, VectorPutOutcome, VectorRanking } from "@efpiva/observational-memory/vector-index-wire";
-import { documentBatches, indexItems, indexSpace, ownHeaderSearch, ownIndexPage, verifyIndexEmbedding, INDEX_BYTES } from "./indexing.ts";
+import { indexHeaderPage, searchHeaderPages, indexItems, indexSpace, ownHeaderSearch, ownIndexPage, verifyIndexEmbedding, INDEX_BYTES } from "./indexing.ts";
 import type { HeaderSearchRequest, HeaderSearchResult, IndexDocument, IndexPageRequest, IndexPageResult, IndexUnavailable } from "./indexing.ts";
 import { createHistoricalScopeAccess } from "./historical-access.ts";
 import type { HistoricalScopeAccess } from "./historical-access.ts";
@@ -498,92 +498,75 @@ export async function createSessionAccess(activation: SessionActivation, options
         return indexOperation(request.signal, async (config, check) => {
           const space = indexSpace(config);
           const page = await headerPage(request.after, request.upperRevision, 16, check);
-          let present = 0, inserted = 0, existing = 0;
-          if (page.headers.length) {
-            const manifest = ownedManifest(page.headers.flatMap(h => recordManifest(h)), bound);
-            const args = { space, candidateHeaders: page.headers, upperRevision: null, maxBytes: INDEX_BYTES };
-            captureVectorCommand("read_vector_metadata", args, scope!);
-            const metadata = await indexGuard("index_metadata", manifest, check, async () => {
-              check();
-              const reply = await store.readVectorMetadata({ databasePath: identity!.databasePath, scope: scope!, ...args });
-              if (reply.status !== "ok") return refuse();
-              return validateVectorReply("read_vector_metadata", reply.result, args, scope!) as VectorMetadataPage;
-            });
-            const documents: IndexDocument[] = [];
-            for (const [i, entry] of metadata.entries.entries()) {
-              if (entry.metadata) { present++; continue; }
-              check(); documents.push(await prepareDocument(page.headers[i], page.upperRevision, request.signal)); check();
-            }
-            for (const batch of documentBatches(documents)) {
-              check();
-              const prepared = prepareEmbedding(config, ownedManifest(batch.map(d => d.manifest), bound), batch.map(d => d.text), "documents");
-              const result = await embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal);
-              if (result.status !== "ok") return result;
-              check();
+          const result = await indexHeaderPage(request, space, page, { check,
+            async metadata(headers) {
+              const manifest = ownedManifest(headers.flatMap(h => recordManifest(h)), bound);
+              const args = { space, candidateHeaders: headers, upperRevision: null, maxBytes: INDEX_BYTES };
+              captureVectorCommand("read_vector_metadata", args, scope!);
+              return indexGuard("index_metadata", manifest, check, async () => {
+                check();
+                const reply = await store.readVectorMetadata({ databasePath: identity!.databasePath, scope: scope!, ...args });
+                if (reply.status !== "ok") return refuse();
+                return validateVectorReply("read_vector_metadata", reply.result, args, scope!) as VectorMetadataPage;
+              });
+            },
+            document: (header, cut) => prepareDocument(header, cut, request.signal),
+            prepare: batch => prepareEmbedding(config, ownedManifest(batch.map(d => d.manifest), bound), batch.map(d => d.text), "documents"),
+            embed: prepared => embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal),
+            async put(batch, prepared, result) {
               const items = indexItems(batch, prepared, result, space), put = { space, items };
               captureVectorCommand("put_vectors", put, scope!);
               let issued = false;
               try {
-                const outcome = await indexGuard("index_commit", prepared.request.manifest, check, async () => {
+                return await indexGuard("index_commit", prepared.request.manifest, check, async () => {
                   // Reprove retained success correspondence immediately before the owned write.
                   indexItems(batch, prepared, result, space); check(); issued = true;
                   const reply = await store.putVectors({ databasePath: identity!.databasePath, scope: scope!, ...put });
                   if (reply.status !== "ok") return refuse();
                   return validateVectorReply("put_vectors", reply.result, put, scope!) as VectorPutOutcome;
                 });
-                inserted += outcome.inserted; existing += outcome.existing;
               } catch (error) {
                 if (issued) return Object.freeze({ status: "unavailable", code: "commit_unconfirmed" });
                 throw error;
               }
-            }
-          }
-          await current(); check();
-          return Object.freeze({ status: "ok", coverage: "page_metadata_only", space, upperRevision: page.upperRevision,
-            after: page.headers.at(-1) ?? request.after, hasMore: page.hasMore, examined: page.headers.length, present, inserted, existing });
+            },
+          });
+          if (result.status !== "ok") return result;
+          await current(); check(); return result;
         });
       }
       function searchMemoryHeaders(input: HeaderSearchRequest): Promise<HeaderSearchResult> {
         let request: HeaderSearchRequest;
         try { request = ownHeaderSearch(input); } catch { return Promise.resolve(embeddingUnavailable("invalid_input")); }
         return indexOperation(request.signal, async (config, check) => {
-          const space = indexSpace(config), prepared = queryPreparation(config, request.text);
-          let page = await headerPage(null, request.upperRevision ?? null, Math.min(64, request.maxRecords), check);
-          const cut = page.upperRevision;
-          let examined = 0, missing = 0, hits: VectorRanking["hits"] = Object.freeze([]);
-          if (!page.headers.length) {
-            // Even the no-HTTP empty-corpus path checks the owned query permission.
-            const boundary = makeBoundary("embedding", prepared.request.manifest, prepared.request);
-            try {
-              const permission = await boundary.guard(prepared.request, async () => { await current(); check(); });
-              if (permission.status !== "allowed") return refuse();
-            } finally { boundary.dispose(); }
-          } else {
-            const result = await embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal);
-            if (result.status !== "ok") return result;
-            verifyIndexEmbedding(prepared, result, space); check();
-            while (true) {
-              const headers = Object.freeze([...page.headers, ...hits.map(h => h.header)]);
+          const space = indexSpace(config);
+          const result = await searchHeaderPages<RecordHeader>(request, space, { check,
+            page: (after, cut, limit) => headerPage(after, cut, limit, check),
+            prepare: () => queryPreparation(config, request.text),
+            async authorizeEmpty(prepared) {
+              // Even the no-HTTP empty-corpus path checks the owned query permission.
+              const boundary = makeBoundary("embedding", prepared.request.manifest, prepared.request);
+              try {
+                const permission = await boundary.guard(prepared.request, async () => { await current(); check(); });
+                if (permission.status !== "allowed") return refuse();
+              } finally { boundary.dispose(); }
+            },
+            embed: prepared => embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal),
+            async rank(headers, cut, prepared, result) {
               const manifest = ownedManifest([...headers.flatMap(h => recordManifest(h)), ...prepared.request.manifest], bound);
+              verifyIndexEmbedding(prepared, result, space);
               const args = { space, candidateHeaders: headers, upperRevision: cut, queryValues: result.vectors[0].values, limit: request.limit, maxBytes: INDEX_BYTES };
               captureVectorCommand("rank_vectors", args, scope!);
-              const ranking = await indexGuard("index_rank", manifest, check, async () => {
+              return indexGuard("index_rank", manifest, check, async () => {
                 verifyIndexEmbedding(prepared, result, space); check();
                 const reply = await store.rankVectors({ databasePath: identity!.databasePath, scope: scope!, ...args });
                 if (reply.status !== "ok") return refuse();
                 return validateVectorReply("rank_vectors", reply.result, args, scope!) as VectorRanking;
               });
-              examined += page.headers.length;
-              // Retained hits already have vectors at this cut; only fresh missing candidates count.
-              missing += ranking.missingIds.length; hits = ranking.hits;
-              if (!page.hasMore || examined === request.maxRecords) break;
-              page = await headerPage(page.headers.at(-1)!, cut, Math.min(64, request.maxRecords - examined), check);
-            }
-          }
-          await current(); check();
-          const partialReasons = Object.freeze([...(missing ? ["missing_vectors" as const] : []), ...(page.hasMore ? ["scan_limit" as const] : [])]);
-          return Object.freeze({ status: "ok", availability: partialReasons.length ? "partial" : "complete", partialReasons,
-            space, upperRevision: cut, examined, missing, hasMore: page.hasMore, hits });
+            },
+          });
+          if (result.status !== "ok") return result;
+          await current(); check(); return result;
         });
       }
       async function activeMemorySnapshot(args: { processingStart: string }): Promise<RuntimeResult<ActiveMemorySnapshot>> {
