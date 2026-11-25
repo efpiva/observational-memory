@@ -147,6 +147,29 @@ test("unknown begin confirmation consumes no worker and causes no failure or ret
     assert.deepEqual(h.counts, { begin: 1, publish: 0, fail: 0, readback: 0, worker: 0 });
     const progress = ok(await f.f.store.readMaintenanceProgress({ databasePath: f.f.databasePath, scope: f.f.scope, processingStart: "0", kind: "observation" }));
     assert.equal(progress!.outcome, "started");
+    const later = harness(f);
+    assert.equal((await later.run()).status, "no_progress", "later wake recomputes from freshly prepared input");
+    assert.deepEqual(await later.run(), { status: "skipped", reason: "unchanged_trigger" });
+    assert.equal(later.counts.worker, 1); assert.equal(later.counts.publish, 1);
+  } finally { await f.close(); }
+});
+
+for (const committed of [false, true]) test(`lost legacy publish reply committed=${committed} resolves on a later wake without duplicate publication`, async () => {
+  const f = await setup();
+  try {
+    const first = harness(f, { store: {
+      async publishMaintenance(r) {
+        if (committed) ok(await f.f.store.publishMaintenance(r));
+        throw Error("synthetic lost publication reply");
+      },
+      async readMaintenanceBatch() { throw Error("synthetic unreadable receipt"); },
+    } });
+    assert.equal((await first.run()).status, "unconfirmed");
+    assert.equal(first.counts.publish, 1); assert.equal(first.counts.worker, 1); assert.equal(first.counts.readback, 1);
+    const later = harness(f);
+    assert.equal((await later.run()).status, committed ? "skipped" : "no_progress");
+    assert.equal(later.counts.worker, Number(!committed)); assert.equal(later.counts.publish, Number(!committed));
+    assert.deepEqual(await later.run(), { status: "skipped", reason: "unchanged_trigger" });
   } finally { await f.close(); }
 });
 

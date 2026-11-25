@@ -122,14 +122,16 @@ test("actual addon unchanged triggers, exact failure, no-progress and view stale
   await reflect(f,true);const base=await begin(f,"observation","fail");
   assert.deepEqual(ok(await store.failMaintenance({...f.scoped,attempt:base.attempt})),{attempt:base.attempt,outcome:"failed",batchId:null});
   assert.deepEqual(ok(await store.readMaintenanceProgress({...f.scoped,processingStart:"0",kind:"observation"})),{attempt:base.attempt,outcome:"failed",batchId:null});
-  assert.deepEqual(await store.beginMaintenance({...f.scoped,snapshot:ok(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"})),kind:"observation",attemptId:"unchanged",identity:{...identity,operatorRetry:"fail"}}),error("UNCHANGED_MAINTENANCE_TRIGGER"));
+  const redone=ok(await store.beginMaintenance({...f.scoped,snapshot:ok(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"})),kind:"observation",attemptId:"redone",identity:{...identity,operatorRetry:"fail"}}));
+  assert.equal(redone.triggerDigest,base.attempt.triggerDigest);assert.ok(BigInt(redone.revision)>BigInt(base.attempt.revision));
+  assert.deepEqual(await store.failMaintenance({...f.scoped,attempt:base.attempt}),error("MAINTENANCE_CONFLICT"));
   const valid=await begin(f,"reflection","unrelated");ok(await store.capture(capture(f.databasePath,f.scope,"later")));
   const h=valid.snapshot.active[0].header,space={formatVersion:1 as const,protocol:"openai-compatible" as const,provider:"p",model:"m",profileVersion:"v",dimensions:2,endpointDigest:`om-embedding-endpoint-v1-sha256:${"a".repeat(64)}`,textRecipe:"raw-text-json-string-v1" as const};
   ok(await store.putVectors({...f.scoped,space,items:[{header:h,inputDigest:`om-embedding-input-v1-sha256:${"a".repeat(64)}`,values:[1,0]}]}));
   const p=proposal(valid,"empty",[]),batch=ok(await store.publishMaintenance({...f.scoped,proposal:p}));assert.equal(batch.outcome,"no_progress");assert.equal(batch.beforeVersion,batch.afterVersion);assert.equal(batch.digest,maintenanceProposalDigest(p));
   const stale=await begin(f,"observation","stale"),newInput=nonnull(ok(await store.prepareObserver({...f.scoped,processingStart:"0",maxBytes:8388608})));ok(await store.commitObserver({...f.scoped,batchId:"later-original",input:newInput,records:[observed("o3",newInput)]}));
   assert.deepEqual(await store.publishMaintenance({...f.scoped,proposal:proposal(stale,"stale-batch",[])}),error("STALE_PROGRESS"));
-  assert.deepEqual(ok(await store.readMaintenanceAttempt({...f.scoped,processingStart:"0",kind:"observation",attemptId:"fail"})),{attempt:base.attempt,outcome:"failed",batchId:null});
+  assert.equal(ok(await store.readMaintenanceAttempt({...f.scoped,processingStart:"0",kind:"observation",attemptId:"fail"})),null,"reclaimed unpublished attempt IDs are absent, never mistaken for a receipt");
  }finally{f.clean();}
 });
 

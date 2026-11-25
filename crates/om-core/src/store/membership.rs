@@ -396,7 +396,8 @@ impl MemoryStore {
         tx.commit()?;
         Ok(result)
     }
-    /// Trusted-adapter assertions only. An abandoned begin consumes its trigger.
+    /// Trusted-adapter assertions only. Only a published batch consumes its trigger.
+    /// A later wake may replace an unpublished attempt using fresh authorized input.
     pub fn begin_maintenance(
         &mut self,
         s: &ActiveMemorySnapshot,
@@ -442,11 +443,35 @@ impl MemoryStore {
                 identity,
             ),
         )?;
-        let attempted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND trigger_digest=?4)",params![self.scope_key,s.processing_start as i64,kind_name(kind),trigger_digest],|r|r.get(0))?;
-        if attempted {
-            return Err(invalid(ValidationError::UnchangedMaintenanceTrigger));
-        }
         let last = latest_progress(&tx, &self.scope_key, s.processing_start, kind, &mut w)?;
+        if let Some(prior_id) = attempt_for_trigger(
+            &tx,
+            &self.scope_key,
+            s.processing_start,
+            kind,
+            &trigger_digest,
+        )? {
+            let prior = lookup_attempt(
+                &tx,
+                &self.scope_key,
+                s.processing_start,
+                kind,
+                &prior_id,
+                &mut w,
+            )?
+            .ok_or(StoreError::InvalidStoredData)?;
+            if let Some(batch_id) = &prior.batch_id {
+                let batch = read_batch(&tx, &self.scope_key, s.processing_start, batch_id, &mut w)?
+                    .ok_or(StoreError::InvalidStoredData)?;
+                if batch.attempt != prior.attempt || batch.outcome != prior.outcome {
+                    return Err(StoreError::InvalidStoredData);
+                }
+                return Err(invalid(ValidationError::UnchangedMaintenanceTrigger));
+            }
+            // Reclaim the unique unpublished trigger slot, not its revision or
+            // any committed receipt. Latest-attempt fencing rejects old proposals.
+            tx.execute("DELETE FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND attempt_id=?4", params![self.scope_key, s.processing_start as i64, kind_name(kind), prior_id])?;
+        }
         let attempt = MaintenanceAttempt {
             scope: self.scope.clone(),
             processing_start: s.processing_start,
@@ -584,6 +609,24 @@ fn validate_attempt(a: &MaintenanceAttempt, scope: &ScopeIdentity) -> Result<()>
         return Err(refusal());
     }
     Ok(())
+}
+/// The schema has one slot per trigger. Resolve it through the typed attempt
+/// reader before deciding whether it has a durable publication checkpoint.
+pub(super) fn attempt_for_trigger(
+    c: &Connection,
+    key: &str,
+    window: u64,
+    kind: RecordKind,
+    trigger: &str,
+) -> Result<Option<String>> {
+    let id: Option<String> = c.query_row(
+        "SELECT CASE WHEN typeof(attempt_id)='text' AND length(CAST(attempt_id AS BLOB))<=1024 THEN attempt_id END FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND trigger_digest=?4",
+        params![key, window as i64, kind_name(kind), trigger], |r| r.get(0),
+    ).optional()?;
+    if id.as_ref().is_some_and(|id| !valid_id(id)) {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(id)
 }
 const PROGRESS_SELECT:&str="SELECT typeof(descriptor),length(CAST(descriptor AS BLOB)),CASE WHEN typeof(descriptor)='text' AND length(CAST(descriptor AS BLOB))<=32768 THEN descriptor END,CASE WHEN typeof(outcome)='text' AND length(CAST(outcome AS BLOB))<=16 THEN outcome END,CASE WHEN batch_id IS NULL OR (typeof(batch_id)='text' AND length(CAST(batch_id AS BLOB))<=1024) THEN batch_id ELSE '' END,CASE WHEN typeof(attempt_revision)='integer' THEN attempt_revision END,CASE WHEN typeof(attempt_id)='text' AND length(CAST(attempt_id AS BLOB))<=1024 THEN attempt_id END,CASE WHEN typeof(trigger_digest)='text' AND length(CAST(trigger_digest AS BLOB))=64 THEN trigger_digest END FROM maintenance_attempts";
 fn progress_row(row: &rusqlite::Row<'_>, w: &mut Work) -> Result<MaintenanceProgress> {

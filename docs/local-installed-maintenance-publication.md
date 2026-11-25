@@ -22,8 +22,20 @@ The authoritative [recovery contract](architecture.md#recovery-contract) permits
 
 A lost begin may use one authorized exact attempt-ID read. Only a matching still-started attempt can continue with the original capture. A missing, denied or mismatched confirmation stays unconfirmed. A lost failure-recording receipt also stays unconfirmed. Session disposal joins the entire supervised operation and any issued effects; closure does not grant confirmation authority.
 
+## Checkpoint and redo on a later wake
+
+Only a committed maintenance batch consumes the automatic trigger. This includes a clean `no_progress` batch: continued pressure alone does not repeat it, and maintenance's own output does not advance the installed source frontier.
+
+An abandoned `started` attempt or a known `failed` attempt has no publication checkpoint. A later ordinary invocation may prepare fresh retained input, reauthorize it, check current pressure and begin again. It does not resume a stale draft or immediately retry the old write. The shipped legacy store path follows the same checkpoint rule.
+
+The existing schema has one attempt slot per trigger. Begin validates the stored attempt and any terminal receipt, then atomically replaces only an unpublished slot with a fresh attempt ID and a higher latest-attempt revision. Committed attempts and batches remain intact. Exact readback of a reclaimed attempt ID returns absent; stale failure and publication requests fail the existing attempt fence. No schema change, lock, lease, retry queue or exactly-once computation is added.
+
+A denied, unreadable or malformed durable lookup cannot authorize replacement. Uncertain replies still allow only the existing exact readback in that invocation. Later recovery requires a successful authoritative store read under fresh authorization, not an assumption that an uncertain write failed. The operation does not schedule another wake itself.
+
 ## Evidence and limits
 
 Synthetic tests in `packages/openclaw/src/host/session-owner-index.test.ts` use the actual retained API-35 addon with injected host/model execution. They cover both kinds through compare/save/reopen, dynamic inactive support, unchanged/no-pressure skips, refusal and late original-source revocation, exact write invalidation, uncertain begin/publication/failure, one-shot matching readback and closure joining. Existing installed worker and F1 handoff tests remain applicable.
 
-This does not register a scheduler, tool, command or normal dispatch path. `OM_BACKFILL_NOT_READY` and normal dispatch remain unchanged. No native changes, live data, provider calls, host installation or semantic-quality qualification are included.
+Recovery tests also cover reopened synthetic Rust stores and later adapter invocations after abandoned begin, known failure, lost publication replies with committed or absent batches, and unreadable confirmation. They check stale-proposal fencing and single publication. Local validation uses locked offline Rust builds and a worktree-local test addon, not an installed host.
+
+This does not register a scheduler, tool, command or normal dispatch path. `OM_BACKFILL_NOT_READY` and normal dispatch remain unchanged. No live data, provider calls, host installation or semantic-quality qualification are included.

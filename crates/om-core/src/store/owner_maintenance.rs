@@ -175,8 +175,8 @@ fn read_batch(
 
 impl MemoryStore {
     /// Call only after a protected adapter confirms pressure and effective policy.
-    /// Automatic attempts have no operator retry and consume their source trigger
-    /// even when abandoned, failed, unchanged, or structurally successful.
+    /// Only a published batch consumes its source trigger, including no-progress.
+    /// A later ordinary wake may replace an unpublished attempt using fresh input.
     pub fn begin_owner_maintenance(
         &mut self,
         s: &OwnerActiveMemorySnapshot,
@@ -227,11 +227,33 @@ impl MemoryStore {
             ))?
             .as_bytes()],
         );
-        let attempted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND trigger_digest=?4)",params![graph,s.window.get() as i64,kind_code(kind),trigger],|r|r.get(0))?;
-        if attempted {
-            return Err(invalid(ValidationError::UnchangedMaintenanceTrigger));
-        }
         let last = lookup(&tx, &graph, &s.owner, s.window, kind, None, &mut w)?;
+        if let Some(prior_id) =
+            membership::attempt_for_trigger(&tx, &graph, s.window.get(), kind, &trigger)?
+        {
+            let prior = lookup(
+                &tx,
+                &graph,
+                &s.owner,
+                s.window,
+                kind,
+                Some(&prior_id),
+                &mut w,
+            )?
+            .ok_or(StoreError::InvalidStoredData)?;
+            if let Some(batch_id) = &prior.batch_id {
+                let batch = read_batch(&tx, &graph, &s.owner, s.window, batch_id, current, &mut w)?
+                    .ok_or(StoreError::InvalidStoredData)?;
+                if batch.attempt != prior.attempt || batch.outcome != prior.outcome {
+                    return Err(StoreError::InvalidStoredData);
+                }
+                return Err(invalid(ValidationError::UnchangedMaintenanceTrigger));
+            }
+            // The trigger is unique in the shipped schema. Reclaim only its
+            // unpublished slot; retain terminal receipts. Read the latest revision
+            // before deletion so even a same-trigger redo fences every old proposal.
+            tx.execute("DELETE FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND attempt_id=?4", params![graph, s.window.get() as i64, kind_code(kind), prior_id])?;
+        }
         let a = OwnerMaintenanceAttempt {
             owner: s.owner.clone(),
             window: s.window,
@@ -247,7 +269,8 @@ impl MemoryStore {
         tx.commit()?;
         Ok(a)
     }
-    /// Exact ID readback for an uncertain begin, including its fixed failure.
+    /// Exact ID readback for an uncertain begin, until a later wake replaces an
+    /// unpublished slot. Committed attempts remain available with their receipts.
     pub fn read_owner_maintenance_attempt(
         &self,
         owner: &MemoryOwnerIdentity,
