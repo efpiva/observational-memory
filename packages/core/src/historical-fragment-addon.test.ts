@@ -20,7 +20,7 @@ function observation(id: string, entry: HistoricalEntry, entryId = entry.source.
 test("actual addon plans/renders and persists fragments through fresh-process reopen, replay, conflict and completion with stable E(C)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "om-fragment-addon-")), databasePath = join(dir, "memory.sqlite");
   try {
-    assert.equal(binding.getBindingInfo().apiVersion, 31); assert.equal(binding.getBindingInfo().storeSchemaVersion, 21); assert.equal(binding.getBindingInfo().historicalFragmentWireVersion, 1);
+    assert.equal(binding.getBindingInfo().apiVersion, 32); assert.equal(binding.getBindingInfo().storeSchemaVersion, 21); assert.equal(binding.getBindingInfo().historicalFragmentWireVersion, 1);
     const acquired = await store.acquire({ databasePath, locator: { hostNamespace: "host", agentId: "agent", nativeStoreId: "store", sessionKey: "key", sessionId: "session" }, nativeGeneration: null }); assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
     const scope = acquired.scope, scoped = { databasePath, scope };
     const entries = Array.from({ length: 5 }, (_, i) => ({ rawJson: i < 4 ? ` {"text":"small ${i}"} ` : ` {"context":"\\u96ea","text":"${"x".repeat(135000)}\\uD83D\\uDE00é"} `, native: { entryId: `native-${i}`, parentEntryId: null, timestamp: { kind: "unix_millis" as const, value: "-9223372036854775808" } } }));

@@ -98,7 +98,7 @@ pub(crate) struct Snapshot {
     active: Bounded<Positioned, 4096>,
 }
 impl Snapshot {
-    fn core(self) -> Result<OwnerActiveMemorySnapshot> {
+    pub(crate) fn core(self) -> Result<OwnerActiveMemorySnapshot> {
         Ok(OwnerActiveMemorySnapshot {
             owner: self.owner.core(),
             window: MemoryWindowId::try_from(self.window.0).map_err(|_| "INVALID_REQUEST")?,
@@ -141,7 +141,7 @@ impl Body {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Attempt {
+pub(crate) struct Attempt {
     owner: OwnerIn,
     window: Decimal,
     kind: crate::membership_store_wire::Kind,
@@ -154,7 +154,7 @@ struct Attempt {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Membership {
+pub(crate) struct Membership {
     record: Positioned,
     state: crate::membership_store_wire::StateIn,
     #[serde(deserialize_with = "nullable")]
@@ -172,35 +172,15 @@ pub(crate) struct Proposal {
 }
 impl Proposal {
     pub(crate) fn core(self) -> Result<OwnerMaintenanceProposal> {
-        let a = self.attempt;
         Ok(OwnerMaintenanceProposal {
-            attempt: OwnerMaintenanceAttempt {
-                owner: a.owner.core(),
-                window: MemoryWindowId::try_from(a.window.0).map_err(|_| "INVALID_REQUEST")?,
-                kind: a.kind.into(),
-                id: a.id,
-                revision: a.revision.0,
-                trigger_digest: a.trigger_digest,
-                snapshot_digest: a.snapshot_digest,
-                view_version: a.view_version.0,
-                cut: a.cut.0,
-            },
+            attempt: self.attempt.core()?,
             snapshot: self.snapshot.core()?,
             batch_id: self.batch_id,
             fully_read: self
                 .fully_read
                 .0
                 .into_iter()
-                .map(|m| {
-                    Ok(OwnerRecordMembership {
-                        record: m.record.core()?,
-                        state: m.state.into(),
-                        event: m
-                            .event
-                            .map(crate::membership_store_wire::EventIn::core)
-                            .transpose()?,
-                    })
-                })
+                .map(Membership::core)
                 .collect::<Result<_>>()?,
             additions: self
                 .additions
@@ -211,6 +191,39 @@ impl Proposal {
             changes: self.changes.0.into_iter().map(Into::into).collect(),
         })
     }
+}
+impl Attempt {
+    pub(crate) fn core(self) -> Result<OwnerMaintenanceAttempt> {
+        Ok(OwnerMaintenanceAttempt {
+            owner: self.owner.core(),
+            window: MemoryWindowId::try_from(self.window.0).map_err(|_| "INVALID_REQUEST")?,
+            kind: self.kind.into(),
+            id: self.id,
+            revision: self.revision.0,
+            trigger_digest: self.trigger_digest,
+            snapshot_digest: self.snapshot_digest,
+            view_version: self.view_version.0,
+            cut: self.cut.0,
+        })
+    }
+}
+impl Membership {
+    fn core(self) -> Result<OwnerRecordMembership> {
+        Ok(OwnerRecordMembership {
+            record: self.record.core()?,
+            state: self.state.into(),
+            event: self
+                .event
+                .map(crate::membership_store_wire::EventIn::core)
+                .transpose()?,
+        })
+    }
+}
+pub(crate) fn attempt(a: &OwnerMaintenanceAttempt) -> Value {
+    json!({"owner":owner(&a.owner),"window":Decimal(a.window.get()),"kind":match a.kind { om_core::records::RecordKind::Observation => "observation", om_core::records::RecordKind::Reflection => "reflection" },"id":a.id,"revision":Decimal(a.revision),"triggerDigest":a.trigger_digest,"snapshotDigest":a.snapshot_digest,"viewVersion":Decimal(a.view_version),"cut":Decimal(a.cut)})
+}
+pub(crate) fn membership(m: &OwnerRecordMembership) -> Value {
+    json!({"record":positioned(&m.record),"state":match m.state { om_core::membership::MembershipState::Active=>"active",om_core::membership::MembershipState::Removed=>"removed",om_core::membership::MembershipState::ArchivedByReset=>"archived_by_reset",om_core::membership::MembershipState::NotYetInWindow=>"not_yet_in_window" },"event":m.event.as_ref().map(|e|json!({"batchId":e.batch_id,"revision":Decimal(e.revision),"ordinal":e.ordinal.to_string(),"action":e.action}))})
 }
 pub(crate) fn compare(
     version: u32,

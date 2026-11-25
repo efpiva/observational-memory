@@ -6,6 +6,8 @@ export type { DiscoverScopesRequest, DiscoverScopesResult, DiscoveredScope, Scop
 
 export type * from "./installed-intake-wire.ts";
 export type * from "./owner-memory-wire.ts";
+export type * from "./owner-maintenance-wire.ts";
+export type * from "./owner-maintenance-store-wire.ts";
 export type * from "./installed-stage-wire.ts";
 export type * from "./historical-store-wire.ts";
 export type * from "./historical-fragment-wire.ts";
@@ -50,6 +52,12 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     } catch { return runtimeFailure("INVALID_REPLY"); }
   }
   return {
+    readOwnerMemberships: input => invoke("read_owner_memberships", input),
+    beginOwnerMaintenance: input => invoke("begin_owner_maintenance", input),
+    readOwnerMaintenanceAttempt: input => invoke("read_owner_maintenance_attempt", input),
+    failOwnerMaintenance: input => invoke("fail_owner_maintenance", input),
+    publishOwnerMaintenance: input => invoke("publish_owner_maintenance", input),
+    readOwnerMaintenanceBatch: input => invoke("read_owner_maintenance_batch", input),
     readInstalledHistoricalObserverProgress: input => invoke("read_installed_historical_observer_progress", input),
     readInstalledHistoricalDispositions: input => invoke("read_installed_historical_dispositions", input),
     commitInstalledHistoricalObserver: input => invoke("commit_installed_historical_observer", input),

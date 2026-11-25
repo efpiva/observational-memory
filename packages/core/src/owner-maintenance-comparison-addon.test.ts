@@ -13,7 +13,7 @@ const wire = (c: ReturnType<typeof ownerComparisonFixture>)=>JSON.stringify({wir
 const error = (code:string)=>({wireVersion:1,status:"error",code});
 test("matched addon: mixed history/live full baseline, no-op, worsening and exact proposal digest roundtrip",async()=>{
   for (const additions of [false,true]) {
-    const c=ownerComparisonFixture(additions), r=await native.compareOwnerMaintenance(c), rendered=await native.renderOwnerCurrentMemory(c);
+    const c=ownerComparisonFixture(additions), r=await native.compareOwnerMaintenance(c), rendered=await native.renderOwnerCurrentMemory({snapshot:c.snapshot,bodies:c.bodies});
     assert.equal(r.status,"owner_compared"); assert.equal(rendered.status,"owner_rendered"); if(r.status!=="owner_compared"||rendered.status!=="owner_rendered")assert.fail(JSON.stringify({r,rendered}));
     const {textSha256,emittedBytes,estimatedTokens,selectedIds}=rendered.result;
     assert.deepEqual(r.result.before,{textSha256,emittedBytes,estimatedTokens,selectedIds});

@@ -13,6 +13,7 @@ mod membership_store_wire;
 #[cfg_attr(test, allow(dead_code))]
 mod memory_view;
 mod owner_memory_wire;
+mod owner_maintenance_wire;
 #[cfg_attr(test, allow(dead_code))]
 mod projection_cost_wire;
 mod projection_store_wire;

@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import type { CapturedOwnerMemoryInput, RenderOwnerCurrentMemoryResult, SelectOwnerMemoryOrientationResult } from "@efpiva/observational-memory/bridge";
 import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
+import type { OwnerMaintenanceProposal } from "../../../core/src/owner-maintenance-wire.ts";
 import type { BackfillSetup, HistoricalDescriptor, HistoricalEntry, HistoricalObserverInput, MemoryRecord, ObserverInput, OwnerReflectorPage, RuntimeResult } from "@efpiva/observational-memory/runtime-store";
 import { renderOwnerCurrentMemory, selectOwnerMemoryOrientation } from "../../../core/src/owner-memory-view.ts";
 import { descriptor, ownTurn } from "./capture-data.ts";
@@ -553,5 +554,122 @@ test("installed source budget: unresolved next evidence never gets a disposition
     assert.deepEqual(readFileSync(f.databasePath), bytes);
     assert.equal(ok(await f.store.readInstalledHistoricalObserverProgress(f.described!)).revision, "1");
     assert.deepEqual(ok(await f.store.readInstalledHistoricalDispositions({ ...f.described!, startOrdinal: "0", limit: 16 })), first.dispositions);
+  } finally { f.clean(); }
+});
+
+// Staged owner-store witness. Run only with the parent's matched API-32 addon.
+// Real synthetic installed stage commits, no model/host permission claims.
+const maintenanceIdentity = (policy = "synthetic-policy-v1") => ({ pressure:"100000",target:"1",renderer:"om-owner-memory-jsonl-v1",estimator:"utf8-ceil-div4-v1",policy,operatorRetry:null });
+async function ownerView(f: Awaited<ReturnType<typeof fixture>>, store = f.store, upperRevision: string | null = null) {
+  const snapshot = ok(await store.readOwnerActiveMemorySnapshot({ ...f.scoped,owner:f.expected.owner,window:f.expected.activeWindow,upperRevision }));
+  const bodies = await Promise.all(snapshot.active.map(async p => { const b=ok(await store.readOwnerRecordBound({ ...f.scoped,header:p.header,upperRevision:snapshot.cut,maxBytes }));assert.ok(b);return b; }));
+  return { snapshot,bodies };
+}
+function pressureSummary(r: Extract<RenderOwnerCurrentMemoryResult,{status:"owner_rendered"}>) {
+  const {textSha256,emittedBytes,estimatedTokens,selectedIds}=r.result;return {textSha256,emittedBytes,estimatedTokens,selectedIds};
+}
+async function seedMixedMaintenance(f: Awaited<ReturnType<typeof fixture>>) {
+  const input=await f.historyInput("0",3);
+  ok(await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned,batchId:"maintenance-history",input,
+    dispositions:[{ordinal:"0",disposition:{kind:"excluded",reason:"before_lookback"}},{ordinal:"1",disposition:{kind:"examined"}},{ordinal:"2",disposition:{kind:"excluded",reason:"generated_summary"}}],
+    records:["history-a","history-b"].map(id=>record(id,{kind:"observation",sources:[input.entries[1].source]})) }));
+  ok(await f.store.commitOwnerReflector({ ...f.scoped,batchId:"maintenance-reflect-history",input:await f.page(),records:[record("reflection-history",{kind:"reflection",observationIds:["history-a","history-b"]})] }));
+  const live=await f.ready();
+  ok(await f.store.commitInstalledObserver({ ...f.owned,batchId:"maintenance-live",input:live,records:["live-a","live-b"].map(id=>record(id,{kind:"observation",sources:[live.messages[0].binding.source]})) }));
+  ok(await f.store.commitOwnerReflector({ ...f.scoped,batchId:"maintenance-reflect-live",input:await f.page(),records:[record("reflection-live",{kind:"reflection",observationIds:["live-a","live-b"]})] }));
+}
+test("owner maintenance store: actual compare-save-reopen-render both kinds with mixed history/live and retained fixed cuts",async()=>{
+  for(const kind of ["observation","reflection"] as const) {
+    const f=await fixture();
+    try {
+      await seedMixedMaintenance(f);
+      const before=await ownerView(f), headers=before.snapshot.active.filter(p=>p.header.kind===kind).map(p=>p.header);
+      const fullyRead=ok(await f.store.readOwnerMemberships({ ...f.scoped,owner:f.expected.owner,window:"1",cut:before.snapshot.cut,headers }));
+      const attempt=ok(await f.store.beginOwnerMaintenance({ ...f.scoped,snapshot:before.snapshot,kind,attemptId:`${kind}-attempt`,identity:maintenanceIdentity() }));
+      const proposal: OwnerMaintenanceProposal={attempt,snapshot:before.snapshot,batchId:`${kind}-batch`,fullyRead,
+        additions:[{...record("consolidated",kind==="observation"?{kind:"consolidated_observation",observationIds:headers.map(h=>h.id)}:{kind:"consolidated_reflection",reflectionIds:headers.map(h=>h.id)}),text:"short"}],
+        changes:headers.map(h=>({recordId:h.id,action:{action:"remove",reason:"superseded",rationale:"synthetic consolidation",replacements:["consolidated"]}}))};
+      const supportBodies=before.bodies.filter(b=>b.header.kind===kind), comparison=await native.compareOwnerMaintenance({...before,proposal,supportBodies,targetTokens:"1"});
+      assert.equal(comparison.status,"owner_compared");if(comparison.status!=="owner_compared")assert.fail(JSON.stringify(comparison));
+      // Neither this digest nor noWorse is a publication grant.
+      const request={...f.scoped,proposal,expectedComparedDigest:comparison.result.proposalDigest};
+      assert.deepEqual(await f.store.publishOwnerMaintenance({...request,expectedComparedDigest:"0".repeat(64)}),{wireVersion:3,status:"error",code:"MAINTENANCE_CONFLICT"});
+      const saved=ok(await f.store.publishOwnerMaintenance(request));
+      assert.deepEqual(saved.addedIds,["consolidated"]);assert.equal(saved.outcome,"completed");
+      const reopened=loadNativeBinding(addon).runtimeStore;
+      assert.deepEqual(ok(await reopened.readOwnerMaintenanceBatch({...f.scoped,owner:f.expected.owner,window:"1",batchId:proposal.batchId,expectedDigest:saved.digest})),saved);
+      assert.deepEqual(ok(await reopened.readOwnerMaintenanceAttempt({...f.scoped,owner:f.expected.owner,window:"1",kind,attemptId:attempt.id})),{attempt,outcome:"completed",batchId:saved.batchId});
+      const after=await ownerView(f,reopened), rendered=await native.renderOwnerCurrentMemory(after);
+      assert.equal(rendered.status,"owner_rendered");if(rendered.status!=="owner_rendered")assert.fail(JSON.stringify(rendered));
+      assert.deepEqual(pressureSummary(rendered),comparison.result.hypotheticalAfter);
+      assert.deepEqual(await ownerView(f,reopened,before.snapshot.cut),before);
+      assert.deepEqual(ok(await reopened.readOwnerMemberships({...f.scoped,owner:f.expected.owner,window:"1",cut:before.snapshot.cut,headers})),fullyRead);
+      const removed=ok(await reopened.readOwnerMemberships({...f.scoped,owner:f.expected.owner,window:"1",cut:after.snapshot.cut,headers}));
+      assert.ok(removed.every(m=>m.state==="removed"&&m.event?.batchId===saved.batchId));
+      // Measured-render-size-only change after our own output does not rearm.
+      assert.deepEqual(await reopened.beginOwnerMaintenance({...f.scoped,snapshot:after.snapshot,kind,attemptId:"measured-size-only",identity:maintenanceIdentity()}),{wireVersion:3,status:"error",code:"UNCHANGED_MAINTENANCE_TRIGGER"});
+      // Configured threshold is transported verbatim, not substituted with the
+      // measured size. Effective policy identity remains the caller's assertion.
+      assert.deepEqual(await reopened.beginOwnerMaintenance({...f.scoped,snapshot:after.snapshot,kind,attemptId:"threshold-only",identity:{...maintenanceIdentity(),pressure:"200000"}}),{wireVersion:3,status:"error",code:"UNCHANGED_MAINTENANCE_TRIGGER"});
+      // Exact replay is a caller choice here, never an automatic wrapper retry.
+      assert.deepEqual(ok(await reopened.publishOwnerMaintenance(request)),saved);
+      assert.equal(ok(await reopened.readOwnerMaintenanceBatch({...f.scoped,owner:f.expected.owner,window:"1",batchId:"absent",expectedDigest:saved.digest})),null);
+      assert.deepEqual(await reopened.readOwnerMaintenanceBatch({...f.scoped,owner:f.expected.owner,window:"1",batchId:saved.batchId,expectedDigest:"0".repeat(64)}),{wireVersion:3,status:"error",code:"MAINTENANCE_CONFLICT"});
+      for(const mutate of [(r:any)=>r.scope.nativeGeneration="not-acquired",(r:any)=>r.owner.sessionId="foreign",(r:any)=>r.window="2"]) {
+        const r=structuredClone({...f.scoped,owner:f.expected.owner,window:"1",batchId:saved.batchId,expectedDigest:saved.digest});mutate(r);
+        assert.equal((await reopened.readOwnerMaintenanceBatch(r)).status,"error");
+        const nativeReply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath:r.databasePath,command:{operation:"read_owner_maintenance_batch",scope:r.scope,owner:r.owner,window:r.window,batchId:r.batchId,expectedDigest:r.expectedDigest}})));
+        assert.equal(nativeReply.status,"error");
+      }
+    } finally { f.clean(); }
+  }
+});
+test("owner maintenance store: actual membership-only, no-progress, exact failure and future membership receipts",async()=>{
+  const f=await fixture(true);
+  try {
+    const input=await f.ready();ok(await f.store.commitInstalledObserver({...f.owned,batchId:"seed-memberships",input,records:[record("original",{kind:"observation",sources:[input.messages[0].binding.source]})]}));
+    ok(await f.store.commitOwnerReflector({...f.scoped,batchId:"examine",input:await f.page(),records:[]}));
+    const old=await ownerView(f), header=old.snapshot.active[0].header;
+    const future=ok(await f.store.readOwnerMemberships({...f.scoped,owner:f.expected.owner,window:"1",cut:"0",headers:[header]}));
+    assert.equal(future[0].state,"not_yet_in_window");assert.equal(future[0].event,null);
+    for(const mode of ["remove","restore","empty"] as const) {
+      const view=await ownerView(f), attempt=ok(await f.store.beginOwnerMaintenance({...f.scoped,snapshot:view.snapshot,kind:"observation",attemptId:mode,identity:maintenanceIdentity(`synthetic-${mode}`)}));
+      const fullyRead=mode==="empty"?[]:ok(await f.store.readOwnerMemberships({...f.scoped,owner:f.expected.owner,window:"1",cut:view.snapshot.cut,headers:[header]}));
+      const proposal:OwnerMaintenanceProposal={attempt,snapshot:view.snapshot,batchId:mode,fullyRead,additions:[],changes:mode==="empty"?[]:[{recordId:"original",action:mode==="restore"?{action:"restore",rationale:"synthetic restore"}:{action:"remove",reason:"low_value",rationale:"synthetic removal",replacements:[]}}]};
+      const supportBodies=mode==="empty"?[]:[ok(await f.store.readOwnerRecordBound({...f.scoped,header,upperRevision:view.snapshot.cut,maxBytes}))!];
+      const compared=await native.compareOwnerMaintenance({...view,proposal,supportBodies,targetTokens:"1"});assert.equal(compared.status,"owner_compared");if(compared.status!=="owner_compared")assert.fail(JSON.stringify(compared));
+      const saved=ok(await f.store.publishOwnerMaintenance({...f.scoped,proposal,expectedComparedDigest:compared.result.proposalDigest}));
+      assert.equal(saved.outcome,mode==="empty"?"no_progress":"completed");assert.deepEqual(saved.addedIds,[]);assert.ok(BigInt(saved.committedRevision)>BigInt(view.snapshot.cut));
+      assert.equal(saved.afterVersion,mode==="empty"?saved.beforeVersion:saved.committedRevision);
+      const batchRequest={...f.scoped,owner:f.expected.owner,window:"1",batchId:saved.batchId,expectedDigest:saved.digest};
+      assert.deepEqual(ok(await loadNativeBinding(addon).runtimeStore.readOwnerMaintenanceBatch(batchRequest)),saved);
+      // Corrupt real read receipts only. All writes above used the actual addon.
+      const wire={wireVersion:3,databasePath:f.databasePath,command:{operation:"read_owner_maintenance_batch",scope:f.scope,owner:f.expected.owner,window:"1",batchId:saved.batchId,expectedDigest:saved.digest}};
+      const receipt=await raw.runtimeStoreCommand(JSON.stringify(wire));
+      for(const malformed of [receipt.replace('"batchId":','"batchId":"substituted","batchId":'),receipt.replace('"committedRevision":"'+saved.committedRevision+'"','"committedRevision":'+saved.committedRevision)])assert.deepEqual(await createRuntimeStore(()=>malformed).readOwnerMaintenanceBatch(batchRequest),{wireVersion:3,status:"error",code:"INVALID_REPLY"});
+      const encoded=JSON.stringify(wire);
+      for(const malformed of [encoded.replace('"expectedDigest":','"unexpected":true,"expectedDigest":'),encoded.replace('"window":"1"','"window":"1","window":"1"')])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(malformed)),{wireVersion:3,status:"error",code:"INVALID_REQUEST"});
+      const rendered=await native.renderOwnerCurrentMemory(await ownerView(f,loadNativeBinding(addon).runtimeStore));assert.equal(rendered.status,"owner_rendered");if(rendered.status!=="owner_rendered")assert.fail();
+      assert.deepEqual(pressureSummary(rendered),compared.result.hypotheticalAfter);
+    }
+    const view=await ownerView(f), attempt=ok(await f.store.beginOwnerMaintenance({...f.scoped,snapshot:view.snapshot,kind:"observation",attemptId:"failure",identity:maintenanceIdentity("synthetic-failure")}));
+    const failed=ok(await f.store.failOwnerMaintenance({...f.scoped,attempt}));assert.deepEqual(failed,{attempt,outcome:"failed",batchId:null});
+    assert.deepEqual(ok(await loadNativeBinding(addon).runtimeStore.readOwnerMaintenanceAttempt({...f.scoped,owner:f.expected.owner,window:"1",kind:"observation",attemptId:attempt.id})),failed);
+    assert.equal(ok(await f.store.readOwnerMaintenanceAttempt({...f.scoped,owner:f.expected.owner,window:"1",kind:"observation",attemptId:"missing"})),null);
+    assert.deepEqual(await ownerView(f,f.store,old.snapshot.cut),old);
+  } finally { f.clean(); }
+});
+test("owner maintenance store: comparison does not permit unexamined observation publication",async()=>{
+  const f=await fixture(true);
+  try {
+    const input=await f.ready();ok(await f.store.commitInstalledObserver({...f.owned,batchId:"unexamined",input,records:["a","b"].map(id=>record(id,{kind:"observation",sources:[input.messages[0].binding.source]}))}));
+    const view=await ownerView(f), attempt=ok(await f.store.beginOwnerMaintenance({...f.scoped,snapshot:view.snapshot,kind:"observation",attemptId:"unexamined",identity:maintenanceIdentity()}));
+    const fullyRead=ok(await f.store.readOwnerMemberships({...f.scoped,owner:f.expected.owner,window:"1",cut:view.snapshot.cut,headers:view.snapshot.active.map(p=>p.header)}));
+    const proposal:OwnerMaintenanceProposal={attempt,snapshot:view.snapshot,batchId:"unexamined",fullyRead,additions:[record("new",{kind:"consolidated_observation",observationIds:["a","b"]})],changes:[]};
+    const compared=await native.compareOwnerMaintenance({...view,proposal,supportBodies:view.bodies,targetTokens:"1"});assert.equal(compared.status,"owner_compared");if(compared.status!=="owner_compared")assert.fail(JSON.stringify(compared));
+    const before=readFileSync(f.databasePath);
+    assert.deepEqual(await f.store.publishOwnerMaintenance({...f.scoped,proposal,expectedComparedDigest:compared.result.proposalDigest}),{wireVersion:3,status:"error",code:"UNEXAMINED_OBSERVATION"});
+    assert.deepEqual(readFileSync(f.databasePath),before);
+    assert.deepEqual(ok(await f.store.readOwnerMaintenanceAttempt({...f.scoped,owner:f.expected.owner,window:"1",kind:"observation",attemptId:attempt.id})),{attempt,outcome:"started",batchId:null});
   } finally { f.clean(); }
 });
