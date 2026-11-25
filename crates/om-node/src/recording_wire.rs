@@ -30,6 +30,7 @@ pub enum OwnedRecorder {
     Extraction(DraftRecorder),
     OwnerReflector(owner_reflector::OwnerReflectorRecorder),
     Maintenance(maintenance::MaintenanceDraftRecorder),
+    OwnerMaintenance(owner_maintenance::OwnerMaintenanceRecorder),
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -226,6 +227,7 @@ pub(crate) fn preflight(recorder: &OwnedRecorder, input: &str) -> String {
         OwnedRecorder::Extraction(r) => r.preflight(&ids),
         OwnedRecorder::OwnerReflector(r) => r.preflight(&ids),
         OwnedRecorder::Maintenance(r) => r.preflight(&ids),
+        OwnedRecorder::OwnerMaintenance(r) => r.preflight(&ids),
     } {
         Ok(()) => "{\"wireVersion\":1,\"status\":\"ok\"}".into(),
         Err(e) => recording_error(e),
@@ -261,6 +263,9 @@ pub(crate) fn recording_error(e: RecordingError) -> String {
 }
 pub(crate) fn submit(recorder: &mut OwnedRecorder, input: &str) -> String {
     let result = match recorder {
+        OwnedRecorder::OwnerMaintenance(r) => {
+            return crate::installed_maintenance_wire::submit(r, input)
+        }
         OwnedRecorder::Extraction(r) => r.submit(input),
         OwnedRecorder::OwnerReflector(r) => r.submit(input),
         OwnedRecorder::Maintenance(r) => {
@@ -484,6 +489,9 @@ fn finish_owner(
 }
 pub(crate) fn finish(recorder: OwnedRecorder, terminal: TerminalStatus) -> WireResult<String> {
     let recorder = match recorder {
+        OwnedRecorder::OwnerMaintenance(r) => {
+            return crate::installed_maintenance_wire::finish(r, terminal)
+        }
         OwnedRecorder::Extraction(r) => r,
         OwnedRecorder::OwnerReflector(r) => return finish_owner(r, terminal),
         OwnedRecorder::Maintenance(r) => {

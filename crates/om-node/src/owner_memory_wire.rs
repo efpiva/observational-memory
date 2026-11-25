@@ -132,7 +132,7 @@ pub(crate) fn identity(i: &CapturedOwnerMemoryIdentity) -> Value {
     json!({"owner":owner(&i.owner),"window":Decimal(i.window.get()),"cut":Decimal(i.cut),"viewVersion":Decimal(i.view_version),"snapshotDigest":i.snapshot_digest})
 }
 impl Body {
-    fn core(self) -> Result<BoundOwnerRecord> {
+    pub(crate) fn core(self) -> Result<BoundOwnerRecord> {
         Ok(BoundOwnerRecord {
             header: self.header.core()?,
             record: self.record.core()?,
@@ -208,7 +208,7 @@ impl Attempt {
     }
 }
 impl Membership {
-    fn core(self) -> Result<OwnerRecordMembership> {
+    pub(crate) fn core(self) -> Result<OwnerRecordMembership> {
         Ok(OwnerRecordMembership {
             record: self.record.core()?,
             state: self.state.into(),
@@ -293,4 +293,25 @@ pub(crate) fn prepare(
         return Err("CANNOT_FIT");
     }
     Ok(reply)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Identity {
+    owner: OwnerIn,
+    window: Decimal,
+    cut: Decimal,
+    view_version: Decimal,
+    snapshot_digest: String,
+}
+impl Identity {
+    pub(crate) fn core(self) -> Result<CapturedOwnerMemoryIdentity> {
+        Ok(CapturedOwnerMemoryIdentity {
+            owner: self.owner.core(),
+            window: MemoryWindowId::try_from(self.window.0).map_err(|_| "INVALID_REQUEST")?,
+            cut: self.cut.0,
+            view_version: self.view_version.0,
+            snapshot_digest: self.snapshot_digest,
+        })
+    }
 }

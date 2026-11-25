@@ -85,12 +85,7 @@ function rendering(v: unknown,c: Captured): CurrentOwnerMemoryRendering {
 function orientation(v: unknown,c: Captured): OwnerMemoryOrientationSelection {
   const r = plainData(v,["purpose","identity","selected","selectedTextBytes","totalCounts","selectedCounts","omittedCounts"]), bound = ownerMemoryIdentity(r.identity,c.snapshot);
   if (r.purpose !== "bounded_orientation") invalid();
-  const byId = new Map(c.bodies.map(b=>[b.header.id,b.record])), expected: PositionedOwnerRecord[] = []; let selectedTextBytes = 0;
-  for (const p of [...c.snapshot.active].sort((a,b)=>-compareSource(a,b))) {
-    if (expected.length === c.maxRecords!) break;
-    const n = Buffer.byteLength(byId.get(p.header.id)!.text); if (n <= c.maxTextBytes!-selectedTextBytes) { selectedTextBytes += n; expected.push(p); }
-  }
-  expected.sort(compareOwnerPresentation);
+  const { selected: expected, selectedTextBytes } = expectedOwnerOrientation(c, c.maxRecords!, c.maxTextBytes!);
   const selected = Object.freeze(array(r.selected,64).map(v=>ownerPositioned(v,c.snapshot.owner))), totalCounts = counts(r.totalCounts), selectedCounts = counts(r.selectedCounts), omittedCounts = counts(r.omittedCounts);
   if (!same(selected,expected) || r.selectedTextBytes !== selectedTextBytes || !same(totalCounts,count(c.snapshot.active)) || !same(selectedCounts,count(expected)) || !same(omittedCounts,{ observations:totalCounts.observations-selectedCounts.observations, reflections:totalCounts.reflections-selectedCounts.reflections })) invalid();
   const result = Object.freeze({ purpose:r.purpose, identity:bound, selected, selectedTextBytes, totalCounts, selectedCounts, omittedCounts });
@@ -111,3 +106,17 @@ async function invoke(native: (json: string)=>unknown,input: unknown,operation: 
 }
 export function renderOwnerCurrentMemory(native: (json: string)=>unknown,input: CapturedOwnerMemoryInput): Promise<RenderOwnerCurrentMemoryResult> { return invoke(native,input,"owner_render") as Promise<RenderOwnerCurrentMemoryResult>; }
 export function selectOwnerMemoryOrientation(native: (json: string)=>unknown,input: CapturedOwnerMemoryInput & { readonly maxRecords: number; readonly maxTextBytes: number }): Promise<SelectOwnerMemoryOrientationResult> { return invoke(native,input,"owner_orientation") as Promise<SelectOwnerMemoryOrientationResult>; }
+
+/** Canonical owner presentation accounting, shared by installed maintenance capture. */
+export function expectedOwnerRenderingBytes(c: CapturedOwnerMemoryInput): number {
+  let bytes = 0; for (const row of rows(c)) { bytes += Buffer.byteLength(row); fit(bytes); } return bytes;
+}
+export function expectedOwnerOrientation(c: CapturedOwnerMemoryInput, maxRecords: number, maxTextBytes: number) {
+  const byId = new Map(c.bodies.map(b=>[b.header.id,b.record])), expected: PositionedOwnerRecord[] = []; let selectedTextBytes = 0;
+  for (const p of [...c.snapshot.active].sort((a,b)=>-compareSource(a,b))) {
+    if (expected.length === maxRecords) break;
+    const n = Buffer.byteLength(byId.get(p.header.id)!.text); if (n <= maxTextBytes-selectedTextBytes) { selectedTextBytes += n; expected.push(p); }
+  }
+  expected.sort(compareOwnerPresentation);
+  return { selected: expected, selectedTextBytes };
+}

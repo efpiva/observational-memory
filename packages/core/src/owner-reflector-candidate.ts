@@ -34,7 +34,7 @@ export type InstalledReflectorCandidateResult = Readonly<{wireVersion:1;status:"
   Readonly<OwnerReflectorCandidate & {readonly recorder:OwnerReflectorRecorder}>;
 const equal = (a:unknown,b:unknown) => {if (!isDeepStrictEqual(a,b)) invalid();};
 const sha = (v:string) => createHash("sha256").update(v).digest("hex");
-function prior(b:BoundOwnerRecord): OwnerPriorMemory {
+export function ownerBodyPrior(b:BoundOwnerRecord): OwnerPriorMemory {
   const h=b.header,m=b.record.metadata;
   return {id:h.id,recordKind:h.kind,text:b.record.text,sourceTime:m.sourceTime,eventTime:m.eventTime,importance:m.importance,
     classification:m.admittedClassification,headerBinding:{birthWindow:h.birthWindow,createdRevision:h.createdRevision,
@@ -63,7 +63,7 @@ export function captureInstalledReflector(input:unknown) {
     if(seen.has(v.id)||coordinates.has(key)||BigInt(h.createdRevision)>BigInt(identity.cut)||BigInt(h.birthWindow)>BigInt(identity.window)||v.classification.kind!=="not_configured") invalid();
     seen.add(v.id);coordinates.add(key);
     const evidence=bodies.find(b=>b.header.id===v.id);
-    if(evidence) {equal(v,prior(evidence));continue;}
+    if(evidence) {equal(v,ownerBodyPrior(evidence));continue;}
     memoryBytes+=Buffer.byteLength(v.text);if(memoryBytes>65536)invalid();distinct.push(v);
   }
   const maxOutputBytes=bounded(r.maxOutputBytes,REQUEST);
@@ -89,7 +89,7 @@ export function validateInstalledReflector(input:unknown,c:CapturedInstalledRefl
   const expectedOrientation=orientationBinding(c.orientation);equal(r.ownerOrientationBinding,expectedOrientation);
   const b=plainData(canonicalReply(body,REQUEST),["format","stage","classificationMode","observations","orientation"]);
   if(b.format!=="om-stage-input-v1"||b.stage!=="reflector"||b.classificationMode!=="not_configured")invalid();
-  equal(b.observations,c.bodies.map(v=>ownerBodyView(prior(v))));equal(b.orientation,c.distinct.map(ownerBodyView));
+  equal(b.observations,c.bodies.map(v=>ownerBodyView(ownerBodyPrior(v))));equal(b.orientation,c.distinct.map(ownerBodyView));
   const inventory=Object.freeze(c.bodies.map(b=>Object.freeze({role:"observation" as const,citable:true as const,id:b.header.id,
     recordKind:"observation" as const,contentDigest:b.header.payloadDigest,classification:Object.freeze({kind:"not_configured" as const})})));
   equal(r.inputInventory,inventory);equal(r.excluded,[]);
