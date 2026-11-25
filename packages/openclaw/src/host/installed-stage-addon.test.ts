@@ -782,8 +782,8 @@ test("actual addon: exact evidence transport preserves mixed-origin identity, fr
       assert.equal(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(staleWire))).code, "READ_BINDING_MISMATCH");
       const boundReply = JSON.parse(await raw.runtimeStoreCommand(boundWire)); boundReply.result.body += "tamper";
       assert.deepEqual(await createRuntimeStore(() => JSON.stringify(boundReply)).readTerminalSourceBound(bodyRequest), { wireVersion: 3, status: "error", code: "INVALID_REPLY" });
-      assert.deepEqual(await store.readTerminalSourceBound({ ...bodyRequest, maxBytes: 1 }), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
-      assert.deepEqual(await store.readTerminalSourceHeader({ ...request, maxBytes: 1 }), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
+      assert.deepEqual(await store.readTerminalSourceBound({ ...bodyRequest, maxBytes: 1 }), { wireVersion: 3, status: "error", code: "TOO_LARGE" });
+      assert.deepEqual(await store.readTerminalSourceHeader({ ...request, maxBytes: 1 }), { wireVersion: 3, status: "error", code: "TOO_LARGE" });
       assert.deepEqual(await store.readTerminalSourceHeader({ ...request, owner: { ...owner, sessionId: "foreign" } }), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
       assert.deepEqual(await store.readTerminalSourceHeader({ ...request, scope: f.scope }), edge.reference.scope.nativeGeneration === null ? { wireVersion: 3, status: "error", code: "INVALID_REQUEST" } : await store.readTerminalSourceHeader(request));
       if (edge.reference.origin.kind !== "accepted") {
