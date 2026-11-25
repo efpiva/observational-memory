@@ -352,7 +352,7 @@ test("locator request and replies are strict, owned and operation-bound without 
     for(const reply of ["{","\ud800",JSON.stringify({wireVersion:3,status:"error",code:"protected SQL"}),JSON.stringify({wireVersion:3,status:"error",code:"INVALID_REPLY"})]) assert.deepEqual(await createRuntimeStore(()=>reply).retireLocator(request),error("INVALID_REPLY"));
     assert.deepEqual(await createRuntimeStore(()=>{throw new Error("protected SQL");}).retireLocator(request),error("NATIVE_FAILURE"));
     for(const command of [{...wire.command,nativeGeneration:null},{operation:"retire_locator"},{...wire.command,locator:{...request.locator,extra:true}},{...wire.command,locator:{...request.locator,sessionId:"\ud800"}}]) assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({...wire,command}))),error("INVALID_REQUEST"));
-    for(const version of [1,2,3,4,5,6,7,8,9,10]) {
+    for(let version=1;version<binding.getBindingInfo().storeSchemaVersion;version++) {
       const db=new DatabaseSync(f.databasePath);db.exec(`PRAGMA user_version=${version}`);db.close();const bytes=readFileSync(f.databasePath);
       assert.deepEqual(await binding.runtimeStore.retireLocator(request),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(readFileSync(f.databasePath),bytes);
     }
@@ -396,12 +396,12 @@ test("raw native wire is strict, bounded, explicitly nullable and lossless",asyn
   } finally { f.clean(); }
 });
 
-test("schema1-11 refusals preserve files, metadata-only collisions cannot become runnable, corrupt reads fail",async()=>{
+test("all older schema refusals preserve files, metadata-only collisions cannot become runnable, corrupt reads fail",async()=>{
   const schemaVersion=binding.getBindingInfo().storeSchemaVersion;
   const f=fixture();
   try {
     const scope=ok(await binding.runtimeStore.acquire(f.acquire)).scope;
-    for(let version=1;version<=11;version++) {
+    for(let version=1;version<schemaVersion;version++) {
       const db=new DatabaseSync(f.databasePath); db.exec(`PRAGMA user_version=${version}`);db.close(); const bytes=readFileSync(f.databasePath);
       assert.deepEqual(await binding.runtimeStore.acquire(f.acquire),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(bytes,readFileSync(f.databasePath));
     }

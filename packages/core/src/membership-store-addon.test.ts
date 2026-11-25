@@ -135,6 +135,28 @@ test("actual addon unchanged triggers, exact failure, no-progress and view stale
  }finally{f.clean();}
 });
 
+for (const mutation of ["UPDATE maintenance_attempts SET outcome='failed',batch_id=NULL", "DELETE FROM maintenance_attempts"]) {
+ test(`actual addon legacy committed batch refuses inconsistent receipt reclaim: ${mutation}`, async () => {
+  const f = await fixture();
+  try {
+   const base = await begin(f, "reflection", "committed"), p = proposal(base, "independent-batch-id", []);
+   const batch = ok(await store.publishMaintenance({ ...f.scoped, proposal: p }));
+   assert.equal(batch.outcome, "no_progress");
+   const db = new DatabaseSync(f.databasePath);
+   const original = db.prepare("SELECT result FROM maintenance_batches").all();
+   db.exec(mutation); db.close();
+   const bytes = readFileSync(f.databasePath);
+   const snapshot = ok(await store.readActiveMemorySnapshot({ ...f.scoped, processingStart: "0" }));
+   assert.deepEqual(await store.beginMaintenance({ ...f.scoped, snapshot, kind: "reflection", attemptId: "duplicate", identity: { ...identity, operatorRetry: "committed" } }), error("INVALID_STORED_DATA"));
+   assert.equal(ok(await store.readMaintenanceAttempt({ ...f.scoped, processingStart: "0", kind: "reflection", attemptId: "duplicate" })), null);
+   assert.deepEqual(ok(await store.readMaintenanceBatch({ ...f.scoped, processingStart: "0", batchId: p.batchId, expectedDigest: batch.digest })), batch);
+   assert.deepEqual(readFileSync(f.databasePath), bytes);
+   const after = new DatabaseSync(f.databasePath);
+   assert.deepEqual(after.prepare("SELECT result FROM maintenance_batches").all(), original); after.close();
+  } finally { f.clean(); }
+ });
+}
+
 test("actual addon membership reads are readonly under a separate reserved writer, reject schema10 and honor retirement",async()=>{
  const schemaVersion=loadNativeBinding(addonPath).getBindingInfo().storeSchemaVersion;
  const f=await fixture();let child:ReturnType<typeof spawn>|undefined,closed:Promise<void>|undefined,lines:ReturnType<typeof createInterface>|undefined;

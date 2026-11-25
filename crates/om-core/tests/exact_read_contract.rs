@@ -889,8 +889,8 @@ fn actual_schema_eight_without_header_columns_is_refused_byte_for_byte() {
 }
 
 #[test]
-fn schemas_one_through_nine_are_refused_without_mutation_or_migration() {
-    assert_eq!(SCHEMA_VERSION, 22);
+fn all_older_schemas_are_refused_without_mutation_or_migration() {
+    assert_eq!(SCHEMA_VERSION, 23);
     for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();
         drop(s);

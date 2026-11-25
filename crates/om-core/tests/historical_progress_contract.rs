@@ -1048,7 +1048,7 @@ fn schema_twelve_is_refused_without_mutating_existing_state() {
     drop(c);
     let path = dir.path().join("memory.sqlite");
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 22);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert!(matches!(
         MemoryStore::acquire(&path, &locator(), None),
         Err(StoreError::UnsupportedSchema { version: 12 })
@@ -1981,9 +1981,9 @@ fn header_continuations_and_restarts_keep_the_saved_cut() {
 }
 
 #[test]
-fn older_schemas_including_twenty_one_are_refused_without_mutation_and_current_reopens() {
-    assert_eq!(SCHEMA_VERSION, 22);
-    for version in [14, 16, 17, 18, 19, 20, 21] {
+fn older_schemas_including_twenty_two_are_refused_without_mutation_and_current_reopens() {
+    assert_eq!(SCHEMA_VERSION, 23);
+    for version in [14, 16, 17, 18, 19, 20, 21, 22] {
         let (dir, s) = fixture();
         let scope = s.scope().clone();
         let path = dir.path().join("memory.sqlite");
@@ -1997,9 +1997,14 @@ fn older_schemas_including_twenty_one_are_refused_without_mutation_and_current_r
         );
         drop(s);
         let c = db(&dir);
-        c.execute_batch("DROP TABLE delivery_order;").unwrap();
+        c.execute_batch("DROP INDEX maintenance_batches_trigger;")
+            .unwrap();
+        if version < 22 {
+            c.execute_batch("DROP TABLE delivery_order;").unwrap();
+        }
         if version < 21 {
-            c.execute_batch("ALTER TABLE historical_entries DROP COLUMN raw_json_bytes;").unwrap();
+            c.execute_batch("ALTER TABLE historical_entries DROP COLUMN raw_json_bytes;")
+                .unwrap();
         }
         if version < 20 {
             c.execute_batch("DROP TRIGGER accepted_capture_immutable; DROP TABLE accepted_receipts; DROP TABLE accepted_activations; DROP INDEX captured_delivery_metadata;").unwrap();
