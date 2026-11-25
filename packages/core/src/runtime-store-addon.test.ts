@@ -397,6 +397,7 @@ test("raw native wire is strict, bounded, explicitly nullable and lossless",asyn
 });
 
 test("schema1-11 refusals preserve files, metadata-only collisions cannot become runnable, corrupt reads fail",async()=>{
+  const schemaVersion=binding.getBindingInfo().storeSchemaVersion;
   const f=fixture();
   try {
     const scope=ok(await binding.runtimeStore.acquire(f.acquire)).scope;
@@ -404,7 +405,7 @@ test("schema1-11 refusals preserve files, metadata-only collisions cannot become
       const db=new DatabaseSync(f.databasePath); db.exec(`PRAGMA user_version=${version}`);db.close(); const bytes=readFileSync(f.databasePath);
       assert.deepEqual(await binding.runtimeStore.acquire(f.acquire),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(bytes,readFileSync(f.databasePath));
     }
-    const db=new DatabaseSync(f.databasePath);db.exec("PRAGMA user_version=19");db.close();
+    const db=new DatabaseSync(f.databasePath);db.exec(`PRAGMA user_version=${schemaVersion}`);db.close();
     const legacy=join(f.dir,"legacy.sqlite"); assert.equal(spawnSync(fixturePath,["seed",legacy],{encoding:"utf8"}).status,0);
     const historical=new DatabaseSync(legacy); const descriptor=historical.prepare("SELECT payload FROM admission_targets LIMIT 1").get()?.payload; historical.close();assert.equal(typeof descriptor,"string");
     // Descriptor-only row at a managed advancement key. Never silently upgraded.
