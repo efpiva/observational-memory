@@ -14,6 +14,9 @@ use std::{
     io::{self, Write},
 };
 
+mod owner_reflector;
+pub use owner_reflector::*;
+
 pub const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 // Immutable stage instructions, including the same non-authority guidance for
@@ -264,8 +267,6 @@ fn hex_digest(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 fn validate_owner_orientation(input: &InstalledObserverInput) -> Result<Value> {
-    let o = &input.owner_orientation;
-    let i = &o.identity;
     input
         .expected
         .owner
@@ -283,16 +284,37 @@ fn validate_owner_orientation(input: &InstalledObserverInput) -> Result<Value> {
         plugin_scope_epoch: s.plugin_scope_epoch.clone(),
     };
     if input.expected.owner != expected_owner
-        || input.expected.owner != i.owner
-        || input.expected.active_window != i.window
+        || input.expected.owner != input.owner_orientation.identity.owner
+        || input.expected.active_window != input.owner_orientation.identity.window
     {
+        return Err(CandidateError::ForeignScope);
+    }
+    if s.native_generation.is_none() && input.provenance.is_none() {
+        return Err(CandidateError::InvalidRequest);
+    }
+    validate_orientation(
+        &input.expected,
+        &input.owner_orientation,
+        input.sources.iter().map(|s| s.source.entry_id.as_str()),
+    )
+}
+fn validate_orientation<'a>(
+    expected: &MemoryOwnerBinding,
+    o: &'a OwnerOrientation,
+    nonmemory_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Value> {
+    let i = &o.identity;
+    expected
+        .owner
+        .validate()
+        .map_err(|_| CandidateError::InvalidRequest)?;
+    if expected.owner != i.owner || expected.active_window != i.window {
         return Err(CandidateError::ForeignScope);
     }
     if o.purpose != "bounded_orientation"
         || i.view_version > i.cut
         || i.cut > i64::MAX as u64
         || !hex_digest(&i.snapshot_digest)
-        || (s.native_generation.is_none() && input.provenance.is_none())
     {
         return Err(CandidateError::InvalidRequest);
     }
@@ -300,8 +322,8 @@ fn validate_owner_orientation(input: &InstalledObserverInput) -> Result<Value> {
         return Err(CandidateError::CannotFit);
     }
     let mut ids = HashSet::new();
-    for src in &input.sources {
-        check_id(&mut ids, &src.source.entry_id)?;
+    for id in nonmemory_ids {
+        check_id(&mut ids, id)?;
     }
     let mut bytes = 0usize;
     let mut coordinates = HashSet::new();
@@ -499,15 +521,7 @@ fn construct_candidate(
         input_inventory.push(inventory("orientation", &v.id, &v.scope, &v.content_digest));
     }
     let tools = tools(stage);
-    let tool_json = encode_bounded(&tools, MAX_REQUEST_BYTES)?;
-    let request_bytes = prompt
-        .len()
-        .checked_add(body.len())
-        .and_then(|n| n.checked_add(tool_json.len()))
-        .ok_or(CandidateError::CannotFit)?;
-    if request_bytes > input.max_output_bytes {
-        return Err(CandidateError::CannotFit);
-    }
+    let request_bytes = request_size(prompt, &body, &tools, input.max_output_bytes)?;
     let candidate = StageCandidate {
         wire_version: if owner.is_some() { 2 } else { 1 },
         status: "candidate",
@@ -527,6 +541,18 @@ fn construct_candidate(
     };
     encode_bounded(&candidate, MAX_WIRE_BYTES)?;
     Ok(candidate)
+}
+fn request_size(prompt: &str, body: &str, tools: &[Value], max: usize) -> Result<usize> {
+    let tool_json = encode_bounded(&tools, MAX_REQUEST_BYTES)?;
+    let bytes = prompt
+        .len()
+        .checked_add(body.len())
+        .and_then(|n| n.checked_add(tool_json.len()))
+        .ok_or(CandidateError::CannotFit)?;
+    if bytes > max {
+        return Err(CandidateError::CannotFit);
+    }
+    Ok(bytes)
 }
 pub(crate) fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})

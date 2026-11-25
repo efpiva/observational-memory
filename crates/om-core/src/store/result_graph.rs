@@ -118,6 +118,9 @@ fn bound(bytes: usize, ceiling: usize) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn owner_record_integrity_digest(header: &OwnerRecordHeader) -> Result<String> {
+    digest(header)
+}
 fn digest(header: &OwnerRecordHeader) -> Result<String> {
     // Distinct domain, leaving every existing payload digest domain unchanged.
     let mut unsigned = header.clone();
