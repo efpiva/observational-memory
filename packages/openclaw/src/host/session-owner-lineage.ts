@@ -24,7 +24,7 @@ type ParentBinding = Readonly<{ owner: OwnerActiveMemorySnapshot["owner"]; windo
  * The shared codec checks structural integrity, not stored identity or authority;
  * this reader calls it only after its separately guarded exact metadata lookup. */
 export function ownerTerminalManifest(header: TerminalSourceHeader, binding: ParentBinding,
-  policy: ReturnType<typeof createSessionHistoryPolicy>): InputManifest {
+  policy: Pick<ReturnType<typeof createSessionHistoryPolicy>, "scope" | "manifest">): InputManifest {
   const request = { databasePath: "/protected/manifest-only", scope: header.reference.scope, owner: binding.owner, header, maxBytes: 8 * 1024 * 1024 };
   const checked = captureRuntimeRequest("read_terminal_source_bound", request).command.header as TerminalSourceHeader;
   if (!same({ ...checked.reference.scope, nativeGeneration: checked.reference.scope.nativeGeneration ?? undefined }, policy.scope)) return refuse();

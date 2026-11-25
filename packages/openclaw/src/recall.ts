@@ -69,7 +69,7 @@ export function createActorRecall(options: SessionAccessOptions) {
     // Idle descriptors still carry executable authority and must remain visible
     // to cleanup until explicitly closed or their native invocation expires.
     owners.add(owner);
-    return [{ name: "om_recall", label: "Recall session memory", description: "Read exact observational memory or captured delivery evidence from this session by ID. Follow returned cursors within this invocation. Missing or incomplete evidence is explicit.", parameters,
+    return [{ name: "om_recall", label: "Recall session memory", description: "Read exact observational memory and its accepted or retained historical evidence from this session by ID. Follow returned cursors within this invocation. Missing or incomplete evidence is explicit.", parameters,
       prepareArguments,
       execute(_callId: string, input: unknown, signal?: AbortSignal) {
         let args: ReturnType<typeof prepareArguments>, state: RecallState | undefined;

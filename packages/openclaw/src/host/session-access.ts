@@ -1,3 +1,5 @@
+import { createActorOwnerRecall } from "./actor-owner-recall.ts";
+import type { ActorOwnerRecall } from "./actor-owner-recall.ts";
 import { counter, id, plainData, text } from "@efpiva/observational-memory/admission-wire";
 import { inspection } from "@efpiva/observational-memory/inspection-wire";
 import type { Inspection } from "@efpiva/observational-memory/inspection-wire";
@@ -76,6 +78,8 @@ export interface SessionActivation { readonly agentId: string; readonly sessionK
 export interface SessionInspectionAccess { readInspection(): Promise<Inspection> }
 export interface SessionScopeAccess {
   readonly scope: Readonly<RuntimeScope>;
+  /** Present only for invocation-bound actors. No maintenance-worker authority. */
+  readonly ownerRecall?: ActorOwnerRecall;
   /** Trusted background-only sealed import. No discovery, acquisition or ordinary exposure. */
   forHistoricalImport(descriptor: HistoricalDescriptor): HistoricalScopeAccess;
   readCheckpoint(): Promise<Readonly<ProcessingCheckpoint>>;
@@ -820,7 +824,19 @@ export async function createSessionAccess(activation: SessionActivation, options
           } finally { boundary.dispose(); }
         },
       });
+      async function exposeRecall<T>(input: InputManifest, contentDigest: string, consumer: () => T): Promise<T> {
+        const manifest = ownedManifest(input, bound), digest = id(contentDigest), boundary = makeBoundary("recall", manifest);
+        return supervise(async () => {
+          try {
+            const result = await boundary.expose({ use: "recall", manifest, proposed: { kind: "not_configured" }, contentDigest: digest }, consumer);
+            if (result.status !== "allowed") throw new Error("OM_RECALL_DENIED");
+            await current(); live(); return result.value;
+          } finally { boundary.dispose(); }
+        });
+      }
       return Object.freeze({ scope, indexMemoryPage, searchMemoryHeaders, readActiveMemorySnapshot, prepareMemoryAccounting, prepareProjectionMemory,
+        ...(actorCurrent ? { ownerRecall: createActorOwnerRecall({ scope, databasePath: identity!.databasePath, store, live,
+          protect: (mode, manifest, effect) => supervise(() => protectedRead(mode, ownedManifest(manifest, bound), effect)), expose: exposeRecall }) } : {}),
         forHistoricalImport(descriptor: HistoricalDescriptor) {
           if (foregroundCurrent) return refuse();
           return createHistoricalScopeAccess(descriptor, { scope, bound, databasePath: identity!.databasePath, store, live, current, supervise,
@@ -906,16 +922,7 @@ export async function createSessionAccess(activation: SessionActivation, options
           const header = capturedSourceHeader(value, scope), cut = counter(upperRevision, "9223372036854775807"), manifest = sourceManifest(header);
           return supervise(() => protectedRead("source_read", manifest, () => store.readSourceBound({ databasePath: identity!.databasePath, scope, header, upperRevision: cut, maxBytes: 8 * 1024 * 1024 })));
         },
-        exposeRecall<T>(input: InputManifest, contentDigest: string, consumer: () => T): Promise<T> {
-          const manifest = ownedManifest(input, bound), digest = id(contentDigest), boundary = makeBoundary("recall", manifest);
-          return supervise(async () => {
-            try {
-              const result = await boundary.expose({ use: "recall", manifest, proposed: { kind: "not_configured" }, contentDigest: digest }, consumer);
-              if (result.status !== "allowed") throw new Error("OM_RECALL_DENIED");
-              await current(); live(); return result.value;
-            } finally { boundary.dispose(); }
-          });
-        },
+        exposeRecall,
         readCheckpoint: () => supervise(() => checkpoint(scope)),
         prepareObserver: () => supervise(() => prepare("observer")),
         prepareReflector: () => supervise(() => prepare("reflector")),
