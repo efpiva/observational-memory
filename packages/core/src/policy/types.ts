@@ -56,7 +56,7 @@ export interface ManifestItem {
 export type InputManifest = readonly ManifestItem[];
 export type GuardAction =
   | "source_access" | "record_access" | "search_rank" | "model_request"
-  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "commit";
+  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "commit";
 export interface EmbeddingProfileBinding {
   readonly protocol: "openai-compatible";
   readonly provider: string;
@@ -102,8 +102,21 @@ export interface OwnerRecordReadGuardRequest {
     readonly header: OwnerRecordHeader;
   };
 }
-export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | {
-  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read">;
+/** Independent model disclosure, not a source/body-read or publication grant. */
+export interface InstalledObserverDisclosureRequest {
+  readonly action: "installed_observer_disclosure";
+  readonly manifest: InputManifest;
+  readonly disclosure: {
+    readonly version: 1;
+    readonly ownerOrientation: import("../stage-candidate.ts").OwnerOrientationBinding;
+    readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
+    readonly promptVersion: "om-observer-v5";
+    readonly candidateDigest: string;
+    readonly sourceAuthorityDigest: string;
+  };
+}
+export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure">;
   readonly manifest: InputManifest;
   readonly proposed?: Classification;
 };
@@ -155,6 +168,7 @@ export type Outcome<T> =
 /** Replies are unknown deliberately: every capability reply is validated at runtime. */
 export interface PolicyHost {
   readonly apiVersion: 3;
+  readonly installedObserverDisclosureVersion?: 1;
   resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
@@ -163,6 +177,7 @@ export interface PolicyHost {
 }
 export interface Policy {
   readonly apiVersion: 3;
+  readonly installedObserverDisclosureVersion?: 1;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
   authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;

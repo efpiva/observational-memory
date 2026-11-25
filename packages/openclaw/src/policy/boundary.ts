@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { counter, plainData } from "@efpiva/observational-memory/admission-wire";
 import { memoryOwner, ownerHeader } from "@efpiva/observational-memory/runtime-store-wire";
+import { captureInstalledDisclosure } from "./installed-observer-binding.ts";
 import { captureEmbeddingBinding } from "./embedding-binding.ts";
 import { standalonePolicyFactory } from "./standalone.ts";
 import { POLICY_API_VERSION, POLICY_LIMITS } from "@efpiva/observational-memory/policy/types";
@@ -114,6 +115,14 @@ function exposureRequest(value: unknown, expected: PolicyScope): ExposureRequest
 function guardRequest(value: unknown, expected: PolicyScope): GuardRequest {
   const r = object(value);
   switch (r.action) {
+    case "installed_observer_disclosure": {
+      try {
+        const d = plainData(value, ["action", "manifest", "disclosure"]);
+        const inventory = manifest(d.manifest, expected);
+        return Object.freeze({ action: "installed_observer_disclosure", manifest: inventory,
+          disclosure: captureInstalledDisclosure(d.disclosure, inventory, expected) });
+      } catch { return invalid(); }
+    }
     case "owner_record_read": {
       try {
         const n = plainData(value, ["action", "manifest", "ownerRecord"]);
@@ -225,7 +234,9 @@ export function createPolicyBoundary(
     const bound = scope(boundScope);
     const host = capabilities(trustedHost, ["resolvePolicyContext", "authorizeAccess", "attachExposure", "resolveStorage", "subscribeInvalidation"]);
     const policyFactory = capabilities(factory, ["create"]);
-    const policy = capabilities(policyFactory.create(), ["authorizeAccess", "admitClassification", "authorizeExposure", "authorizeStorage"]);
+    const policyInstance = policyFactory.create();
+    const policy = capabilities(policyInstance, ["authorizeAccess", "admitClassification", "authorizeExposure", "authorizeStorage"]);
+    const installedDisclosure = object(trustedHost).installedObserverDisclosureVersion === 1 && object(policyInstance).installedObserverDisclosureVersion === 1;
     let invalidated = false;
     let disposed = false;
     const unsubscribe = host.subscribeInvalidation(bound, () => { invalidated = true; });
@@ -289,6 +300,7 @@ export function createPolicyBoundary(
       guard<T>(request: GuardRequest, effect: (binding: AccessBinding) => T | Promise<T>) {
         return run(async () => {
           const captured = guardRequest(request, bound);
+          if (captured.action === "installed_observer_disclosure" && !installedDisclosure) return refuse("denied", "policy_denied");
           if (typeof effect !== "function") return invalid();
           const ctx = await fresh();
           const binding = await access(ctx, captured);

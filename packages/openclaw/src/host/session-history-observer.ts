@@ -2,7 +2,7 @@ import { scopeKeys } from "@efpiva/observational-memory/admission-wire";
 import { backfillBoundary, captureRuntimeRequest, memoryOwnerBinding, validateRuntimeReply } from "@efpiva/observational-memory/runtime-store-wire";
 import type { BackfillImportBinding, HistoricalEntryPage, HistoricalStageProgress, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { Placement, StorageIdentity } from "./storage-identity.ts";
-import { assertInstalledHistorySetup, createSessionHistoryPolicy } from "./session-history-policy.ts";
+import { assertInstalledHistorySetup, createSessionHistoryPolicy, historyHash } from "./session-history-policy.ts";
 import { prepareInstalledHistoricalObserverUnit } from "./historical-observer-unit.ts";
 import type { HistoricalUnitResult, ObserverPreparationBinding } from "./historical-observer-unit.ts";
 
@@ -12,11 +12,19 @@ const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.str
 const maxBytes = 2 * 1024 * 1024;
 /** Trusted service composition only. No caller-selected descriptor or permission.
  * Metadata first; every hydrated event is authorized, even an unselected tail. */
-export async function prepareSessionHistoricalObserver(input: {
+type PreparationInput = {
   scope: Readonly<RuntimeScope>; identity: StorageIdentity; store: RuntimeStore; revision: string;
   batchMaxTokens: number; live(): void; current(): Promise<{ readonly storePath: string; readonly placement: Placement }>;
   subscribe(invalidate: () => void): () => void; loadPreparation(): Promise<ObserverPreparationBinding>;
-}): Promise<SessionHistoricalObserverResult> {
+};
+export async function prepareSessionHistoricalObserver(input: PreparationInput): Promise<SessionHistoricalObserverResult> {
+  return (await prepareSessionHistoricalObserverAuthority(input)).unit;
+}
+/** Internal prepared proof. Renewal is metadata-only and never rehydrates bodies. */
+export async function prepareSessionHistoricalObserverAuthority(input: PreparationInput): Promise<{
+  readonly unit: SessionHistoricalObserverResult; readonly sourceAuthorityDigest?: string; readonly renew: () => Promise<void>;
+}> {
+  const empty = (unit: SessionHistoricalObserverResult) => Object.freeze({ unit, renew: async () => { input.live(); refuse(); } });
   const { scope, identity, store } = input, databasePath = identity.databasePath;
   const policy = createSessionHistoryPolicy(input), scoped = Object.freeze({ databasePath, scope });
   const placement = await input.current(); input.live();
@@ -39,7 +47,7 @@ export async function prepareSessionHistoricalObserver(input: {
   const owned = Object.freeze({ ...scoped, expected: owner });
   const association = await read("read_backfill_import", owned, () => store.readBackfillImport(owned));
   await current(); input.live();
-  if (!association) return Object.freeze({ kind: "no_binding" });
+  if (!association) return empty(Object.freeze({ kind: "no_binding" }));
   const boundary = backfillBoundary(association.boundary, scope, owner);
   assertInstalledHistorySetup(boundary);
   const descriptor = association.storage.descriptor, historical = descriptor.scope;
@@ -51,7 +59,7 @@ export async function prepareSessionHistoricalObserver(input: {
     await current(); input.live();
   }
   await renewBinding(); input.live();
-  if (!association.storage.sealed) return Object.freeze({ kind: "not_sealed" });
+  if (!association.storage.sealed) return empty(Object.freeze({ kind: "not_sealed" }));
   if (association.storage.storedEventCount !== descriptor.expectedEventCount || association.storage.storedEncodedBytes !== descriptor.expectedEncodedBytes
     || association.prefix.endOrdinalExclusive !== descriptor.expectedEventCount || association.prefix.prefixEncodedBytes !== descriptor.expectedEncodedBytes) return refuse();
   const described = Object.freeze({ databasePath, scope: historical, descriptor }), expected = Object.freeze({ ...described, expected: owner });
@@ -67,7 +75,7 @@ export async function prepareSessionHistoricalObserver(input: {
     await current(); input.live();
   }
   await renew(); input.live();
-  if (cursor.nextOrdinal === descriptor.expectedEventCount && cursor.fragment === null) return Object.freeze({ kind: "end" });
+  if (cursor.nextOrdinal === descriptor.expectedEventCount && cursor.fragment === null) return empty(Object.freeze({ kind: "end" }));
   const limit = cursor.fragment ? 1 : 16;
   const headerArgs = Object.freeze({ ...described, startOrdinal: cursor.nextOrdinal, limit, maxBytes });
   const page = await read("read_historical_source_headers", headerArgs, () => store.readHistoricalSourceHeaders(headerArgs));
@@ -104,5 +112,28 @@ export async function prepareSessionHistoricalObserver(input: {
   const result = await prepareInstalledHistoricalObserverUnit(fenced, { input: { descriptor, expectedStageRevision: progress.revision,
     startOrdinal: cursor.nextOrdinal, endOrdinal: bodies.nextOrdinal, entries: bodies.entries, limit, maxBytes }, progress, savedPlan,
     cutoffUnixMillis: boundary.setup.lookbackCutoffMs, batchMaxTokens: input.batchMaxTokens, bound: historicalPolicy.scope });
-  await renew(); input.live(); return result;
+  await renew(); input.live();
+  if (result.kind !== "whole" && result.kind !== "fragment") return empty(result);
+  const selectedCount = result.kind === "whole" ? result.input.entries.length : 1;
+  const selectedHeaders = page.headers.slice(0, selectedCount);
+  const selectedArgs = Object.freeze({ ...headerArgs, limit: selectedCount });
+  const sourceAuthorityDigest = historyHash("om-installed-historical-observer-authority-v1", { association, owner, progress, headers: selectedHeaders,
+    selected: result.kind === "whole" ? { kind: result.kind, startOrdinal: result.input.startOrdinal, endOrdinal: result.input.endOrdinal, dispositions: result.dispositions }
+      : { kind: result.kind, parent: result.input.entry.source, plan: result.input.plan.manifestDigest, fragmentIndex: result.input.fragmentIndex, source: result.sources[0].source } });
+  return Object.freeze({ unit: result, sourceAuthorityDigest, async renew() {
+    // The caller refreshes managed session/store/config once for this combined
+    // guard. These are bounded native integrity/frontier proofs, not body reads.
+    input.live();
+    const now = await read<BackfillImportBinding | null>("read_backfill_import", owned, () => store.readBackfillImport(owned));
+    if (!same(now, association)) return refuse();
+    const next = await read<HistoricalStageProgress>("read_installed_historical_observer_progress", expected, () => store.readInstalledHistoricalObserverProgress(expected));
+    if (!same(next, progress)) return refuse();
+    const headers = await read("read_historical_source_headers", selectedArgs, () => store.readHistoricalSourceHeaders(selectedArgs));
+    if (!same(headers.headers, selectedHeaders)) return refuse();
+    if (result.kind === "fragment" && savedPlan) {
+      const plan = await read("read_historical_fragment_plan", planArgs, () => store.readHistoricalFragmentPlan(planArgs));
+      if (!same(plan, savedPlan)) return refuse();
+    }
+    input.live();
+  } });
 }

@@ -44,6 +44,7 @@ import type { HistoricalDescriptor } from "@efpiva/observational-memory/runtime-
 import { intakeSessionHistory } from "./session-history-intake.ts";
 import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
 import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
+import { prepareSessionInstalledObserver } from "./installed-observer-execution.ts";
 import { prepareSessionHistoricalObserver } from "./session-history-observer.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
 import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
@@ -104,6 +105,8 @@ export interface SessionAccess {
   intakeHistory?(scope: RuntimeScope): Promise<SessionHistoryIntakeResult>;
   /** Trusted source preparation only. No model, publication or advancement grant. */
   prepareHistoricalObserver?(scope: RuntimeScope): Promise<SessionHistoricalObserverResult>;
+  /** Trusted background-only exact disclosure pair. No activation or progress writes. */
+  prepareInstalledObserverExecution?(scope: RuntimeScope): ReturnType<typeof prepareSessionInstalledObserver>;
   /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
   prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
   /** Foreground-only metadata grant. No body read, stage or store capability. */
@@ -126,6 +129,8 @@ export interface SessionAccessOptions {
   loadHistoryIntakeModule?: HistoryIntakeModuleLoader;
   /** Trusted packaged pure operations. Absence disables installed preparation. */
   loadHistoricalObserverPreparation?(): Promise<ObserverPreparationBinding>;
+  /** Trusted packaged candidate constructor. Not an operator/model permission seam. */
+  loadInstalledObserverCandidate?(): Promise<Pick<NativeBinding, "prepareInstalledObserverCandidate">>;
   /** Actor-only live native authority. Background stages intentionally omit it. */
   assertActorInvocationCurrent?: () => void;
   /** Projection-only live callback authority. Mutually exclusive with actor mode. */
@@ -937,6 +942,16 @@ export async function createSessionAccess(activation: SessionActivation, options
             loadModule: options.loadHistoryIntakeModule,
           }));
         },
+        ...(options.loadHistoricalObserverPreparation && options.loadOwnerMemorySelection && options.loadInstalledObserverCandidate ? {
+          prepareInstalledObserverExecution(value: RuntimeScope) {
+            const scope = historyScope(value);
+            return supervise(() => prepareSessionInstalledObserver({ scope, identity, store, revision: env.revision,
+              config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+              batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+              current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
+              loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }));
+          },
+        } : {}),
         ...(options.loadHistoricalObserverPreparation ? {
           prepareHistoricalObserver(value: RuntimeScope) {
             const scope = historyScope(value);

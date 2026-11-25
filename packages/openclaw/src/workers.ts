@@ -24,6 +24,9 @@ import type { MaintenanceFullRead } from "./maintenance-tools.ts";
 import type { CapturedSourceHeader } from "@efpiva/observational-memory/runtime-store";
 import { createResponsesEvidence, configuredResponsesRoute } from "./responses-evidence.ts";
 import type { ResponsesReceipt } from "./responses-evidence.ts";
+import { claimInstalledObserver } from "./host/installed-observer-execution.ts";
+import type { PreparedInstalledObserver } from "./host/installed-observer-execution.ts";
+import type { InstalledCandidate } from "./policy/installed-observer-binding.ts";
 
 type Facade = Record<string, any>;
 export const STAGE_TOOL_NAMES = Object.freeze(["validate_source_entry_ids", "record_observations", "validate_supporting_observation_ids", "record_reflections"]);
@@ -169,7 +172,7 @@ export function createNativeStageWorkers(input: {
     ledger?: ReturnType<typeof createMaintenanceInputLedger>; maintenance?: ReturnType<typeof createMaintenanceTools>;
     observation?: PreparedObservation; route?: { provider: string; model: string };
     responses?: ReturnType<typeof createResponsesEvidence>;
-    candidate?: Extract<Awaited<ReturnType<typeof prepareCandidate>>, { status: "candidate" }> | Extract<MaintenanceCandidateResult, { status: "candidate" }>;
+    candidate?: Extract<Awaited<ReturnType<typeof prepareCandidate>>, { status: "candidate" }> | InstalledCandidate | Extract<MaintenanceCandidateResult, { status: "candidate" }>;
     readonly issued: Set<Promise<unknown>>;
     rejection: number; repaired: number; toolCalls: number;
     close: (reason?: WorkerCode) => void;
@@ -295,9 +298,9 @@ export function createNativeStageWorkers(input: {
       };
     });
   }
-  async function perform(request: StageCandidateRequest | MaintenanceCandidateRequest, authority: PolicyBoundary | SessionScopeAccess, options: NativeStageOptions, mode: "extraction" | "maintenance"): Promise<WorkerResult> {
+  async function perform(request: StageCandidateRequest | MaintenanceCandidateRequest | undefined, authority: PolicyBoundary | SessionScopeAccess, options: NativeStageOptions, mode: "extraction" | "maintenance", installed?: ReturnType<typeof claimInstalledObserver>): Promise<WorkerResult> {
     const id = randomUUID(), key = `agent:${config.worker?.agentId}:om-worker:${id}`, controller = new AbortController();
-    let ownedPolicy: PolicyBoundary | undefined;
+    let ownedPolicy: PolicyBoundary | undefined = installed?.policy;
     let capturedMaintenance: MaintenanceCandidateRequest | undefined;
     const inv: Invocation = { id, key, controller, mode, admission: false, issued: new Set(), rejection: 0, repaired: 0, toolCalls: 0,
       close(reason) {
@@ -307,14 +310,18 @@ export function createNativeStageWorkers(input: {
     invocations.set(id, inv);
     const shutdown = () => inv.close(disposed ? "DISPOSED" : "CANCELLED"), cancel = () => inv.close("CANCELLED");
     signal.addEventListener("abort", shutdown, { once: true }); options.signal?.addEventListener("abort", cancel, { once: true });
+    const revoke = () => inv.close("POLICY_REFUSED");
+    installed?.signal.addEventListener("abort", revoke, { once: true });
     const deadline = setTimeout(() => inv.close("TIMEOUT"), timeoutMs);
     try {
       if (disposed || signal.aborted) shutdown();
       if (options.signal?.aborted) cancel();
+      if (installed?.signal.aborted) revoke();
       if (inv.reason) return failure(inv.reason);
       // The real constructor snapshots request synchronously before its first await.
       let candidatePending: Promise<NonNullable<Invocation["candidate"]> | { status: "error" }>;
-      if (mode === "maintenance") {
+      if (installed) candidatePending = Promise.resolve(installed.candidate);
+      else if (mode === "maintenance") {
         if (!input.binding.prepareMaintenanceCandidate || !input.binding.createMaintenanceRecorder) return failure("INVALID_CONFIGURATION");
         try {
           capturedMaintenance = captureMaintenanceRequest(request as MaintenanceCandidateRequest);
@@ -322,9 +329,10 @@ export function createNativeStageWorkers(input: {
         } catch { return failure("INVALID_REQUEST"); }
         candidatePending = input.binding.prepareMaintenanceCandidate(capturedMaintenance);
       } else candidatePending = prepareCandidate(request as StageCandidateRequest);
-      let route: { provider: string; model: string } | undefined;
+      let route: { provider: string; model: string } | undefined = installed && { provider: installed.request.disclosure.worker.provider, model: installed.request.disclosure.worker.model };
       try {
         if (options.route !== undefined) {
+          if (installed) return failure("INVALID_REQUEST");
           const r = plainData(options.route, ["provider", "model"]);
           route = { provider: text(r.provider, 1024), model: text(r.model, 1024) };
         }
@@ -334,7 +342,9 @@ export function createNativeStageWorkers(input: {
       if (candidate.status !== "candidate") return failure("CANDIDATE_REFUSED");
       // Owner prior memory needs a separate disclosure grant. The existing
       // source-only manifest cannot authorize it, even for an empty selection.
-      if (candidate.wireVersion !== 1 || "ownerOrientationBinding" in candidate) return failure("CANDIDATE_REFUSED");
+      if (installed ? candidate !== installed.candidate || candidate.wireVersion !== 2 || !("ownerOrientationBinding" in candidate)
+        : candidate.wireVersion !== 1 || "ownerOrientationBinding" in candidate) return failure("CANDIDATE_REFUSED");
+      if (installed && (config.worker?.agentId !== installed.request.disclosure.worker.agentId || JSON.stringify(config) !== installed.configuration)) return failure("INVALID_CONFIGURATION");
       inv.candidate = candidate;
       const boundScope = policyScope(scope(candidate.recorderRequest.scope, false));
       const stageConfig = config[candidate.stage === "observation_maintenance" ? "observationMaintenance" : candidate.stage === "reflection_maintenance" ? "reflectionMaintenance" : candidate.stage];
@@ -350,7 +360,8 @@ export function createNativeStageWorkers(input: {
           recorder: () => inv.recorder as MaintenanceRecorderInvocation,
           maxSearchCalls: config.maintenance.search.maxCalls, maxSearchResults: config.maintenance.search.maxResults });
       }
-      const guarded = await policy.guard({ action: "model_request", manifest }, async access => {
+      const modelRequest = installed?.request ?? Object.freeze({ action: "model_request" as const, manifest });
+      const guarded = await policy.guard(modelRequest, async access => {
         if (!sameScope(boundScope, access.context.scope)) return failure("POLICY_REFUSED");
         if (inv.reason) return failure(inv.reason);
         const created = mode === "maintenance"
@@ -402,7 +413,10 @@ export function createNativeStageWorkers(input: {
         const names = candidate.tools.map(t => t.name);
         let turns = 0, transformed = false, native: unknown;
         try {
-          native = await runNative({
+          const dispatch = () => {
+            installed?.live();
+            if (inv.reason || controller.signal.aborted || disposed) throw Error("om_worker_closed");
+            return runNative({
             agentId: selected.worker.agentId, sessionId: id, runId: id, sessionKey: key, sessionPersistence: "detached",
             workspaceDir, config: current, prompt: candidate.body, extraSystemPrompt: candidate.systemPrompt,
             ...(route ?? {}), ...(inv.maintenance ? { thinkLevel: "off" as const, reasoningLevel: "off" as const, streamParams: { maxTokens: MAINTENANCE_INPUT_LIMITS.maxTokens } } : {}), modelFallbacksOverride: [], promptMode: "minimal", blindPrompt: true,
@@ -421,7 +435,15 @@ export function createNativeStageWorkers(input: {
               if (!inv.admission || controller.signal.aborted) return;
               transformed = true; inv.close("UNSUPPORTED_INPUT");
             },
-          });
+            });
+          };
+          if (installed) {
+            // Renewal and disclosure authorization surround the actual issue,
+            // not a detached earlier permit. No await separates live and issue.
+            const sent = await policy.guard(modelRequest, dispatch);
+            if (sent.status !== "allowed") { inv.close("POLICY_REFUSED"); return failure(inv.reason!); }
+            native = sent.value;
+          } else native = await dispatch();
         } catch { inv.close("NATIVE_FAILURE"); }
         // Wrapper resolution does not prove provider termination. Close all local
         // entry points now, before settling parsing already issued through them.
@@ -454,7 +476,7 @@ export function createNativeStageWorkers(input: {
               deliveredManifest: inv.maintenance!.manifest(), fullReads: inv.maintenance!.facts(), sourceHeaders: inv.maintenance!.sources() }),true);
           } catch { return failure("POLICY_REFUSED"); }
         }
-        const returned = await policy.guard({ action: "model_request", manifest }, access => {
+        const returned = await policy.guard(modelRequest, access => {
           if (!sameScope(boundScope, access.context.scope)) return failure("POLICY_REFUSED");
           return inv.reason ? failure(inv.reason) : Object.freeze({ status: "finished" as const, result: result as FinishResult,
             inputAccounting: "host_reported_prepared_input" as const, tokenFit: "native_pre_prompt_estimate" as const, preparedInput, responses });
@@ -471,6 +493,7 @@ export function createNativeStageWorkers(input: {
       await Promise.allSettled([...inv.issued]);
       invocations.delete(id); ownedPolicy?.dispose(); clearTimeout(deadline);
       signal.removeEventListener("abort", shutdown); options.signal?.removeEventListener("abort", cancel);
+      installed?.signal.removeEventListener("abort", revoke);
     }
   }
   return Object.freeze({
@@ -479,6 +502,20 @@ export function createNativeStageWorkers(input: {
     modelCallEnded: (event: unknown, context: unknown) => modelObserver(event,context,true),
     runStage(request: StageCandidateRequest, policy: PolicyBoundary, options: NativeStageOptions = {}): Promise<NativeStageResult> {
       const run = perform(request, policy, options,"extraction") as Promise<NativeStageResult>; runs.add(run);
+      void run.then(() => runs.delete(run), () => runs.delete(run)); return run;
+    },
+    runInstalledObserver(prepared: PreparedInstalledObserver, options: Pick<NativeStageOptions, "signal"> = {}): Promise<NativeStageResult> {
+      let captured: Pick<NativeStageOptions, "signal">;
+      try {
+        const o = plainData(options, ["signal"], ["signal"]);
+        if (o.signal !== undefined && !(o.signal instanceof AbortSignal)) return Promise.resolve(failure("INVALID_REQUEST"));
+        captured = Object.freeze({ signal: o.signal as AbortSignal | undefined });
+      } catch { return Promise.resolve(failure("INVALID_REQUEST")); }
+      let installed: ReturnType<typeof claimInstalledObserver>;
+      try { installed = claimInstalledObserver(prepared); } catch { return Promise.resolve(failure("POLICY_REFUSED")); }
+      // Supervise the complete worker lifetime, including its finally-owned
+      // recorder abandonment and joins after any denied inner guard.
+      const run = installed.track(perform(undefined, installed.policy, captured, "extraction", installed) as Promise<NativeStageResult>); runs.add(run);
       void run.then(() => runs.delete(run), () => runs.delete(run)); return run;
     },
     runMaintenance(request: MaintenanceCandidateRequest, access: SessionScopeAccess, options: NativeStageOptions = {}): Promise<NativeMaintenanceResult> {

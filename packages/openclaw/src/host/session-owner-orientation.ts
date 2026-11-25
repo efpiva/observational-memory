@@ -11,12 +11,18 @@ const refuse = (): never => { throw Error("OM_OWNER_ORIENTATION_REFUSED"); };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** One invocation, one finite cut, complete protected hydration before selection. */
-export async function prepareSessionOwnerOrientation(input: {
+type PreparationInput = {
   scope: Readonly<RuntimeScope>; identity: StorageIdentity; store: RuntimeStore; revision: string;
   live(): void; current(): Promise<{ readonly storePath: string; readonly placement: Placement }>;
   subscribe(invalidate: () => void): () => void;
   loadSelection(): Promise<Pick<NativeBinding, "selectOwnerMemoryOrientation">>;
-}): Promise<ProtectedOwnerOrientation> {
+};
+export async function prepareSessionOwnerOrientation(input: PreparationInput): Promise<ProtectedOwnerOrientation> {
+  return (await prepareSessionOwnerOrientationAuthority(input)).orientation;
+}
+export async function prepareSessionOwnerOrientationAuthority(input: PreparationInput): Promise<{
+  readonly expected: MemoryOwnerBinding; readonly orientation: ProtectedOwnerOrientation; readonly renew: () => Promise<void>;
+}> {
   const { scope, store } = input, scoped = Object.freeze({ databasePath: input.identity.databasePath, scope });
   const policy = createSessionHistoryPolicy(input), placement = await input.current(); input.live();
   async function current() {
@@ -75,5 +81,17 @@ export async function prepareSessionOwnerOrientation(input: {
       headerBinding: Object.freeze({ integrityDigest, payloadDigest, birthWindow, createdRevision, appendOrdinal }) });
   }));
   input.live();
-  return Object.freeze({ purpose: "bounded_orientation", identity: result.result.identity, selected });
+  const orientation: ProtectedOwnerOrientation = Object.freeze({ purpose: "bounded_orientation", identity: result.result.identity, selected });
+  const selectedHeaders = result.result.selected.map(v => v.header);
+  return Object.freeze({ expected: owner, orientation, async renew() {
+    // Compare only the selected active headers/classifications. Unrelated new
+    // memory or accepted-source revisions do not revoke this finite cut.
+    const now = await policy.metadata("om-owner-orientation-renew-v1", args, async () => {
+      const binding = await read<MemoryOwnerBinding>("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped));
+      if (!same(binding, owner)) return refuse();
+      return read<OwnerActiveMemorySnapshot>("read_owner_active_memory_snapshot", args, () => store.readOwnerActiveMemorySnapshot(args));
+    });
+    if (!same(now.owner, snapshot.owner) || now.window !== snapshot.window || selectedHeaders.some(h => !now.active.some(v => same(v.header, h)))) return refuse();
+    input.live();
+  } });
 }
