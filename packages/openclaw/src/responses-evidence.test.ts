@@ -14,6 +14,12 @@ test("nonempty sequential Responses pairs bind fixed route, native turns, callba
   const receipt = c.finish(native(2),prepared,2);
   assert.equal(receipt.calls,2); assert.ok(verifyResponsesReceipt(receipt,prepared)); assert.ok(Object.isFrozen(receipt));
   assert.ok(!JSON.stringify(receipt).includes("secret"));
+  const installed: PreparedInputReceipt = { ...prepared, profile: "openclaw-2026.11.5-installed-observer-input-v1" };
+  const installedReceipt = c.finish(native(2), installed, 2);
+  assert.equal(verifyResponsesReceipt(installedReceipt, installed), false, "legacy consumers cannot accept an installed receipt");
+  assert.equal(verifyResponsesReceipt(installedReceipt, installed, installed.profile), true);
+  assert.equal(verifyResponsesReceipt({ ...installedReceipt, runId: "foreign" }, installed, installed.profile), false);
+  assert.equal(verifyResponsesReceipt(receipt, prepared, installed.profile), false);
   for (const patch of [{ profile: "openclaw-2026.11.5-standard-http-strict40-v1" }, { provider: "other" }, { runId: "foreign" }, { calls: 0 }, { evidenceDigest: "invalid" }]) {
     assert.equal(verifyResponsesReceipt({ ...receipt,...patch },prepared),false);
   }

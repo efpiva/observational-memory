@@ -639,7 +639,7 @@ const executionLoaders = {
   loadInstalledObserverCandidate: async () => orientationNative,
 };
 function installedWorker(x: Awaited<ReturnType<typeof fixture>>, opts: {
-  afterRun?: () => void | Promise<void>; beforeWorkspace?: () => void;
+  afterRun?: () => void | Promise<void>; beforeWorkspace?: () => void; empty?: boolean;
   binding?: Pick<ReturnType<typeof loadNativeBinding>, "prepareStageCandidate" | "createRecorder">;
 } = {}) {
   const calls: NativeStageParams[] = [], retained: NativeStageTool[][] = [];
@@ -659,7 +659,7 @@ function installedWorker(x: Awaited<ReturnType<typeof fixture>>, opts: {
         assert.equal((await tools[0].execute("source", { ids: [sourceId] })).details && true, true);
         // Owner prior is context only, never citable through the fixed recorder.
         if (body.orientation.length) assert.equal((await tools[0].execute("owner", { ids: [body.orientation[0].id] })).content[0].text.includes('"status":"error"'), true);
-        await tools[1].execute("record", { outcome: "complete", records: [{ text: "Synthetic unadmitted extraction", importance: "high",
+        await tools[1].execute("record", { outcome: "complete", records: opts.empty ? [] : [{ text: "Synthetic unadmitted extraction", importance: "high",
           proposedClassification: { state: "not_configured" }, sourceEntryIds: [sourceId] }] });
         responsesTurn(p, worker, 2);
         await opts.afterRun?.(); return clean(p, event, tools);
@@ -846,4 +846,132 @@ test("installed native settlement closes tool admission before a deferred post-h
   } finally {
     release.release(); await pending; await runner?.worker.dispose(); await access?.dispose(); await x.f.clean();
   }
+});
+
+for (const mode of ["mixed", "empty", "exclusions"] as const) test(`installed publication ${mode}: durable exact unit and records on reopen`, async () => {
+  const x = await fixture(true, 3, true, true); let access: SessionAccess | undefined;
+  const runner = installedWorker(x, { empty: mode === "empty" });
+  let hydrated = 0, commits = 0;
+  const runtime: RuntimeStore = { ...x.store,
+    async readHistoricalEntriesBound(r) { hydrated++; return x.store.readHistoricalEntriesBound(r); },
+    async commitInstalledHistoricalObserver(r) { commits++; return x.store.commitInstalledHistoricalObserver(r); } };
+  try {
+    if (mode !== "exclusions") for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    if (mode === "mixed") { Object.assign(x.events[0], { type: "compaction", summary: "synthetic generated", firstKeptEntryId: "old-0", tokensBefore: 12 }); delete (x.events[0] as { message?: unknown }).message; }
+    const a = await x.attach(runtime, { ...executionLoaders, installedObserverWorkers: runner.worker }); access = a.access;
+    await access.intakeHistory!(a.scope);
+    const expected = ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: a.scope }));
+    const association = ok(await x.store.readBackfillImport({ databasePath: access.identity.databasePath, scope: a.scope, expected })); assert.ok(association);
+    const descriptor = association.storage.descriptor;
+    const outcome = await access.publishInstalledObserver!(a.scope);
+    assert.equal(outcome.status, mode === "mixed" ? "saved" : mode === "empty" ? "clean_empty" : "exclusions_only", JSON.stringify(outcome));
+    if (!("progress" in outcome)) assert.fail();
+    assert.equal(commits, 1); assert.equal(hydrated, 1); assert.equal(runner.calls.length, mode === "exclusions" ? 0 : 1);
+    assert.deepEqual(outcome.progress.cursor, { stage: "observer", nextOrdinal: "3", fragment: null });
+    assert.equal(outcome.progress.stageRevision, "1");
+    assert.equal(outcome.records, mode === "mixed" ? 1 : 0);
+    const databasePath = access.identity.databasePath;
+    await access.dispose();
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const described = { databasePath, scope: descriptor.scope, descriptor };
+    const progress = ok(await reopened.readInstalledHistoricalObserverProgress({ ...described, expected }));
+    assert.deepEqual(progress.lastResult, outcome.progress);
+    const dispositions = ok(await reopened.readInstalledHistoricalDispositions({ ...described, expected, startOrdinal: "0", limit: 16 }));
+    assert.deepEqual(dispositions.map(d => d.disposition.kind), mode === "mixed" ? ["excluded", "examined", "examined"] : Array(3).fill(mode === "empty" ? "examined" : "excluded"));
+    const snapshot = ok(await reopened.readOwnerActiveMemorySnapshot({ databasePath, scope: a.scope, owner: expected.owner, window: expected.activeWindow, upperRevision: null }));
+    assert.deepEqual(snapshot.active.map(v => v.header.id), outcome.progress.recordIds);
+    if (mode === "mixed") {
+      const header = snapshot.active[0].header;
+      assert.equal(header.lineage[0].kind, "terminal");
+      const bound = ok(await reopened.readOwnerRecordBound({ databasePath, scope: a.scope, header, upperRevision: snapshot.cut, maxBytes: ownerBytes })); assert.ok(bound);
+      assert.equal(bound.record.id, outcome.progress.recordIds[0]); assert.equal(bound.record.text, "Synthetic unadmitted extraction");
+      assert.equal(bound.record.metadata.policyRevision === null, false);
+      assert.deepEqual(bound.record.metadata.proposedClassification, { kind: "not_configured" });
+      assert.deepEqual(bound.record.metadata.admittedClassification, { kind: "not_configured" });
+      assert.equal(bound.record.derivation.kind, "observation");
+      if (bound.record.derivation.kind !== "observation") assert.fail();
+      const sourceId = JSON.parse(runner.calls[0].prompt).sourceFields.sources[0].sourceId;
+      assert.deepEqual(bound.record.derivation.sources.map(s => s.entryId), [sourceId]);
+    }
+    const next = await x.attach(reopened, { ...executionLoaders, installedObserverWorkers: runner.worker }); access = next.access;
+    const before = await readFile(databasePath);
+    assert.deepEqual(await access.publishInstalledObserver!(next.scope), { status: "no_work", reason: "end" });
+    assert.equal(commits, 1); assert.deepEqual(await readFile(databasePath), before);
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+test("installed publication resumes fragments separately from final whole-event completion", async () => {
+  const x = await fixture(true, 1, true, true); let access: SessionAccess | undefined;
+  const runner = installedWorker(x);
+  try {
+    delete (x.events[0] as { timestamp?: number }).timestamp;
+    x.events[0].message.content = "synthetic fragment payload ".repeat(4000);
+    let hydrated = 0, calls = 0;
+    const runtime: RuntimeStore = { ...x.store, async readHistoricalEntriesBound(r) { hydrated++; return x.store.readHistoricalEntriesBound(r); },
+      async commitInstalledHistoricalObserverFragment(r) { calls++; return x.store.commitInstalledHistoricalObserverFragment(r); } };
+    const a = await x.attach(runtime, { ...executionLoaders, installedObserverWorkers: runner.worker }); access = a.access;
+    await access.intakeHistory!(a.scope);
+    const first = await access.publishInstalledObserver!(a.scope); assert.equal(first.status, "saved", JSON.stringify(first)); if (!("progress" in first)) assert.fail();
+    assert.equal(first.progress.cursor.stage, "observer"); if (first.progress.cursor.stage !== "observer") assert.fail();
+    assert.equal(first.progress.cursor.nextOrdinal, "0"); assert.equal(first.progress.cursor.fragment?.nextFragment, "1");
+    const databasePath = access.identity.databasePath;
+    await access.dispose();
+    const next = await x.attach(runtime, { ...executionLoaders, installedObserverWorkers: runner.worker }); access = next.access;
+    const resumed = await access.prepareHistoricalObserver!(next.scope); assert.equal(resumed.kind, "fragment"); if (resumed.kind !== "fragment") assert.fail();
+    assert.equal(resumed.input.fragmentIndex, "1");
+    const count = resumed.input.plan.fragments.length;
+    for (let i = 1; i < count; i++) {
+      const result = await access.publishInstalledObserver!(next.scope); assert.equal(result.status, "saved", JSON.stringify(result)); if (!("progress" in result)) assert.fail();
+      assert.deepEqual(result.progress.cursor, i + 1 === count ? { stage: "observer", nextOrdinal: "1", fragment: null }
+        : { stage: "observer", nextOrdinal: "0", fragment: { manifestDigest: resumed.input.plan.manifestDigest, nextFragment: String(i + 1) } });
+    }
+    assert.equal(calls, count); assert.equal(hydrated, count + 1, "one body hydration per unit, plus explicit read-only resume witness");
+    assert.equal(runner.calls.length, count);
+    assert.deepEqual(await access.publishInstalledObserver!(next.scope), { status: "no_work", reason: "end" });
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const expected = ok(await reopened.readMemoryOwnerBinding({ databasePath, scope: next.scope }));
+    const progress = ok(await reopened.readInstalledHistoricalObserverProgress({ databasePath, scope: resumed.input.descriptor.scope, descriptor: resumed.input.descriptor, expected }));
+    assert.equal(progress.revision, String(count)); assert.deepEqual(progress.cursor, { stage: "observer", nextOrdinal: "1", fragment: null });
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+for (const mode of ["before", "frontier", "lost", "malformed", "stale", "dispose"] as const) test(`installed publication ${mode}: no pre-issue advancement or post-issue replay`, async () => {
+  const x = await fixture(true, 2, true, true), entered = gate(), release = gate();
+  const beforeIssue = mode === "before" || mode === "frontier";
+  let access: SessionAccess | undefined, calls = 0, draftReturned = false;
+  const runner = installedWorker(x, { afterRun() { if (mode === "before") x.f.setSession("replacement"); } });
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    const runtime: RuntimeStore = { ...x.store, async readHistoricalSourceHeaders(r) {
+      const reply = await x.store.readHistoricalSourceHeaders(r);
+      return mode === "frontier" && draftReturned && reply.status === "ok" ? { ...reply, result: { ...reply.result, headers: [] } } : reply;
+    }, async commitInstalledHistoricalObserver(r) {
+      calls++;
+      const result = await x.store.commitInstalledHistoricalObserver(r);
+      if (mode === "lost") throw Error("synthetic lost reply after native commit");
+      if (mode === "malformed" && result.status === "ok") return { ...result, result: { ...result.result, recordIds: [] } };
+      if (mode === "stale") x.f.setSession("replacement");
+      if (mode === "dispose") { entered.release(); await release.promise; }
+      return result;
+    } };
+    const a = await x.attach(runtime, { ...executionLoaders, installedObserverWorkers: { async runInstalledObserver(ticket, options) {
+      const result = await runner.worker.runInstalledObserver(ticket, options); draftReturned = true; return result;
+    } } }); access = a.access;
+    await access.intakeHistory!(a.scope);
+    const databasePath = access.identity.databasePath, expected = ok(await x.store.readMemoryOwnerBinding({ databasePath, scope: a.scope }));
+    const association = ok(await x.store.readBackfillImport({ databasePath, scope: a.scope, expected })); assert.ok(association);
+    const before = await readFile(databasePath), pending = access.publishInstalledObserver!(a.scope);
+    if (mode === "dispose") {
+      await entered.promise;
+      let joined = false; const disposing = access.dispose().then(() => { joined = true; });
+      await Promise.resolve(); assert.equal(joined, false, "session disposal must join the issued native call");
+      release.release(); assert.deepEqual(await pending, { status: "unconfirmed" }); await disposing;
+    } else assert.deepEqual(await pending, { status: beforeIssue ? "refused" : "unconfirmed" });
+    assert.equal(calls, beforeIssue ? 0 : 1); assert.equal(runner.calls.length, 1);
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const progress = ok(await reopened.readInstalledHistoricalObserverProgress({ databasePath, scope: association.storage.descriptor.scope, descriptor: association.storage.descriptor, expected }));
+    assert.equal(progress.revision, beforeIssue ? "0" : "1");
+    if (beforeIssue) assert.deepEqual(await readFile(databasePath), before);
+    else assert.equal(progress.lastResult?.recordIds.length, 1);
+  } finally { release.release(); await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });

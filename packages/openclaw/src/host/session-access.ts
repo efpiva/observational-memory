@@ -45,6 +45,8 @@ import { intakeSessionHistory } from "./session-history-intake.ts";
 import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
 import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
 import { prepareSessionInstalledObserver } from "./installed-observer-execution.ts";
+import { runSessionInstalledObserverPublication } from "../workers.ts";
+import type { createNativeStageWorkers, InstalledObserverPublicationResult } from "../workers.ts";
 import { prepareSessionHistoricalObserver } from "./session-history-observer.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
 import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
@@ -107,6 +109,8 @@ export interface SessionAccess {
   prepareHistoricalObserver?(scope: RuntimeScope): Promise<SessionHistoricalObserverResult>;
   /** Trusted background-only exact disclosure pair. No activation or progress writes. */
   prepareInstalledObserverExecution?(scope: RuntimeScope): ReturnType<typeof prepareSessionInstalledObserver>;
+  /** Trusted one-unit background publication. Bounded status, no draft resubmission. */
+  publishInstalledObserver?(scope: RuntimeScope): Promise<InstalledObserverPublicationResult>;
   /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
   prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
   /** Foreground-only metadata grant. No body read, stage or store capability. */
@@ -131,6 +135,8 @@ export interface SessionAccessOptions {
   loadHistoricalObserverPreparation?(): Promise<ObserverPreparationBinding>;
   /** Trusted packaged candidate constructor. Not an operator/model permission seam. */
   loadInstalledObserverCandidate?(): Promise<Pick<NativeBinding, "prepareInstalledObserverCandidate">>;
+  /** Trusted construction-time worker owner, never caller-selected per wake. */
+  installedObserverWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledObserver">;
   /** Actor-only live native authority. Background stages intentionally omit it. */
   assertActorInvocationCurrent?: () => void;
   /** Projection-only live callback authority. Mutually exclusive with actor mode. */
@@ -164,6 +170,7 @@ export async function createSessionAccess(activation: SessionActivation, options
   const active = Object.freeze({ agentId: id(raw.agentId), sessionKey: id(raw.sessionKey), sessionId: id(raw.sessionId),
     ...(raw.storePath === undefined ? {} : { storePath: text(raw.storePath, 4096) }) });
   const { host } = options;
+  const installedWorker = options.installedObserverWorkers && Object.freeze({ runInstalledObserver: options.installedObserverWorkers.runInstalledObserver.bind(options.installedObserverWorkers) });
   const controller = new AbortController(), invalidators = new Set<() => void>(), boundaries = new Set<PolicyBoundary>();
   const pending = new Set<Promise<unknown>>();
   let closed = false;
@@ -943,6 +950,14 @@ export async function createSessionAccess(activation: SessionActivation, options
           }));
         },
         ...(options.loadHistoricalObserverPreparation && options.loadOwnerMemorySelection && options.loadInstalledObserverCandidate ? {
+          ...(installedWorker ? { publishInstalledObserver(value: RuntimeScope) {
+            const scope = historyScope(value);
+            return supervise(() => runSessionInstalledObserverPublication({ scope, identity, store, revision: env.revision,
+              config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+              batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+              current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
+              loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }, installedWorker));
+          } } : {}),
           prepareInstalledObserverExecution(value: RuntimeScope) {
             const scope = historyScope(value);
             return supervise(() => prepareSessionInstalledObserver({ scope, identity, store, revision: env.revision,

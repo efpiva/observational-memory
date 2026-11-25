@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { observeOperation } from "./telemetry.ts";
 import type { TelemetryObserver } from "./telemetry.ts";
-import type { InputManifest, PolicyBoundary, PolicyScope } from "@efpiva/observational-memory/policy/types";
+import type { Admission, InputManifest, PolicyBoundary, PolicyScope } from "@efpiva/observational-memory/policy/types";
 import { policyScope, scope } from "@efpiva/observational-memory/recording-wire";
-import type { EvidenceTimestamp } from "@efpiva/observational-memory/recording-wire";
+import type { EvidenceTimestamp, RecorderDraft } from "@efpiva/observational-memory/recording-wire";
 import type { MemoryRecord, RuntimeResult, RuntimeScope } from "@efpiva/observational-memory/runtime-store";
 import type { ServiceDriveContext } from "./service.ts";
 import type { CandidateInventory, StageCandidateRequest } from "@efpiva/observational-memory/stage-candidate";
@@ -34,6 +34,13 @@ export function live(signal: AbortSignal): void { if (signal.aborted) refuse("OM
 function sharedTime(times: readonly EvidenceTimestamp[]): EvidenceTimestamp {
   const first = times[0];
   return first?.kind === "unix_millis" && times.every(t => t.kind === "unix_millis" && t.value === first.value) ? first : unknownTime;
+}
+/** Shared draft conversion. Admission stays operation-owned, with no inferred label. */
+export function admittedStageRecord(record: RecorderDraft, admitted: Admission, derivation: MemoryRecord["derivation"], times: readonly EvidenceTimestamp[]): MemoryRecord {
+  return { id: randomUUID(), text: record.text, derivation, metadata: {
+    sourceTime: sharedTime(times), eventTime: unknownTime, importance: record.importance,
+    proposedClassification: admitted.proposed, admittedClassification: admitted.admitted, policyRevision: null, explanation: null,
+  } };
 }
 /** Match stage-candidate.ts's exact role order and property spelling, including scope conversion. */
 function inventory(request: StageCandidateRequest): readonly CandidateInventory[] {
@@ -88,10 +95,7 @@ export async function publishStage<T>(options: {
           derivation = { kind: "reflection", observationIds: record.observations.map(o => o.id) };
           times = record.observations.map(o => request.observations.find(v => v.id === o.id)?.sourceTime ?? unknownTime);
         } else return workerRefused("incompatible_derivation");
-        records.push({ id: randomUUID(), text: record.text, derivation, metadata: {
-          sourceTime: sharedTime(times), eventTime: unknownTime, importance: record.importance,
-          proposedClassification: admitted.value.proposed, admittedClassification: admitted.value.admitted, policyRevision: null, explanation: null,
-        } });
+        records.push(admittedStageRecord(record, admitted.value, derivation, times));
       }
       const storage = await policy.resolveStorage();
       if (storage.status !== "allowed" || storage.value.mode !== "local_database" || storage.value.databasePath !== context.binding.identity.databasePath) refuse("OM_STAGE_POLICY_REFUSED");

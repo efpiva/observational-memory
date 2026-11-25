@@ -1,6 +1,6 @@
 import { scopeKeys } from "@efpiva/observational-memory/admission-wire";
 import { backfillBoundary, captureRuntimeRequest, memoryOwnerBinding, validateRuntimeReply } from "@efpiva/observational-memory/runtime-store-wire";
-import type { BackfillImportBinding, HistoricalEntryPage, HistoricalStageProgress, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
+import type { BackfillImportBinding, HistoricalEntryPage, HistoricalStageProgress, MemoryOwnerBinding, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { Placement, StorageIdentity } from "./storage-identity.ts";
 import { assertInstalledHistorySetup, createSessionHistoryPolicy, historyHash } from "./session-history-policy.ts";
 import { prepareInstalledHistoricalObserverUnit } from "./historical-observer-unit.ts";
@@ -22,7 +22,9 @@ export async function prepareSessionHistoricalObserver(input: PreparationInput):
 }
 /** Internal prepared proof. Renewal is metadata-only and never rehydrates bodies. */
 export async function prepareSessionHistoricalObserverAuthority(input: PreparationInput): Promise<{
-  readonly unit: SessionHistoricalObserverResult; readonly sourceAuthorityDigest?: string; readonly renew: () => Promise<void>;
+  readonly unit: SessionHistoricalObserverResult; readonly sourceAuthorityDigest?: string; readonly expected?: MemoryOwnerBinding;
+  readonly integrityManifest?: import("@efpiva/observational-memory/policy/types").InputManifest;
+  readonly renew: () => Promise<void>;
 }> {
   const empty = (unit: SessionHistoricalObserverResult) => Object.freeze({ unit, renew: async () => { input.live(); refuse(); } });
   const { scope, identity, store } = input, databasePath = identity.databasePath;
@@ -113,14 +115,19 @@ export async function prepareSessionHistoricalObserverAuthority(input: Preparati
     startOrdinal: cursor.nextOrdinal, endOrdinal: bodies.nextOrdinal, entries: bodies.entries, limit, maxBytes }, progress, savedPlan,
     cutoffUnixMillis: boundary.setup.lookbackCutoffMs, batchMaxTokens: input.batchMaxTokens, bound: historicalPolicy.scope });
   await renew(); input.live();
-  if (result.kind !== "whole" && result.kind !== "fragment") return empty(result);
-  const selectedCount = result.kind === "whole" ? result.input.entries.length : 1;
+  if (result.kind !== "whole" && result.kind !== "fragment" && result.kind !== "exclusions_only") return empty(result);
+  const selectedCount = result.kind === "fragment" ? 1 : result.input.entries.length;
   const selectedHeaders = page.headers.slice(0, selectedCount);
   const selectedArgs = Object.freeze({ ...headerArgs, limit: selectedCount });
   const sourceAuthorityDigest = historyHash("om-installed-historical-observer-authority-v1", { association, owner, progress, headers: selectedHeaders,
-    selected: result.kind === "whole" ? { kind: result.kind, startOrdinal: result.input.startOrdinal, endOrdinal: result.input.endOrdinal, dispositions: result.dispositions }
+    selected: result.kind !== "fragment" ? { kind: result.kind, startOrdinal: result.input.startOrdinal, endOrdinal: result.input.endOrdinal, dispositions: result.dispositions }
       : { kind: result.kind, parent: result.input.entry.source, plan: result.input.plan.manifestDigest, fragmentIndex: result.input.fragmentIndex, source: result.sources[0].source } });
-  return Object.freeze({ unit: result, sourceAuthorityDigest, async renew() {
+  // Native commit rehydrates these integrity containers, including excluded whole
+  // entries and the fragment parent. They are not worker citations or disclosure.
+  const integrityManifest = Object.freeze([...historicalPolicy.manifest("om-installed-historical-commit-container-v1", { association, owner, progress }),
+    ...selectedHeaders.map(header => Object.freeze({ kind: "read" as const, id: header.source.entryId, scope: historicalPolicy.scope,
+      contentDigest: header.source.contentDigest, classification: Object.freeze({ kind: "not_configured" as const }) }))]);
+  return Object.freeze({ unit: result, sourceAuthorityDigest, expected: owner, integrityManifest, async renew() {
     // The caller refreshes managed session/store/config once for this combined
     // guard. These are bounded native integrity/frontier proofs, not body reads.
     input.live();

@@ -46,10 +46,11 @@ export function createResponsesEvidence(identity: { agentId: string; runId: stri
   });
 }
 /** Consumers independently bind the receipt to their prepared-input identity and route. */
-export function verifyResponsesReceipt(value: unknown, prepared: PreparedInputReceipt): boolean {
+export function verifyResponsesReceipt(value: unknown, prepared: PreparedInputReceipt,
+  profile: PreparedInputReceipt["profile"] = "openclaw-2026.11.5-llm-input-v1"): boolean {
   try {
     const r = plainData(value, ["version", "profile", "correspondence", "agentId", "runId", "requestedSessionId", "sessionKey", "provider", "model", "contextTokenBudget", "calls", "evidenceDigest"]);
-    return prepared.version === 1 && prepared.profile === "openclaw-2026.11.5-llm-input-v1"
+    return prepared.version === 1 && prepared.profile === profile
       && r.version === 1 && r.profile === RESPONSES_PROFILE && r.correspondence === "retrospective-model-events"
       && ["agentId", "runId", "requestedSessionId", "sessionKey", "provider", "model"].every(k => text(r[k], 1024) === (prepared as any)[k])
       && typeof r.contextTokenBudget === "number" && Number.isSafeInteger(r.contextTokenBudget) && r.contextTokenBudget > 0 && r.contextTokenBudget === prepared.budget.contextTokenBudget
