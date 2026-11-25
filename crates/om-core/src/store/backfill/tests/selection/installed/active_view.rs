@@ -1,6 +1,7 @@
 //! Real installed stage publications plus explicitly seeded membership READER tests.
 use super::*;
 use crate::{membership::*, memory_render::*};
+mod pressure;
 
 fn snapshot(f: &Fixture, window: MemoryWindowId, cut: Option<u64>) -> OwnerActiveMemorySnapshot {
     f.historical
@@ -193,6 +194,8 @@ fn owner_active_view_real_stages_keep_source_order_inheritance_and_common_render
         vec!["history"]
     );
     let input = captured(&f.historical, all.clone());
+    pressure::empty_witness(&input);
+    pressure::typed_union_witness(&input);
     let rendered = render_owner_current_memory(&input).unwrap();
     assert_eq!(
         rendered.selected_ids,
@@ -483,6 +486,8 @@ fn owner_active_view_partial_fragment_visible_without_reflector_eligibility() {
     let before = snapshot(&f, MemoryWindowId::INITIAL, None);
     assert_eq!(ids(&before), vec!["prefix", "partial"]);
     assert_eq!(before.active[1].bounds.end.fragment, Some(0));
+    pressure::empty_witness(&captured(&f.historical, before.clone()));
+    pressure::typed_union_witness(&captured(&f.historical, before.clone()));
     let blocked = f
         .historical
         .prepare_owner_reflector(&f.expected, 64, MAX_REFLECTOR_INPUT_BYTES)

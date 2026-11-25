@@ -1,6 +1,10 @@
 //! Hypothetical pressure only. Supplied support is not the historical replacement
 //! graph, an examination witness, policy acceptance, freshness or publication authority.
 use super::*;
+mod plan;
+use plan::*;
+mod owner;
+pub use owner::*;
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct MemoryPressureSummary {
@@ -11,8 +15,8 @@ pub struct MemoryPressureSummary {
     pub selected_ids: Vec<String>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct MaintenancePressureComparison {
-    pub identity: CapturedMemoryIdentity,
+pub struct MaintenancePressureComparison<I = CapturedMemoryIdentity> {
+    pub identity: I,
     pub proposal_digest: String,
     pub target_tokens: u64,
     pub renderer_version: &'static str,
@@ -55,8 +59,8 @@ fn validate_membership(s: &ActiveMemorySnapshot, m: &RecordMembership) -> Result
 // Private size-only envelope matches the existing full renderer's encoded cost.
 // This is still bound to the baseline, not a fabricated successor current view.
 #[derive(Serialize)]
-struct PressureEnvelope<'a> {
-    identity: &'a CapturedMemoryIdentity,
+struct PressureEnvelope<'a, I> {
+    identity: &'a I,
     renderer_version: &'static str,
     estimator_version: &'static str,
     text: &'a str,
@@ -67,11 +71,19 @@ fn summarize(
     rows: Vec<DisplayRow<'_>>,
     identity: &CapturedMemoryIdentity,
 ) -> Result<MemoryPressureSummary> {
-    let (text, summary) = render_rows(rows)?;
+    summarize_in(rows, identity, MEMORY_RENDERER_VERSION, PREAMBLE)
+}
+fn summarize_in<B: RenderBounds, I: Serialize>(
+    rows: Vec<DisplayRow<'_, B>>,
+    identity: &I,
+    renderer_version: &'static str,
+    preamble: &str,
+) -> Result<MemoryPressureSummary> {
+    let (text, summary) = render_rows_in(rows, preamble)?;
     bounded(
         &PressureEnvelope {
             identity,
-            renderer_version: MEMORY_RENDERER_VERSION,
+            renderer_version,
             estimator_version: MEMORY_ESTIMATOR_VERSION,
             text: &text,
             summary: &summary,
@@ -166,75 +178,39 @@ pub fn compare_maintenance(
         known.insert(id, (p, b));
         inventory.insert(id, (m, b));
     }
-    let mut added = BTreeSet::new();
-    let mut used = BTreeSet::new();
-    let mut bounds = Vec::with_capacity(proposal.additions.len());
-    for r in &proposal.additions {
-        if known.contains_key(r.id.as_str()) || !added.insert(r.id.as_str()) {
-            return Err(MemoryRenderError::InvalidInput);
-        }
-        let (parents, _) = memory_parents(&r.derivation).ok_or(MemoryRenderError::InvalidInput)?;
-        let mut start = None;
-        let mut end = None;
-        for id in parents {
-            let (m, _) = inventory
-                .get(id.as_str())
-                .ok_or(MemoryRenderError::InvalidInput)?;
-            used.insert(id.as_str());
-            start = Some(start.map_or(m.record.bounds.start, |s: SourcePosition| {
-                s.min(m.record.bounds.start)
-            }));
-            end = Some(end.map_or(m.record.bounds.end, |e: SourcePosition| {
-                e.max(m.record.bounds.end)
-            }));
-        }
-        bounds.push(SourceBounds {
-            start: start.ok_or(MemoryRenderError::InvalidInput)?,
-            end: end.ok_or(MemoryRenderError::InvalidInput)?,
-        });
-    }
-    let mut removed = BTreeSet::new();
-    let mut restored = Vec::new();
-    for ch in &proposal.changes {
-        let (m, b) = inventory
-            .get(ch.record_id.as_str())
-            .ok_or(MemoryRenderError::InvalidInput)?;
-        used.insert(ch.record_id.as_str());
-        match &ch.action {
-            MembershipAction::Remove { replacements, .. } => {
-                if m.state != MembershipState::Active {
-                    return Err(MemoryRenderError::InvalidInput);
-                }
-                removed.insert(ch.record_id.as_str());
-                // Presence/kind only. Complete replacement chains and removal
-                // eligibility are intentionally left to unchanged publication.
-                for id in replacements {
-                    if !added.contains(id.as_str()) {
-                        if !inventory.contains_key(id.as_str()) {
-                            return Err(MemoryRenderError::InvalidInput);
-                        }
-                        used.insert(id.as_str());
-                    }
-                }
-            }
-            MembershipAction::Restore { .. } => {
-                if !matches!(
-                    m.state,
-                    MembershipState::Removed | MembershipState::ArchivedByReset
-                ) {
-                    return Err(MemoryRenderError::InvalidInput);
-                }
-                restored.push(DisplayRow::from((&m.record, *b)));
-            }
-        }
-    }
-    if used.len() != inventory.len() {
-        return Err(MemoryRenderError::InvalidInput);
-    }
-    let count = current.len() - removed.len() + restored.len() + proposal.additions.len();
-    if count > MAX_ACTIVE_RECORDS {
-        return Err(MemoryRenderError::LimitExceeded);
-    }
+    let support = inventory
+        .iter()
+        .map(|(&id, (m, b))| {
+            (
+                id,
+                PressureMember {
+                    state: &m.state,
+                    row: DisplayRow::from((&m.record, *b)),
+                },
+            )
+        })
+        .collect();
+    let plan = plan_changes(
+        &known.keys().copied().collect(),
+        &support,
+        &proposal.additions,
+        &proposal.changes,
+        |bounds| SourceBounds {
+            start: bounds.iter().map(|b| b.start).min().unwrap(),
+            end: bounds.iter().map(|b| b.end).max().unwrap(),
+        },
+    )?;
+    let ChangePlan {
+        bounds,
+        removed,
+        restored,
+    } = plan;
+    let count = checked_count(
+        current.len(),
+        removed.len(),
+        restored.len(),
+        proposal.additions.len(),
+    )?;
     let before = summarize(
         current.iter().copied().map(DisplayRow::from).collect(),
         &identity,
