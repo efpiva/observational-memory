@@ -69,6 +69,75 @@ async function fixture(live = false, fragmented = false, invented?: readonly Rec
   return { dir, databasePath, store, scoped, scope, owned, expected, capture, described, historicalOwned, historyInput, ready, page, clean() { rmSync(dir, { recursive: true, force: true }); } };
 }
 
+// Staged source witness: run only against the parent's final matched addon,
+// after the owner-index and worker-pair capability gate is advanced together.
+test("actual addon: owner vector index binds mixed-source fixed cuts without moving source progress", async () => {
+  const f = await fixture();
+  try {
+    const historical = await f.historyInput("0", 3);
+    ok(await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned, batchId: "index-history", input: historical,
+      dispositions: [{ ordinal: "0", disposition: { kind: "excluded", reason: "before_lookback" } }, { ordinal: "1", disposition: { kind: "examined" } }, { ordinal: "2", disposition: { kind: "excluded", reason: "generated_summary" } }],
+      records: [record("index-history", { kind: "observation", sources: [historical.entries[1].source] })] }));
+    ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "index-history-examined", input: await f.page(), records: [] }));
+    const accepted = await f.ready();
+    ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: "index-live", input: accepted,
+      records: [record("index-live", { kind: "observation", sources: [accepted.messages[0].binding.source] })] }));
+    const lookup = { ...f.historicalOwned, after: null, upperRevision: null, limit: 1, maxBytes };
+    const first = ok(await f.store.readOwnerRecordHeaders(lookup));
+    assert.deepEqual(first.binding, f.expected); assert.equal(first.hasMore, true);
+    assert.equal(first.headers[0].id, "index-history");
+    // New suffix growth does not alter a captured prefix's finite cut, and a
+    // stateless exact-header anchor may continue through a fresh runtime handle.
+    ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "index-suffix", input: await f.page(),
+      records: [record("index-suffix", { kind: "reflection", observationIds: ["index-live"] })] }));
+    const reopened = loadNativeBinding(addon).runtimeStore;
+    const rest = ok(await reopened.readOwnerRecordHeaders({ ...lookup, after: first.headers[0], upperRevision: first.upperRevision }));
+    assert.equal(rest.upperRevision, first.upperRevision); assert.equal(rest.hasMore, false);
+    assert.deepEqual(rest.headers.map(h => h.id), ["index-live"]);
+    const headers = [...first.headers, ...rest.headers];
+    assert.equal(headers[0].lineage[0].kind, "terminal"); assert.equal(headers[1].lineage[0].kind, "terminal");
+    if (headers[0].lineage[0].kind !== "terminal" || headers[1].lineage[0].kind !== "terminal") assert.fail();
+    assert.equal(headers[0].lineage[0].reference.scope.nativeGeneration, null);
+    assert.equal(headers[1].lineage[0].reference.scope.nativeGeneration, "generation");
+    assert.deepEqual(headers[0].owner, headers[1].owner); assert.equal("nativeGeneration" in headers[0].owner, false);
+    const state = () => Promise.all([f.store.readCheckpoint(f.scoped), f.store.readCheckpoint({ ...f.scoped, scope: f.described!.scope }), f.store.readInstalledHistoricalObserverProgress(f.described!), f.store.readInstalledObserverProgress(f.owned), f.store.readOwnerReflectorProgress(f.owned)]);
+    const before = await state();
+    const snapshotRequest = { ...f.scoped, owner: f.expected.owner, window: f.expected.activeWindow, upperRevision: null };
+    const snapshot = ok(await f.store.readOwnerActiveMemorySnapshot(snapshotRequest));
+    const space = { formatVersion: 1 as const, protocol: "openai-compatible" as const, provider: "synthetic", model: "test", profileVersion: "test", dimensions: 2, endpointDigest: `om-embedding-endpoint-v1-sha256:${"a".repeat(64)}`, textRecipe: "raw-text-json-string-v1" as const };
+    const inputDigest = `om-embedding-input-v1-sha256:${"b".repeat(64)}`;
+    const items = headers.map(header => ({ header, inputDigest, values: [1, 0] }));
+    const written = ok(await reopened.putOwnerVectors({ ...f.owned, space, items }));
+    assert.deepEqual(written.binding, f.expected); assert.equal(written.inserted, 2); assert.equal(written.existing, 0);
+    assert.equal(written.revision, (BigInt(snapshot.cut) + 1n).toString());
+    const request = { ...f.historicalOwned, space, candidateHeaders: headers, upperRevision: first.upperRevision, maxBytes };
+    const missing = ok(await reopened.readOwnerVectorMetadata(request));
+    assert.ok(missing.entries.every(e => e.metadata === null));
+    const oldRank = ok(await reopened.rankOwnerVectors({ ...request, queryValues: [1, 0], limit: 2 }));
+    assert.deepEqual(oldRank.hits, []); assert.deepEqual(oldRank.missingIds, headers.map(h => h.id));
+    const present = ok(await reopened.readOwnerVectorMetadata({ ...request, upperRevision: written.revision }));
+    assert.ok(present.entries.every(e => e.metadata !== null));
+    const ranked = ok(await reopened.rankOwnerVectors({ ...request, candidateHeaders: [...headers].reverse(), upperRevision: written.revision, queryValues: [1, 0], limit: 2 }));
+    assert.deepEqual(ranked.hits.map(h => h.header.id), headers.map(h => h.id));
+    assert.ok(ranked.hits.every(h => h.score === 1)); assert.deepEqual(ranked.missingIds, []);
+    assert.ok(!JSON.stringify(ranked).includes('"values"'));
+    assert.deepEqual(ok(await reopened.putOwnerVectors({ ...f.owned, space, items: items.map(i => ({ ...i, values: [0, 1] })) })), { ...written, inserted: 0, existing: 2 });
+    assert.deepEqual(await reopened.putOwnerVectors({ ...f.owned, space, items: [{ ...items[0], inputDigest: `om-embedding-input-v1-sha256:${"c".repeat(64)}` }] }), { wireVersion: 3, status: "error", code: "VECTOR_BINDING_CONFLICT" });
+    assert.deepEqual(await reopened.putOwnerVectors({ ...f.historicalOwned, space, items }), { wireVersion: 3, status: "error", code: "READ_BINDING_MISMATCH" });
+    const stale = { ...f.expected, activeWindow: "2" };
+    assert.deepEqual(await reopened.readOwnerVectorMetadata({ ...request, expected: stale }), { wireVersion: 3, status: "error", code: "READ_BINDING_MISMATCH" });
+    assert.deepEqual(await reopened.putOwnerVectors({ ...f.owned, expected: stale, space, items }), { wireVersion: 3, status: "error", code: "READ_BINDING_MISMATCH" });
+    // Native bypass independently refuses a foreign expected owner, rather than
+    // relying on the facade's lexical owner/source association checks.
+    const foreign = { ...f.expected, owner: { ...f.expected.owner, sessionId: "foreign" } };
+    assert.equal(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 3, databasePath: f.databasePath,
+      command: { operation: "read_owner_record_headers", scope: f.scope, expected: foreign, after: null, upperRevision: null, limit: 1, maxBytes } }))).code, "READ_BINDING_MISMATCH");
+    assert.deepEqual(await state(), before);
+    const after = ok(await f.store.readOwnerActiveMemorySnapshot(snapshotRequest));
+    assert.equal(after.cut, written.revision); assert.equal(after.viewVersion, snapshot.viewVersion); assert.deepEqual(after.active, snapshot.active);
+  } finally { f.clean(); }
+});
+
 test("ordered delivery: exact metadata selection and bound hydration share both startup modes", async () => {
   for (const live of [false, true]) {
     const f = await fixture(live, false, undefined, true);

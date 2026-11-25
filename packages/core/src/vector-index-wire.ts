@@ -12,19 +12,22 @@ export interface VectorSpace {
   readonly textRecipe: "raw-text-json-string-v1";
 }
 export interface RecordHeadersRequest extends ScopedStoreRequest { after: RecordHeader | null; upperRevision: string | null; limit: number; maxBytes: number }
-export interface RecordHeaderPage { readonly upperRevision: string; readonly headers: readonly RecordHeader[]; readonly hasMore: boolean }
+export interface RecordHeaderPage<H = RecordHeader> { readonly upperRevision: string; readonly headers: readonly H[]; readonly hasMore: boolean }
 export interface VectorMetadataRequest extends ScopedStoreRequest { space: VectorSpace; candidateHeaders: readonly RecordHeader[]; upperRevision: string | null; maxBytes: number }
 export interface VectorMetadata { readonly payloadDigest: string; readonly inputDigest: string; readonly byteDigest: string; readonly createdRevision: string }
 export interface VectorMetadataPage { readonly upperRevision: string; readonly entries: readonly { readonly recordId: string; readonly metadata: VectorMetadata | null }[] }
-export interface VectorInput { readonly header: RecordHeader; readonly inputDigest: string; readonly values: readonly number[] }
+export interface VectorInput<H = RecordHeader> { readonly header: H; readonly inputDigest: string; readonly values: readonly number[] }
 export interface PutVectorsRequest extends ScopedStoreRequest { space: VectorSpace; items: readonly VectorInput[] }
 export interface VectorPutOutcome { readonly revision: string; readonly inserted: number; readonly existing: number }
 export interface RankVectorsRequest extends ScopedStoreRequest { space: VectorSpace; queryValues: readonly number[]; candidateHeaders: readonly RecordHeader[]; upperRevision: string; limit: number; maxBytes: number }
-export interface RankedVector { readonly header: RecordHeader; readonly score: number }
-export interface VectorRanking { readonly upperRevision: string; readonly hits: readonly RankedVector[]; readonly missingIds: readonly string[] }
+export interface RankedVector<H = RecordHeader> { readonly header: H; readonly score: number }
+export interface VectorRanking<H = RecordHeader> { readonly upperRevision: string; readonly hits: readonly RankedVector<H>[]; readonly missingIds: readonly string[] }
 export const VECTOR_OPERATIONS = ["read_record_headers", "read_vector_metadata", "put_vectors", "rank_vectors"] as const;
 export type VectorOperation = typeof VECTOR_OPERATIONS[number];
-export type VectorReply = RecordHeaderPage | VectorMetadataPage | VectorPutOutcome | VectorRanking;
+export type IndexReply<H> = RecordHeaderPage<H> | VectorMetadataPage | VectorPutOutcome | VectorRanking<H>;
+export type VectorReply = IndexReply<RecordHeader>;
+/** Shared immutable vector coordinates, not source or owner authority. */
+export type IndexHeader = Pick<RecordHeader, "id" | "createdRevision" | "appendOrdinal" | "payloadDigest">;
 type Data = Record<string, unknown>;
 const I64 = "9223372036854775807", INPUT_BYTES = 8 * 1024 * 1024, OUTPUT_BYTES = 2 * 1024 * 1024;
 function revision(v: unknown): string { return counter(v, I64); }
@@ -39,9 +42,9 @@ function digest(v: unknown, domain: string): string {
 function bytes(v: unknown): number { return Buffer.byteLength(JSON.stringify(v)); }
 function same(a: unknown, b: unknown): boolean { return JSON.stringify(a) === JSON.stringify(b); }
 function compare(a: string, b: string): number { return BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0; }
-function coordinate(a: RecordHeader, b: RecordHeader): number { return compare(a.createdRevision, b.createdRevision) || compare(a.appendOrdinal, b.appendOrdinal); }
-function order(a: RecordHeader, b: RecordHeader): number { return coordinate(a, b) || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)); }
-function atCut(h: RecordHeader, cut: string): void { if (compare(h.createdRevision, cut) > 0) invalid(); }
+function coordinate(a: IndexHeader, b: IndexHeader): number { return compare(a.createdRevision, b.createdRevision) || compare(a.appendOrdinal, b.appendOrdinal); }
+function order(a: IndexHeader, b: IndexHeader): number { return coordinate(a, b) || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)); }
+function atCut(h: IndexHeader, cut: string): void { if (compare(h.createdRevision, cut) > 0) invalid(); }
 function space(input: unknown): VectorSpace {
   const s = plainData(input, ["formatVersion", "protocol", "provider", "model", "profileVersion", "dimensions", "endpointDigest", "textRecipe"]);
   if (s.formatVersion !== 1 || s.protocol !== "openai-compatible" || s.textRecipe !== "raw-text-json-string-v1") invalid();
@@ -54,8 +57,8 @@ function values(input: unknown, dimensions: number): readonly number[] {
   if (v.length !== dimensions || !v.every(n => typeof n === "number" && Number.isFinite(n)) || !v.some(n => n !== 0)) invalid();
   return Object.freeze(v as number[]);
 }
-function headers(input: unknown, scope: RuntimeScope): readonly RecordHeader[] {
-  const h = array(input, 128).map(h => recordHeader(h, scope));
+function headers<H extends IndexHeader>(input: unknown, header: (v: unknown) => H): readonly H[] {
+  const h = array(input, 128).map(header);
   if (h.length === 0 || new Set(h.map(h => h.id)).size !== h.length) invalid();
   return Object.freeze(h);
 }
@@ -68,8 +71,11 @@ export function vectorRequestFields(operation: VectorOperation): string[] {
   }
 }
 export function captureVectorCommand(operation: VectorOperation, input: Data, scope: RuntimeScope): Data {
+  return captureIndexCommand(operation, input, v => recordHeader(v, scope));
+}
+export function captureIndexCommand<H extends IndexHeader>(operation: VectorOperation, input: Data, header: (v: unknown) => H): Data {
   if (operation === "read_record_headers") {
-    const after = input.after === null ? null : recordHeader(input.after, scope);
+    const after = input.after === null ? null : header(input.after);
     const upperRevision = input.upperRevision === null ? null : revision(input.upperRevision);
     if (after !== null) { if (upperRevision === null) invalid(); atCut(after, upperRevision); }
     return { after, upperRevision, limit: bounded(input.limit, 64), maxBytes: bounded(input.maxBytes, OUTPUT_BYTES) };
@@ -79,12 +85,12 @@ export function captureVectorCommand(operation: VectorOperation, input: Data, sc
   if (operation === "put_vectors") {
     const items = array(input.items, 16).map(item => {
       const i = plainData(item, ["header", "inputDigest", "values"]);
-      return Object.freeze({ header: recordHeader(i.header, scope), inputDigest: digest(i.inputDigest, "om-embedding-input-v1"), values: values(i.values, s.dimensions) });
+      return Object.freeze({ header: header(i.header), inputDigest: digest(i.inputDigest, "om-embedding-input-v1"), values: values(i.values, s.dimensions) });
     });
     if (items.length === 0 || new Set(items.map(i => i.header.id)).size !== items.length) invalid();
     command = { space: s, items: Object.freeze(items) };
   } else {
-    const h = headers(input.candidateHeaders, scope);
+    const h = headers(input.candidateHeaders, header);
     const upperRevision = input.upperRevision === null && operation === "read_vector_metadata" ? null : revision(input.upperRevision);
     if (upperRevision !== null) for (const header of h) atCut(header, upperRevision);
     command = { space: s, candidateHeaders: h, upperRevision, maxBytes: bounded(input.maxBytes, OUTPUT_BYTES) };
@@ -99,10 +105,13 @@ export function captureVectorCommand(operation: VectorOperation, input: Data, sc
   return command;
 }
 export function validateVectorReply(operation: VectorOperation, input: unknown, c: Data, scope: RuntimeScope): VectorReply {
+  return validateIndexReply(operation, input, c, v => recordHeader(v, scope));
+}
+export function validateIndexReply<H extends IndexHeader>(operation: VectorOperation, input: unknown, c: Data, decodeHeader: (v: unknown) => H): IndexReply<H> {
   if (operation !== "put_vectors" && bytes(input) > (c.maxBytes as number)) invalid();
   if (operation === "put_vectors") {
     const r = plainData(input, ["revision", "inserted", "existing"]), rev = revision(r.revision);
-    const items = c.items as readonly VectorInput[];
+    const items = c.items as readonly VectorInput<H>[];
     const inserted = bounded(r.inserted, items.length, 0), existing = bounded(r.existing, items.length, 0);
     if (inserted + existing !== items.length || items.some(i => compare(rev, i.header.createdRevision) <= 0)) invalid();
     return Object.freeze({ revision: rev, inserted, existing });
@@ -110,8 +119,8 @@ export function validateVectorReply(operation: VectorOperation, input: unknown, 
   if (operation === "read_record_headers") {
     const r = plainData(input, ["upperRevision", "headers", "hasMore"]), upperRevision = revision(r.upperRevision);
     if ((c.upperRevision !== null && upperRevision !== c.upperRevision) || typeof r.hasMore !== "boolean") invalid();
-    const h = array(r.headers, c.limit as number).map(h => recordHeader(h, scope));
-    const ids = new Set<string>(); let previous = c.after as RecordHeader | null;
+    const h = array(r.headers, c.limit as number).map(decodeHeader);
+    const ids = new Set<string>(); let previous = c.after as H | null;
     if (previous !== null) { atCut(previous, upperRevision); ids.add(previous.id); }
     for (const header of h) {
       atCut(header, upperRevision);
@@ -121,7 +130,7 @@ export function validateVectorReply(operation: VectorOperation, input: unknown, 
     if (r.hasMore && (h.length === 0 || h.length !== c.limit)) invalid();
     return Object.freeze({ upperRevision, headers: Object.freeze(h), hasMore: r.hasMore });
   }
-  const h = c.candidateHeaders as readonly RecordHeader[];
+  const h = c.candidateHeaders as readonly H[];
   if (operation === "read_vector_metadata") {
     const r = plainData(input, ["upperRevision", "entries"]), upperRevision = revision(r.upperRevision);
     if (c.upperRevision !== null && upperRevision !== c.upperRevision) invalid();
@@ -146,9 +155,9 @@ export function validateVectorReply(operation: VectorOperation, input: unknown, 
   const candidates = new Map(h.map(header => [header.id, header]));
   const missingIds = array(r.missingIds, 128).map(id), missing = new Set(missingIds);
   if (missing.size !== missingIds.length || !same(h.filter(h => missing.has(h.id)).map(h => h.id), missingIds)) invalid();
-  const seen = new Set<string>(); let previous: RankedVector | undefined;
+  const seen = new Set<string>(); let previous: RankedVector<H> | undefined;
   const hits = array(r.hits, c.limit as number).map(hit => {
-    const v = plainData(hit, ["header", "score"]), header = recordHeader(v.header, scope);
+    const v = plainData(hit, ["header", "score"]), header = decodeHeader(v.header);
     if (!same(header, candidates.get(header.id)) || seen.has(header.id) || missing.has(header.id) || typeof v.score !== "number" || !Number.isFinite(v.score) || v.score < -1 || v.score > 1) invalid();
     atCut(header, upperRevision);
     if (previous && (v.score > previous.score || (v.score === previous.score && order(previous.header, header) >= 0))) invalid();

@@ -18,6 +18,7 @@ export type * from "./membership-store-wire.ts";
 export { maintenanceProposalDigest } from "./membership-store-wire.ts";
 export type * from "./stage-store-wire.ts";
 export type * from "./vector-index-wire.ts";
+export type * from "./owner-vector-wire.ts";
 export type * from "./exact-record-wire.ts";
 export type * from "./exact-source-wire.ts";
 /** Protected persistence only. Callers must supply host authorization and must not
@@ -107,6 +108,10 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     failMaintenance: input => invoke("fail_maintenance", input),
     publishMaintenance: input => invoke("publish_maintenance", input),
     readMaintenanceBatch: input => invoke("read_maintenance_batch", input),
+    readOwnerRecordHeaders: input => invoke("read_owner_record_headers", input),
+    readOwnerVectorMetadata: input => invoke("read_owner_vector_metadata", input),
+    putOwnerVectors: input => invoke("put_owner_vectors", input),
+    rankOwnerVectors: input => invoke("rank_owner_vectors", input),
     readRecordHeaders: input => invoke("read_record_headers", input),
     readVectorMetadata: input => invoke("read_vector_metadata", input),
     putVectors: input => invoke("put_vectors", input),

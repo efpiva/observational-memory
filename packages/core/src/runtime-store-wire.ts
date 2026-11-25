@@ -1,3 +1,5 @@
+import { OWNER_VECTOR_OPERATIONS, ownerVectorRequestFields, captureOwnerVectorCommand, validateOwnerVectorReply } from "./owner-vector-wire.ts";
+import type { OwnerVectorOperation, OwnerVectorReply, OwnerRecordHeadersRequest, OwnerRecordHeaderPage, OwnerVectorMetadataRequest, OwnerVectorMetadataPage, PutOwnerVectorsRequest, OwnerVectorPutOutcome, RankOwnerVectorsRequest, OwnerVectorRanking } from "./owner-vector-wire.ts";
 import { OWNER_MAINTENANCE_OPERATIONS, ownerMaintenanceRequestFields, captureOwnerMaintenanceCommand, validateOwnerMaintenanceReply } from "./owner-maintenance-store-wire.ts";
 import type { OwnerMaintenanceOperation, OwnerMaintenanceReply, ReadOwnerMembershipsRequest, BeginOwnerMaintenanceRequest, ReadOwnerMaintenanceAttemptRequest, FailOwnerMaintenanceRequest, PublishOwnerMaintenanceRequest, ReadOwnerMaintenanceBatchRequest, OwnerMaintenanceProgress, OwnerMaintenanceBatch } from "./owner-maintenance-store-wire.ts";
 import type { OwnerMaintenanceAttempt, OwnerRecordMembership } from "./owner-maintenance-wire.ts";
@@ -135,6 +137,11 @@ export interface RuntimeStore {
   failMaintenance(input: FailMaintenanceRequest): Promise<RuntimeResult<MaintenanceProgress>>;
   publishMaintenance(input: PublishMaintenanceRequest): Promise<RuntimeResult<MaintenanceBatch>>;
   readMaintenanceBatch(input: MaintenanceBatchRequest): Promise<RuntimeResult<MaintenanceBatch | null>>;
+  /** Owner-bound cache primitives only, not membership or policy authority. */
+  readOwnerRecordHeaders(input: OwnerRecordHeadersRequest): Promise<RuntimeResult<OwnerRecordHeaderPage>>;
+  readOwnerVectorMetadata(input: OwnerVectorMetadataRequest): Promise<RuntimeResult<OwnerVectorMetadataPage>>;
+  putOwnerVectors(input: PutOwnerVectorsRequest): Promise<RuntimeResult<OwnerVectorPutOutcome>>;
+  rankOwnerVectors(input: RankOwnerVectorsRequest): Promise<RuntimeResult<OwnerVectorRanking>>;
   /** Protected index primitives only. Callers authorize every operation/candidate. */
   readRecordHeaders(input: RecordHeadersRequest): Promise<RuntimeResult<RecordHeaderPage>>;
   readVectorMetadata(input: VectorMetadataRequest): Promise<RuntimeResult<VectorMetadataPage>>;
@@ -165,7 +172,7 @@ export interface RuntimeStore {
   page(input: CapturePageRequest): Promise<RuntimeResult<CapturePage>>;
   retire(input: ScopedStoreRequest): Promise<RuntimeResult<null>>;
 }
-export type Operation = OwnerMaintenanceOperation | InstalledStageOperation | InstalledOperation | HistoricalOperation | ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
+export type Operation = OwnerVectorOperation | OwnerMaintenanceOperation | InstalledStageOperation | InstalledOperation | HistoricalOperation | ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
 const MAX_WIRE = 12 * 1024 * 1024;
 const I64_MAX = "9223372036854775807";
 const locatorKeys = ["hostNamespace", "agentId", "nativeStoreId", "sessionKey", "sessionId"] as const;
@@ -221,6 +228,7 @@ function bounded(input: unknown, max: number): number {
 export interface CapturedRequest { json: string; command: Data; operation: Operation }
 /** Copies every field before invoking native work. No getters, proxies or toJSON. */
 export function captureRuntimeRequest(operation: Operation, input: unknown): CapturedRequest {
+  const isOwnerVector = OWNER_VECTOR_OPERATIONS.includes(operation as OwnerVectorOperation);
   const isOwnerMaintenance = OWNER_MAINTENANCE_OPERATIONS.includes(operation as OwnerMaintenanceOperation);
   const isInstalledStage = INSTALLED_STAGE_OPERATIONS.includes(operation as InstalledStageOperation);
   const isInstalled = INSTALLED_OPERATIONS.includes(operation as InstalledOperation);
@@ -231,7 +239,7 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
   const isStage = STAGE_OPERATIONS.includes(operation as StageOperation);
   const isExact = EXACT_RECORD_OPERATIONS.includes(operation as ExactRecordOperation);
   const isSource = EXACT_SOURCE_OPERATIONS.includes(operation as ExactSourceOperation);
-  const fields = isOwnerMaintenance ? ["scope", ...ownerMaintenanceRequestFields(operation as OwnerMaintenanceOperation)] : isInstalledStage ? ["scope", ...installedStageRequestFields(operation as InstalledStageOperation)] : isInstalled ? ["scope", ...installedRequestFields(operation as InstalledOperation)] : isHistorical ? ["scope", ...historicalRequestFields(operation as HistoricalOperation)] : isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
+  const fields = isOwnerVector ? ["scope", ...ownerVectorRequestFields(operation as OwnerVectorOperation)] : isOwnerMaintenance ? ["scope", ...ownerMaintenanceRequestFields(operation as OwnerMaintenanceOperation)] : isInstalledStage ? ["scope", ...installedStageRequestFields(operation as InstalledStageOperation)] : isInstalled ? ["scope", ...installedRequestFields(operation as InstalledOperation)] : isHistorical ? ["scope", ...historicalRequestFields(operation as HistoricalOperation)] : isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
   const r = plainData(input, ["databasePath", ...fields]);
   const databasePath = text(r.databasePath, 4096);
   if (!isAbsolute(databasePath) || databasePath.includes("\0")) invalid();
@@ -244,7 +252,8 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
     }
   } else {
     const s = scope(r.scope); command.scope = s;
-    if (isOwnerMaintenance) Object.assign(command, captureOwnerMaintenanceCommand(operation as OwnerMaintenanceOperation, r, s));
+    if (isOwnerVector) Object.assign(command, captureOwnerVectorCommand(operation as OwnerVectorOperation, r, s));
+    else if (isOwnerMaintenance) Object.assign(command, captureOwnerMaintenanceCommand(operation as OwnerMaintenanceOperation, r, s));
     else if (isInstalledStage) Object.assign(command, captureInstalledStageCommand(operation as InstalledStageOperation, r, s));
     else if (isInstalled) Object.assign(command, captureInstalledCommand(operation as InstalledOperation, r, s));
     else if (isHistorical) Object.assign(command, captureHistoricalCommand(operation as HistoricalOperation, r, s));
@@ -282,9 +291,9 @@ function captured(input: unknown, s: RuntimeScope, revision: string, expectedId?
   return { recordedRevision, target, captureFormat: r.captureFormat, messagesJson: text(r.messagesJson, 4 * 1024 * 1024) };
 }
 export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "error", code }; }
-export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | OwnerMaintenanceReply | InstalledStageReply | InstalledReply | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
+export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | OwnerVectorReply | OwnerMaintenanceReply | InstalledStageReply | InstalledReply | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
   const encoded = text(input, MAX_WIRE);
-  const parsed: unknown = (request.operation === "read_owner_active_memory_snapshot" || OWNER_MAINTENANCE_OPERATIONS.includes(request.operation as OwnerMaintenanceOperation)) ? parseOwnerReply(encoded) : JSON.parse(encoded);
+  const parsed: unknown = (request.operation === "read_owner_active_memory_snapshot" || OWNER_VECTOR_OPERATIONS.includes(request.operation as OwnerVectorOperation) || OWNER_MAINTENANCE_OPERATIONS.includes(request.operation as OwnerMaintenanceOperation)) ? parseOwnerReply(encoded) : JSON.parse(encoded);
   const p = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result", "code", "locator", "outcome"], ["operation", "scope", "result", "code", "locator", "outcome"]);
   if (p.wireVersion !== RUNTIME_STORE_WIRE_VERSION) invalid();
   if (p.status === "error") {
@@ -341,6 +350,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     if (s.nativeGeneration !== c.nativeGeneration) invalid();
   } else for (const key of scopeKeys) if (s[key] !== (c.scope as Data)[key]) invalid();
   const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", scope: s, result });
+  if (OWNER_VECTOR_OPERATIONS.includes(request.operation as OwnerVectorOperation)) return success(validateOwnerVectorReply(request.operation as OwnerVectorOperation, r.result, c, s));
   if (OWNER_MAINTENANCE_OPERATIONS.includes(request.operation as OwnerMaintenanceOperation)) return success(validateOwnerMaintenanceReply(request.operation as OwnerMaintenanceOperation, r.result, c, s));
   if (INSTALLED_STAGE_OPERATIONS.includes(request.operation as InstalledStageOperation)) return success(validateInstalledStageReply(request.operation as InstalledStageOperation, r.result, c, s));
   if (INSTALLED_OPERATIONS.includes(request.operation as InstalledOperation)) return success(validateInstalledReply(request.operation as InstalledOperation, r.result, c, s));
