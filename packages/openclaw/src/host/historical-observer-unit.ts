@@ -18,6 +18,7 @@ type WholeUnit<K extends "whole" | "exclusions_only"> = Readonly<{ kind: K; inpu
 export type HistoricalObserverUnit = WholeUnit<"whole"> | WholeUnit<"exclusions_only">
   | Readonly<{ kind: "fragment"; input: HistoricalFragmentInput; sources: readonly CandidateSource[] }>;
 export type HistoricalUnitResult = HistoricalObserverUnit | Readonly<{ kind: "cannot_fit" }> | Readonly<{ kind: "refused" }>;
+const HARD_SOURCE_ENVELOPE_BYTES = 65536;
 const nc = Object.freeze({ kind: "not_configured" } as const);
 const anchors = [["type"], ["id"], ["parentId"], ["timestamp"], ["customType"], ["message", "role"], ["message", "timestamp"], ["message", "toolCallId"], ["message", "toolName"]];
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -32,7 +33,7 @@ export async function prepareHistoricalObserverUnit(binding: ObserverPreparation
   readonly resume: Resume | null;
   readonly installed?: Readonly<{ cutoffUnixMillis: string | null; batchMaxTokens: number }>;
 }): Promise<HistoricalUnitResult> {
-  let input: HistoricalObserverInput, resume: Resume | null, installed: typeof request.installed, ceiling: number, bound: PolicyScope;
+  let input: HistoricalObserverInput, resume: Resume | null, installed: typeof request.installed, bound: PolicyScope;
   try {
     input = historicalObserverPage(request.input, request.input.descriptor.scope);
     const claimedScope = plainData(request.bound, scopeKeys, ["nativeGeneration"]);
@@ -45,7 +46,6 @@ export async function prepareHistoricalObserverUnit(binding: ObserverPreparation
       if (!Number.isSafeInteger(installed.batchMaxTokens) || installed.batchMaxTokens <= 0) return failure("refused");
       if (installed.cutoffUnixMillis !== null) timestamp({ kind: "unix_millis", value: installed.cutoffUnixMillis });
     }
-    ceiling = installed ? Math.min(65536, installed.batchMaxTokens * 4) : 65536;
     resume = request.resume === null ? null : Object.freeze({ plan: historicalFragmentPlan(request.resume.plan, input.descriptor.scope), index: counter(request.resume.index, "1023") });
     if (resume && (!same(resume.plan.manifest.descriptor, input.descriptor) || resume.plan.manifest.parent.ordinal !== input.startOrdinal
       || BigInt(resume.index) >= BigInt(resume.plan.fragments.length))) return failure("refused");
@@ -72,13 +72,14 @@ export async function prepareHistoricalObserverUnit(binding: ObserverPreparation
     }
     const fields = selection.sources[0], added = fields.objectPaths.length + fields.valuePaths.length + fields.excludedPaths.length;
     if (paths + added > 512) return dispositions.length ? prefix() : failure("cannot_fit");
-    const fit = resume ? null : await binding.prepareSourceFields({ sources: [...selected, fields], maxOutputBytes: ceiling });
+    const fit = resume ? null : await binding.prepareSourceFields({ sources: [...selected, fields], maxOutputBytes: HARD_SOURCE_ENVELOPE_BYTES });
     if (!resume && fit?.status === "ok") {
-      // Charge only the canonical final Rust source envelope, never raw event JSON.
-      if (installed && Math.ceil(fit.bodyBytes / 4) > installed.batchMaxTokens) return failure("refused");
       selected.push(fields); paths += added;
       sources.push(Object.freeze({ fields, source: entry.source, scope: bound, classification: nc }));
       dispositions.push(Object.freeze({ ordinal: entry.ordinal, disposition: Object.freeze({ kind: "examined" }) }));
+      // Dispatch after incorporating the whole event reaching/crossing the soft
+      // target. Estimate only canonical source bytes, not model fit or usage.
+      if (installed && Math.ceil(fit.bodyBytes / 4) >= installed.batchMaxTokens) return prefix();
       continue;
     }
     if (fit?.status === "error" && fit.code !== "CANNOT_FIT") return installed && dispositions.length ? prefix() : failure("refused");
@@ -91,7 +92,7 @@ export async function prepareHistoricalObserverUnit(binding: ObserverPreparation
       contextPaths = plan.manifest.contextFieldIndices.map(i => plan.manifest.fields[Number(i)].path);
     } else {
       const planned = await binding.planHistoricalFragments({ scope, descriptor, entry, selection: fields, selectionProfile: HISTORICAL_SELECTION_PROFILE, contextPaths,
-        ...(installed ? { sourceEnvelopeMaxBytes: String(ceiling) } : {}) });
+        ...(installed ? { sourceEnvelopeMaxBytes: String(HARD_SOURCE_ENVELOPE_BYTES) } : {}) });
       if (planned.status !== "ok") return failure(planned.code === "CANNOT_FIT" || planned.code === "TOO_LARGE" ? "cannot_fit" : "refused");
       plan = planned.result;
     }
@@ -102,9 +103,10 @@ export async function prepareHistoricalObserverUnit(binding: ObserverPreparation
     const fragmentFields: SourceFields = Object.freeze({ sourceId: reference.entryId, capturedJson: '{"fragment":' + rendered.result.body + '}',
       objectPaths: Object.freeze([Object.freeze([])]), valuePaths: Object.freeze([Object.freeze(["fragment"])]), excludedPaths: Object.freeze([]) });
     if (installed) {
-      const final = await binding.prepareSourceFields({ sources: [fragmentFields], maxOutputBytes: ceiling });
+      // Saved fragments are indivisible dispatch units. The soft target cannot
+      // refuse or repartition them; validate their actual hard representation fit.
+      const final = await binding.prepareSourceFields({ sources: [fragmentFields], maxOutputBytes: HARD_SOURCE_ENVELOPE_BYTES });
       if (final.status !== "ok") return failure(final.code === "CANNOT_FIT" ? "cannot_fit" : "refused");
-      if (Math.ceil(final.bodyBytes / 4) > installed.batchMaxTokens) return failure("cannot_fit");
     }
     return Object.freeze({ kind: "fragment", input: historicalFragmentInput({ descriptor, expectedStageRevision: input.expectedStageRevision, entry, plan, fragmentIndex }, scope),
       sources: Object.freeze([Object.freeze({ fields: fragmentFields, source: reference, scope: bound, classification: nc })]) });

@@ -14,6 +14,7 @@ import { descriptor, ownTurn } from "./capture-data.ts";
 import { prepareInstalledHistoricalObserverUnit } from "./historical-observer-unit.ts";
 import type { HistoricalObserverUnit } from "./historical-observer-unit.ts";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
+import { selectInstalledHistoricalEntryFields, HISTORICAL_SELECTION_PROFILE } from "./source-prepare.ts";
 const addon = fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
 const native = loadNativeBinding(addon), raw = createRequire(import.meta.url)(addon) as { runtimeStoreCommand(s: string): Promise<string> };
 const maxBytes = 2097152, sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -203,31 +204,102 @@ async function commitUnit(f: Awaited<ReturnType<typeof fixture>>, unit: Historic
     : await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned, batchId, input: unit.input, dispositions: unit.dispositions, records: [] }));
 }
 
-test("installed source budget: exact whole prefixes, frozen exclusions, unknown dates and displayed notices through addon checkpoints", async () => {
-  const notice = messageEvent("old-2", "undated", "notice".repeat(400), 10);
+test("installed soft trigger: crossing whole prefix includes exclusions, unknown dates and displayed notice, then flushes the small tail", async t => {
+  const notice = messageEvent("notice", "undated", "notice".repeat(400), 10);
   notice.message = { role: "custom", customType: "openclaw.context-compaction", display: true, content: notice.message.content } as typeof notice.message;
   const f = await fixture(false, false, [messageEvent("old", null, "excluded old", 1),
     { type: "compaction", id: "summary", parentId: "old", summary: "excluded generated", timestamp: 10, firstKeptEntryId: "old", tokensBefore: 12 },
-    messageEvent("undated", "summary", "first".repeat(500)), notice]);
+    messageEvent("undated", "summary", "first".repeat(500)), notice, messageEvent("old-2", "notice", "small final tail", 10)]);
   try {
     const first = await selectedUnit(f); assert.equal(first.kind, "whole");
-    assert.equal(first.input.endOrdinal, "3"); assert.equal(first.sources.length, 1);
+    assert.equal(first.input.endOrdinal, "4", "include the event crossing the soft target, but not the unrelated third evidence event"); assert.equal(first.sources.length, 2);
     assert.equal(first.sources[0].source.timestamp.kind, "unknown");
-    assert.deepEqual(first.dispositions.map(d => d.disposition), [{ kind: "excluded", reason: "before_lookback" }, { kind: "excluded", reason: "generated_summary" }, { kind: "examined" }]);
-    const body = await native.prepareSourceFields({ sources: first.sources.map(s => s.fields), maxOutputBytes: 4096 });
-    assert.equal(body.status, "ok"); if (body.status !== "ok") assert.fail(); assert.ok(Math.ceil(body.bodyBytes / 4) <= 1024); assert.ok(!body.body.includes("excluded"));
+    assert.deepEqual(first.dispositions.map(d => d.disposition), [{ kind: "excluded", reason: "before_lookback" }, { kind: "excluded", reason: "generated_summary" }, { kind: "examined" }, { kind: "examined" }]);
+    assert.deepEqual(first.sources.map(s => s.fields.capturedJson), first.input.entries.slice(2).map(e => e.rawJson));
+    assert.ok(first.sources[1].fields.capturedJson.includes("openclaw.context-compaction"));
+    const one = await native.prepareSourceFields({ sources: [first.sources[0].fields], maxOutputBytes: 65536 });
+    const body = await native.prepareSourceFields({ sources: first.sources.map(s => s.fields), maxOutputBytes: 65536 });
+    assert.equal(one.status, "ok"); assert.equal(body.status, "ok"); if (one.status !== "ok" || body.status !== "ok") assert.fail();
+    assert.ok(Math.ceil(one.bodyBytes / 4) < 1024); assert.ok(Math.ceil(body.bodyBytes / 4) > 1024); assert.ok(!body.body.includes("excluded"));
     const before = readFileSync(f.databasePath); assert.deepEqual(await selectedUnit(f), first); assert.deepEqual(readFileSync(f.databasePath), before);
     await commitUnit(f, first, "whole-prefix");
     const second = await selectedUnit(f, loadNativeBinding(addon)); assert.equal(second.kind, "whole");
-    assert.equal(second.input.startOrdinal, "3"); assert.equal(second.sources.length, 1); assert.ok(second.sources[0].fields.capturedJson.includes("openclaw.context-compaction"));
-    await commitUnit(f, second, "notice");
+    assert.equal(second.input.startOrdinal, "4"); assert.equal(second.sources.length, 1);
+    const tail = await native.prepareSourceFields({ sources: second.sources.map(s => s.fields), maxOutputBytes: 65536 });
+    assert.equal(tail.status, "ok"); if (tail.status !== "ok") assert.fail(); assert.ok(Math.ceil(tail.bodyBytes / 4) < 1024);
+    await commitUnit(f, second, "tail");
     assert.deepEqual(ok(await f.store.readInstalledHistoricalDispositions({ ...f.described!, startOrdinal: "0", limit: 16 })), [...first.dispositions, ...second.dispositions]);
     assert.equal(ok(await f.store.readInstalledHistoricalObserverProgress(f.described!)).revision, "2");
+    t.diagnostic(`soft target=1024; first whole estimate=${Math.ceil(one.bodyBytes / 4)}; crossing pair estimate=${Math.ceil(body.bodyBytes / 4)}; tail estimate=${Math.ceil(tail.bodyBytes / 4)}`);
+  } finally { f.clean(); }
+});
+
+test("installed soft trigger: an above-target indivisible whole is unchanged, and equality dispatches before the next event", async () => {
+  const f = await fixture(false, false, [messageEvent("first", null, "雪".repeat(1500)), messageEvent("old-2", "first", "tail")]);
+  try {
+    const all = await selectedUnit(f, native, 1000000); assert.equal(all.kind, "whole"); assert.equal(all.sources.length, 2);
+    const body = await native.prepareSourceFields({ sources: [all.sources[0].fields], maxOutputBytes: 65536 });
+    assert.equal(body.status, "ok"); if (body.status !== "ok") assert.fail(); const estimate = Math.ceil(body.bodyBytes / 4); assert.ok(estimate > 1);
+    const before = readFileSync(f.databasePath);
+    const tiny = await selectedUnit(f, native, 1); assert.equal(tiny.kind, "whole"); assert.equal(tiny.input.endOrdinal, "1");
+    assert.deepEqual(tiny.sources, all.sources.slice(0, 1)); assert.equal(tiny.input.entries[0].rawJson, all.input.entries[0].rawJson);
+    const equal = await selectedUnit(f, native, estimate); assert.deepEqual(equal, tiny, "equality must stop after the complete first event");
+    assert.deepEqual(readFileSync(f.databasePath), before);
+  } finally { f.clean(); }
+});
+
+test("installed soft trigger: hard aggregate overflow returns the prior complete whole prefix", async () => {
+  const f = await fixture(false, false, [messageEvent("first", null, "a".repeat(40000)), messageEvent("second", "first", "b".repeat(40000)), messageEvent("old-2", "second", "tail")]);
+  try {
+    const first = await selectedUnit(f, native, 1000000); assert.equal(first.kind, "whole"); assert.equal(first.input.endOrdinal, "1");
+    const selection = await selectInstalledHistoricalEntryFields(native, { scope: f.described!.scope, descriptor: f.described!.descriptor, entry: (await unitRequest(f)).input.entries[1], cutoffUnixMillis: setup.lookbackCutoffMs });
+    assert.equal(selection.status, "selected_fields");
+    assert.deepEqual(await native.prepareSourceFields({ sources: [...first.sources.map(s => s.fields), ...selection.sources], maxOutputBytes: 65536 }), { wireVersion: 1, status: "error", code: "CANNOT_FIT" });
+    await commitUnit(f, first, "hard-prefix");
+    const tail = await selectedUnit(f, loadNativeBinding(addon), 1000000); assert.equal(tail.kind, "whole"); assert.equal(tail.input.startOrdinal, "1"); assert.equal(tail.input.endOrdinal, "3");
+    assert.equal(tail.sources.length, 2); await commitUnit(f, tail, "hard-tail");
+  } finally { f.clean(); }
+});
+
+test("installed soft trigger: a previously saved smaller v2 plan resumes unchanged below a target of one", async () => {
+  const f = await fixture(false, false, [messageEvent("old-2", null, "雪".repeat(1500))]);
+  try {
+    const whole = await selectedUnit(f, native, 1000000); assert.equal(whole.kind, "whole");
+    // Reproduce a legitimately persisted old small-ceiling plan through the actual
+    // planner/commit APIs. This synthetic empty commit is not model examination.
+    const planned = await native.planHistoricalFragments({ scope: f.described!.scope, descriptor: whole.input.descriptor, entry: whole.input.entries[0], selection: whole.sources[0].fields,
+      selectionProfile: HISTORICAL_SELECTION_PROFILE, contextPaths: whole.sources[0].fields.valuePaths.filter(p => JSON.stringify(p) !== '["message","content"]'), sourceEnvelopeMaxBytes: "4096" });
+    assert.equal(planned.status, "ok"); if (planned.status !== "ok") assert.fail(); const plan = planned.result; assert.ok(plan.fragments.length > 1);
+    ok(await f.store.commitInstalledHistoricalObserverFragment({ ...f.historicalOwned, batchId: "saved-small-first", input: { descriptor: whole.input.descriptor, expectedStageRevision: "0", entry: whole.input.entries[0], plan, fragmentIndex: "0" }, records: [] }));
+    const reopened = loadNativeBinding(addon), request = await unitRequest(f, reopened, 1), before = readFileSync(f.databasePath);
+    assert.deepEqual(request.savedPlan, plan);
+    const next = await prepareInstalledHistoricalObserverUnit(reopened, request); assert.equal(next.kind, "fragment");
+    assert.equal(next.input.fragmentIndex, "1"); assert.deepEqual(next.input.plan, plan); assert.equal(next.input.plan.manifest.bodyLimit, "4096");
+    const fields = await reopened.prepareSourceFields({ sources: next.sources.map(s => s.fields), maxOutputBytes: 65536 });
+    assert.equal(fields.status, "ok"); if (fields.status !== "ok") assert.fail(); assert.ok(fields.bodyBytes <= 4096); assert.ok(Math.ceil(fields.bodyBytes / 4) > 1);
+    assert.deepEqual(readFileSync(f.databasePath), before); assert.deepEqual(ok(await reopened.runtimeStore.readInstalledHistoricalObserverProgress(f.described!)), request.progress);
+    await commitUnit(f, next, "saved-small-next");
+  } finally { f.clean(); }
+});
+
+test("installed hard fit: unsplittable structured evidence holds without progress regardless of soft target", async () => {
+  const event = { type: "message", id: "opaque", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", id: "call", name: "tool", arguments: { opaque: "x".repeat(100000) } }] } };
+  const f = await fixture(false, false, [event, messageEvent("old-2", "opaque", "must not skip")]);
+  try {
+    const request = await unitRequest(f), entry = request.input.entries[0];
+    const selection = await selectInstalledHistoricalEntryFields(native, { scope: f.described!.scope, descriptor: request.input.descriptor, entry, cutoffUnixMillis: request.cutoffUnixMillis });
+    assert.equal(selection.status, "selected_fields");
+    const hard = await native.prepareSourceFields({ sources: selection.sources, maxOutputBytes: 65536 });
+    assert.equal(hard.status, "error"); if (hard.status !== "error") assert.fail(); assert.equal(hard.code, "CANNOT_FIT");
+    const bytes = readFileSync(f.databasePath);
+    for (const batchMaxTokens of [1, 1000000]) assert.deepEqual(await prepareInstalledHistoricalObserverUnit(native, { ...request, batchMaxTokens }), { kind: "cannot_fit" });
+    assert.deepEqual(readFileSync(f.databasePath), bytes); assert.deepEqual(ok(await f.store.readInstalledHistoricalObserverProgress(f.described!)), request.progress);
+    assert.deepEqual(ok(await f.store.readInstalledHistoricalDispositions({ ...f.described!, startOrdinal: "0", limit: 16 })), []);
   } finally { f.clean(); }
 });
 
 test("installed source budget: exclusions then saved quoting/Unicode fragments, reopen, exact coverage and immutable failure progress", async t => {
-  const interior = '雪🌿\\\"\\\\\\n\\u0061\\uD83D\\uDE00'.repeat(250);
+  const interior = '雪🌿\\\"\\\\\\n\\u0061\\uD83D\\uDE00'.repeat(3000);
   // The stored raw lexemes, not decoded model text, are the coverage oracle.
   const g = await fixture(false, false, [messageEvent("old", null, "excluded old", 1), messageEvent("large", "old", interior, 10), messageEvent("old-2", "large", "tail", 10)]);
   try {
@@ -237,11 +309,11 @@ test("installed source budget: exclusions then saved quoting/Unicode fragments, 
     const first = await selectedUnit(g); assert.equal(first.kind, "fragment"); if (first.kind !== "fragment") assert.fail();
     assert.equal(first.input.plan.manifest.format, "om-historical-fragment-plan-v2");
     assert.equal(first.input.plan.manifest.fragmentationProfile, "installed-source-envelope-v1");
-    assert.equal(first.input.plan.manifest.bodyLimit, "4096"); assert.ok(first.input.plan.fragments.length >= 2);
+    assert.equal(first.input.plan.manifest.bodyLimit, "65536"); assert.ok(first.input.plan.fragments.length >= 2);
     const original = first.input.entry.rawJson, oracle = JSON.stringify(JSON.parse(original).message.content).slice(1, -1);
     const before = readFileSync(g.databasePath); assert.deepEqual(await selectedUnit(g), first); assert.deepEqual(readFileSync(g.databasePath), before);
-    const impossibleRequest = await unitRequest(g, native, 1);
-    assert.deepEqual(await prepareInstalledHistoricalObserverUnit(native, impossibleRequest), { kind: "cannot_fit" });
+    const overTargetRequest = await unitRequest(g, native, 1);
+    assert.deepEqual(await prepareInstalledHistoricalObserverUnit(native, overTargetRequest), first, "soft target cannot affect a new hard-bound plan or its first fragment");
     assert.deepEqual(readFileSync(g.databasePath), before);
     await commitUnit(g, first, "fragment-0");
     const reopened = loadNativeBinding(addon), resume = await unitRequest(g, reopened), saved = resume.savedPlan!;
@@ -259,13 +331,14 @@ test("installed source budget: exclusions then saved quoting/Unicode fragments, 
       const savedPlan = ok(await store.readHistoricalFragmentPlan({ ...read, ordinal: progress.cursor.nextOrdinal }));
       const headers = ok(await store.readHistoricalSourceHeaders({ ...read, startOrdinal: progress.cursor.nextOrdinal, limit: 1, maxBytes: 2097152 }));
       const bodies = ok(await store.readHistoricalEntriesBound({ ...read, headers: headers.headers, maxBytes: 2097152 }));
-      const unit = await prepareInstalledHistoricalObserverUnit(binding, { input: { descriptor: d.descriptor, expectedStageRevision: progress.revision, startOrdinal: progress.cursor.nextOrdinal, endOrdinal: bodies.nextOrdinal, entries: bodies.entries, limit: 1, maxBytes: 2097152 }, progress, savedPlan, cutoffUnixMillis: ${JSON.stringify(setup.lookbackCutoffMs)}, batchMaxTokens: 1024, bound: ${JSON.stringify(resume.bound)} });
+      const unit = await prepareInstalledHistoricalObserverUnit(binding, { input: { descriptor: d.descriptor, expectedStageRevision: progress.revision, startOrdinal: progress.cursor.nextOrdinal, endOrdinal: bodies.nextOrdinal, entries: bodies.entries, limit: 1, maxBytes: 2097152 }, progress, savedPlan, cutoffUnixMillis: ${JSON.stringify(setup.lookbackCutoffMs)}, batchMaxTokens: 1, bound: ${JSON.stringify(resume.bound)} });
       assert.equal(unit.kind, 'fragment');
       console.log(JSON.stringify({ index: unit.input.fragmentIndex, digest: unit.input.plan.manifestDigest, sourceId: unit.sources[0].source.entryId }));
     `], { encoding: "utf8", timeout: 15000 });
     assert.equal(child.status, 0, child.stderr);
     assert.deepEqual(JSON.parse(child.stdout), { index: "1", digest: saved.manifestDigest, sourceId: saved.fragments[1].fragmentId });
-    assert.deepEqual(await prepareInstalledHistoricalObserverUnit(reopened, { ...resume, batchMaxTokens: 1 }), { kind: "cannot_fit" });
+    const lowered = await prepareInstalledHistoricalObserverUnit(reopened, { ...resume, batchMaxTokens: 1 });
+    assert.equal(lowered.kind, "fragment"); assert.deepEqual(lowered.input.plan, saved); assert.equal(lowered.input.fragmentIndex, "1");
     for (const change of [(p: any) => { p.manifest.bodyLimit = "4092"; }, (p: any) => { p.manifest.fragmentationProfile = "unknown"; }, (p: any) => { p.manifest.coverageParts[0].fieldIndex = "1"; }, (p: any) => { p.fragments[0].bodyDigest = "0".repeat(64); }]) {
       const tampered = structuredClone(saved); change(tampered);
       assert.deepEqual(await prepareInstalledHistoricalObserverUnit(reopened, { ...resume, savedPlan: tampered }), { kind: "refused" });
@@ -273,16 +346,16 @@ test("installed source budget: exclusions then saved quoting/Unicode fragments, 
     }
     assert.deepEqual(readFileSync(g.databasePath), checkpoint);
     assert.deepEqual(ok(await reopened.runtimeStore.readInstalledHistoricalObserverProgress(g.described!)), resume.progress);
-    const next = await selectedUnit(g, reopened, 2048); assert.equal(next.kind, "fragment"); if (next.kind !== "fragment") assert.fail();
-    assert.equal(next.input.fragmentIndex, "1"); assert.deepEqual(next.input.plan, saved, "larger current budget never repartitions a saved plan");
+    const next = await selectedUnit(g, reopened, 1000000); assert.equal(next.kind, "fragment"); if (next.kind !== "fragment") assert.fail();
+    assert.equal(next.input.fragmentIndex, "1"); assert.deepEqual(next.input.plan, saved, "soft-target changes never repartition a saved plan");
     let joined = "", count = 0;
     const bodyBytes: number[] = [];
     for (let i = 0; i < saved.fragments.length; i++) {
-      const unit: HistoricalObserverUnit = i === 0 ? first : await selectedUnit(g, reopened);
+      const unit: HistoricalObserverUnit = i === 0 ? first : await selectedUnit(g, reopened, i % 2 ? 1 : 1000000);
       if (unit.kind !== "fragment") assert.fail(); assert.equal(unit.input.fragmentIndex, String(i)); assert.deepEqual(unit.input.plan, saved);
       assert.equal(unit.sources[0].source.entryId, saved.fragments[i].fragmentId);
-      const prepared = await reopened.prepareSourceFields({ sources: unit.sources.map(s => s.fields), maxOutputBytes: 4096 });
-      assert.equal(prepared.status, "ok"); if (prepared.status !== "ok") assert.fail(); assert.ok(Math.ceil(prepared.bodyBytes / 4) <= 1024); bodyBytes.push(prepared.bodyBytes);
+      const prepared = await reopened.prepareSourceFields({ sources: unit.sources.map(s => s.fields), maxOutputBytes: 65536 });
+      assert.equal(prepared.status, "ok"); if (prepared.status !== "ok") assert.fail(); assert.ok(Math.ceil(prepared.bodyBytes / 4) <= 16384); bodyBytes.push(prepared.bodyBytes);
       const fields = JSON.parse(JSON.parse(prepared.body).sources[0].fields[0].valueJson).fields;
       for (const field of fields) if (JSON.stringify(field.path) === JSON.stringify(["message", "content"])) {
         if (field.kind === "json_string_slice") { assert.equal(field.start, Buffer.byteLength(joined)); joined += field.sliceJson.slice(1, -1); }
@@ -293,7 +366,7 @@ test("installed source budget: exclusions then saved quoting/Unicode fragments, 
       const dispositions = ok(await reopened.runtimeStore.readInstalledHistoricalDispositions({ ...g.described!, startOrdinal: "0", limit: 16 }));
       assert.equal(dispositions.some(d => d.ordinal === "1"), i === saved.fragments.length - 1);
     }
-    assert.ok(count >= 2); assert.equal(joined, oracle);
+    assert.ok(count >= 2); assert.equal(joined, oracle); assert.ok(bodyBytes.some(bytes => Math.ceil(bytes / 4) > 1024));
     t.diagnostic(`persisted fragments=${saved.fragments.length}; canonical bodyBytes=${bodyBytes.join(",")}; content raw lexeme bytes=${Buffer.byteLength(joined)}; fresh-process next index=1`);
     const tail = await selectedUnit(g, reopened); assert.equal(tail.kind, "whole"); assert.equal(tail.input.startOrdinal, "2");
     await commitUnit(g, tail, "tail");
@@ -301,7 +374,7 @@ test("installed source budget: exclusions then saved quoting/Unicode fragments, 
 });
 
 for (const wholePrefix of [false, true]) test(`installed source budget: ${wholePrefix ? "whole checkpoint then fragment" : "fragment at ordinal zero"} resumes the exact saved next unit`, async () => {
-  const events = [messageEvent("large", wholePrefix ? "whole" : null, "雪\\\"\\\\".repeat(2000)), messageEvent("old-2", "large", "tail")];
+  const events = [messageEvent("large", wholePrefix ? "whole" : null, "雪\\\"\\\\".repeat(10000)), messageEvent("old-2", "large", "tail")];
   if (wholePrefix) events.unshift(messageEvent("whole", null, "whole prefix"));
   const f = await fixture(false, false, events);
   try {
