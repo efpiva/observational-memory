@@ -251,9 +251,17 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
           // eligible prefix keeps ALL raw input alongside the authorized carrier.
           // Ambiguous/invalid mapping remains a refusal, never an additive bypass.
           if (mapped?.status === "refused" && mapped.code !== "SOURCE_MISMATCH") return unavailable();
+          // Apply the soft recent target only AFTER validating the complete
+          // correspondence. Count exact whole source turns, then narrow the
+          // already-proven indices. Never rebuild a smaller correspondence: its
+          // selected IDs and message digests remain bound to the full proof.
+          const olderTurns = mapped?.status === "ok"
+            ? recentProjectionTurnCount(owner.correspondence!, options.config.context.recentTokens) : 0;
+          const olderMessages = owner.correspondence?.reconciled.slice(0, olderTurns).reduce((n, turn) => n + turn.entries.length, 0) ?? 0;
           // The last callback message is always current input, even if captured.
-          const indices = mapped?.status === "ok" && !mapped.value.selectedIndices.includes(frozen.length - 1)
-            ? mapped.value.selectedIndices : undefined;
+          const selected = mapped?.status === "ok" && !mapped.value.selectedIndices.includes(frozen.length - 1)
+            ? mapped.value.selectedIndices.slice(0, olderMessages) : [];
+          const indices = selected.length ? selected : undefined;
           assertProjectionContinuation(frozen, indices ?? []);
           phase = "EXPOSURE";
           const result = await owner.expose(text => {

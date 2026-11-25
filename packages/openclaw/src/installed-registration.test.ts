@@ -30,7 +30,12 @@ function assertAdditiveContext(result: { messages: readonly unknown[]; estimated
 
 // Public entrypoint, real addon/store and registered service/worker composition.
 // Only the public host/SDK and model transport are synthetic.
-for (const conversationAccess of [false, true]) test(`installed public registration: ${conversationAccess ? "restart after Observer, ordered stages, pressure and proven replacement" : "model policy denial preserves captured input"}`, async t => {
+for (const { conversationAccess, recentTokens } of [
+  { conversationAccess: false, recentTokens: undefined },
+  { conversationAccess: true, recentTokens: undefined },
+  { conversationAccess: true, recentTokens: 1 },
+  { conversationAccess: true, recentTokens: 50 },
+]) test(`installed public registration: ${conversationAccess ? `restart after Observer, ordered stages, pressure and recent target ${recentTokens ?? "default"}` : "model policy denial preserves captured input"}`, async t => {
   const f = await captureFixture({ enabled: true }), native = loadNativeBinding(addonPath), store = native.runtimeStore;
   const warnings: string[] = [], stages: string[] = [], orientations: number[] = [], pressureKinds: string[] = [];
   let historyReads = 0, legacyWrites = 0, observerWrites = 0, reflectorWrites = 0, comparisons = 0, coordinators = 0, legacyProjectionReads = 0;
@@ -43,6 +48,7 @@ for (const conversationAccess of [false, true]) test(`installed public registrat
   let committedHistory: unknown;
   try {
     f.api.pluginConfig.memory = { pressureTokens: 1, targetTokens: 1 };
+    if (recentTokens !== undefined) f.api.pluginConfig.context = { recentTokens };
     const parsed = parseOmConfig(f.api.pluginConfig); if (parsed.status !== "enabled") assert.fail();
     const config = parsed.config;
     f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: conversationAccess };
@@ -292,13 +298,19 @@ for (const conversationAccess of [false, true]) test(`installed public registrat
       ], tokenBudget: 100000 };
       const snapshot = structuredClone(params.messages), result = await engine.assemble(params);
       if (conversationAccess) {
-        await t.test("positive replacement removes only independently proven accepted turns", () => {
-          assert.equal(result.messages.length, 4, "positive replacement removes only the two independently proven accepted turns");
-          assert.deepEqual(JSON.parse(JSON.stringify(result.messages.filter((m: any) => !JSON.stringify(m).includes("<om-context-v2>")))), [snapshot[0], ...snapshot.slice(-2)], "unmatched leading, pending call and current input retain order and content");
+        const removedMessages = recentTokens === 1 ? 4 : recentTokens === 50 ? 2 : 0;
+        await t.test(removedMessages ? "positive replacement keeps whole recent exchanges and unmatched/current input" : "small complete turns inside the default recent budget remain raw with additive context", () => {
+          // Both completed exchanges fit the default target. The intermediate
+          // target fits exactly the newest complete exchange, not both turns.
+          const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+          assert.ok(Math.ceil((2 + bytes(second.messages)) / 4) <= 50);
+          assert.ok(Math.ceil((2 + bytes(second.messages) + bytes(first.messages)) / 4) > 50);
+          assert.equal(result.messages.length, snapshot.length - removedMessages + 1);
+          assert.deepEqual(JSON.parse(JSON.stringify(result.messages.filter((m: any) => !JSON.stringify(m).includes("<om-context-v2>")))), [snapshot[0], ...snapshot.slice(1 + removedMessages)], "only whole older proven turns may be removed; recent, unmatched, pending and current input retain order and content");
           assert.deepEqual(params.messages, snapshot, "caller input is not mutated");
           assert.equal(result.systemPromptAddition, "native workspace guidance");
         });
-        const carrier = result.messages[1].content[0].text;
+        const carrier = result.messages[removedMessages ? 1 : 0].content[0].text;
         assert.ok(carrier.startsWith("<om-context-v2>")); assert.ok(carrier.endsWith("</om-context-v2>"));
         assert.ok(carrier.includes("Synthetic registered observer evidence")); assert.ok(carrier.includes("Synthetic registered reflector evidence"));
         const ownerSnapshot = ok(await store.readOwnerActiveMemorySnapshot({ ...scoped, owner: owned.expected.owner,
