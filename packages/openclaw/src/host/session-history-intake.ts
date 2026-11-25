@@ -52,9 +52,12 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
     input.live();
     const host: PolicyHost = {
       apiVersion: 3,
-      async resolvePolicyContext() { await current(); return context; },
-      async authorizeAccess(binding) {
-        await current();
+      // These are invocation-local policy/context checks, not independent
+      // storage operations. Fresh host/durable proofs bracket the protected
+      // callback below; re-entering them here multiplies every metadata read.
+      resolvePolicyContext() { input.live(); return context; },
+      authorizeAccess(binding) {
+        input.live();
         return { status: same(binding.context, context) && same(binding.request, request) ? "allowed" : "denied" };
       },
       attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }),
@@ -64,7 +67,7 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
     if (made.status !== "allowed") return refuse();
     try {
       const result = await made.value.guard(request, async () => {
-        await current(); input.live(); // Synchronous configuration/cancellation fence at issue.
+        input.live(); // Synchronous configuration/cancellation fence at issue.
         return effect();
       });
       input.live();
@@ -88,10 +91,12 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
       return result.result as T;
     }, action);
   }
+  await current();
   const owner = memoryOwnerBinding(await checked("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped)), scope);
   const owned = Object.freeze({ ...scoped, expected: owner });
   const saved = await checked("read_backfill_boundary", owned, () => store.readBackfillBoundary(owned));
-  if (!saved) { await current(); input.live(); return Object.freeze({ status: "no_boundary" }); }
+  await current(); input.live();
+  if (!saved) { input.live(); return Object.freeze({ status: "no_boundary" }); }
   const boundary = backfillBoundary(saved, scope, owner);
   // Saved configId is immutable provenance, not today's permission or a reason
   // to recompute lookback. current() independently verifies the current config.
@@ -100,25 +105,32 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
     || boundary.target.owner.engineId !== PLUGIN_ID || boundary.target.owner.pluginId !== PLUGIN_ID) return refuse();
   // Reopen the saved first activation, not whichever generation was dispatched.
   const capturedScope = boundary.captureScope, capturedArgs = Object.freeze({ databasePath, scope: capturedScope });
+  let historicalScope: Readonly<RuntimeScope> | undefined;
   async function renew() {
     await current();
-    for (const handle of [scope, capturedScope]) {
-      const args = { databasePath, scope: handle };
-      const actualOwner = await checked("read_memory_owner_binding", args, () => store.readMemoryOwnerBinding(args));
-      if (!same(actualOwner, owner)) return refuse();
-      const argsOwned = { ...args, expected: owner };
-      const actualBoundary = await checked("read_backfill_boundary", argsOwned, () => store.readBackfillBoundary(argsOwned));
-      if (!same(actualBoundary, boundary)) return refuse();
+    // One native read attests the caller's exact owner/window, saved capture
+    // (including its original scope), and, on Some, the linked historical scope.
+    // Null is NOT a boundary proof, so keep its positive read before first bind.
+    const installed = await checked<BackfillImportBinding | null>("read_backfill_import", owned, () => store.readBackfillImport(owned));
+    if (installed) {
+      verifyAssociation(installed);
+      if (historicalScope && !same(installed.storage.descriptor.scope, historicalScope)) return refuse();
+    } else {
+      // The import read already attests the dispatch handle's owner/window.
+      // A positive boundary read also attests its caller and original capture,
+      // so use the not-yet-linked historical handle once it exists. No second
+      // owner/boundary read on identical or already-attested handles is needed.
+      const args = historicalScope ? { databasePath, scope: historicalScope, expected: owner } : owned;
+      if (!same(await checked("read_backfill_boundary", args, () => store.readBackfillBoundary(args)), boundary)) return refuse();
     }
-    input.live();
+    await current(); input.live();
+    return installed;
   }
-  await renew();
-  const association = await checked("read_backfill_import", owned, () => store.readBackfillImport(owned));
+  const association = await renew();
   function verifyAssociation(value: BackfillImportBinding) {
     if (!same(value.boundary, boundary) || value.storage.descriptor.scope.nativeGeneration !== null) return refuse();
     for (const k of scopeKeys) if (k !== "nativeGeneration" && value.storage.descriptor.scope[k] !== scope[k]) return refuse();
   }
-  if (association) verifyAssociation(association);
   // Metadata-only sealed return MUST precede the capture-body read and acquisition
   // constructor. Neither archive source bodies nor native modules are needed here.
   if (association?.storage.sealed) {
@@ -127,10 +139,11 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
       || association.storage.storedEncodedBytes !== association.storage.descriptor.expectedEncodedBytes) return refuse();
     return Object.freeze({ status: "sealed", metadata: association.storage });
   }
-  await renew();
   const readArgs = Object.freeze({ ...capturedArgs, advancementId: boundary.target.advancementId });
   const read = await checked<CaptureRead>("read", readArgs, async () => {
-    await renew(); input.live(); return store.read(readArgs);
+    await renew(); input.live();
+    const result = await store.read(readArgs);
+    await renew(); input.live(); return result;
   }, "source_access");
   if (!read.target) return refuse();
   const capture = ownHistoryCapturedTurn(read.target, capturedScope).capture;
@@ -138,44 +151,42 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
     || !same(capture.target, boundary.target)) return refuse();
   // Discovery is exact-locator metadata. Acquire ONLY the missing managed null
   // generation, under the renewed installed boundary and exact local destination.
-  await renew();
   const discoveryArgs = Object.freeze({ databasePath, locator: input.locator, maxScopes: 64, maxBytes: 1024 * 1024 });
-  const discovery = await metadata("om-intake-discover-v1", discoveryArgs, () => store.discoverScopes(discoveryArgs));
+  const discovery = await metadata("om-intake-discover-v1", discoveryArgs, async () => {
+    await renew(); input.live();
+    const result = await store.discoverScopes(discoveryArgs);
+    await renew(); input.live(); return result;
+  });
   if (discovery.status !== "ok" || discovery.result.status !== "found") return refuse();
-  let historicalScope = discovery.result.scopes.map(item => item.scope).find(s => s.nativeGeneration === null
+  historicalScope = discovery.result.scopes.map(item => item.scope).find(s => s.nativeGeneration === null
     && scopeKeys.every(k => k === "nativeGeneration" || s[k] === scope[k]));
   if (!historicalScope) {
-    await renew();
     const args = Object.freeze({ databasePath, locator: input.locator, nativeGeneration: null });
     const acquired = await metadata("om-intake-acquire-historical-v1", { ...args, owner, boundary }, async () => {
-      await renew(); input.live(); return store.acquire(args);
+      await renew(); input.live();
+      const result = await store.acquire(args);
+      await renew(); input.live(); return result;
     }, "commit");
     if (acquired.status !== "ok") return refuse();
     historicalScope = acquired.scope;
   }
   if (historicalScope.nativeGeneration !== null || !scopeKeys.every(k => k === "nativeGeneration" || historicalScope![k] === scope[k])) return refuse();
   historicalScope = Object.freeze({ ...historicalScope });
-  const historicalArgs = Object.freeze({ databasePath, scope: historicalScope });
-  const historicalOwner = await checked("read_memory_owner_binding", historicalArgs, () => store.readMemoryOwnerBinding(historicalArgs));
-  if (!same(historicalOwner, owner)) return refuse();
-  const historicalOwned = Object.freeze({ ...historicalArgs, expected: owner });
-  if (!same(await checked("read_backfill_boundary", historicalOwned, () => store.readBackfillBoundary(historicalOwned)), boundary)) return refuse();
+  await renew();
   let source: NativeHistoryContainerBinding;
   async function checkSource(binding: NativeHistoryContainerBinding) {
     if (!same(binding, source)) return refuse();
-    await renew();
-    if (!same(await checked("read_memory_owner_binding", historicalArgs, () => store.readMemoryOwnerBinding(historicalArgs)), owner)
-      || !same(await checked("read_backfill_boundary", historicalOwned, () => store.readBackfillBoundary(historicalOwned)), boundary)) return refuse();
+    const installed = await renew();
     input.live();
+    return installed;
   }
   const acquire = createInitialHistorySnapshotAcquisition({ locator: { agentId: input.locator.agentId, sessionKey: input.locator.sessionKey,
     sessionId: input.locator.sessionId, storePath: placement.storePath }, physicalStore: placement.placement, captureScope: capturedScope,
     historicalScope, capture, windowId: owner.activeWindow, configurationRevision: input.revision, hostProfile: "openclaw-2026.11.5",
     sourceFormat: boundary.setup.sourceFormat, importId: boundary.importId, limits: HISTORY_INTAKE_LIMITS }, {
     assertLive: input.live,
-    checkCurrent: checkSource,
+    async checkCurrent(binding) { await checkSource(binding); },
     async guard(binding, effect) {
-      await checkSource(binding);
       const result = await guard({ action: "native_history_container_read", manifest: Object.freeze([]),
         container: Object.freeze({ bindingDigest: hash("om-native-history-container-v1", { source: binding, savedBoundary: boundary }) }) }, async () => {
         await checkSource(binding); input.live(); return effect();
@@ -186,9 +197,8 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
   source = historyAcquisitionBinding(acquire);
   async function checkStorage(binding: HistoryIntakeStorageBinding) {
     if (binding.databasePath !== databasePath || !same(binding.ownerBinding, owner) || !same(binding.boundary, boundary)) return refuse();
-    await checkSource(binding.source);
+    const installed = await checkSource(binding.source);
     if (binding.expected && (!same(binding.expected.scope, historicalScope) || binding.expected.importId !== boundary.importId)) return refuse();
-    const installed = await checked("read_backfill_import", historicalOwned, () => store.readBackfillImport(historicalOwned));
     if (installed) {
       verifyAssociation(installed);
       if (binding.expected && !same(installed.storage.descriptor, binding.expected)) return refuse();
@@ -201,7 +211,6 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
   const result = await storeInitialHistorySnapshot({ databasePath, ownerBinding: owner, boundary, expected: null, extent: null }, acquire, store, {
     assertLive() { input.live(); }, checkCurrent: checkStorage,
     async guard(binding, effect) {
-      await checkStorage(binding);
       // Includes the exact selected descriptor/snapshot, prefix extent and append
       // range owned by the intake helper. Duplicate verification and seal hydrate
       // bodies and deliberately do NOT use the metadata-only lookup authority.

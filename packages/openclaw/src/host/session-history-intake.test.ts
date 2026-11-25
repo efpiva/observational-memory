@@ -9,14 +9,14 @@ import type { HistoryIntakeSdk } from "./history-intake.ts";
 import { parseOmConfig } from "../config.ts";
 
 function ok<T>(reply: RuntimeResult<T>): T { assert.equal(reply.status, "ok", JSON.stringify(reply)); if (reply.status !== "ok") assert.fail(); return reply.result; }
-async function fixture(enabled = true) {
+async function fixture(enabled = true, count = 20) {
   const f = await captureFixture({ enabled, lookbackDays: 0.25 }), store = actualStore();
-  const baseTurn = f.turn(), turn = { ...baseTurn, admission: { ...baseTurn.admission, effectiveParentId: "old-19", rawSeq: 20, activeMessagePosition: 20 } };
-  turn.terminal.rawSeq = 21; turn.terminal.activeMessagePosition = 21;
-  const events = [...Array.from({ length: 20 }, (_, i) => ({ type: "message", id: `old-${i}`, parentId: i ? `old-${i - 1}` : null,
+  const baseTurn = f.turn(), turn = { ...baseTurn, admission: { ...baseTurn.admission, effectiveParentId: `old-${count - 1}`, rawSeq: count, activeMessagePosition: count } };
+  turn.terminal.rawSeq = count + 1; turn.terminal.activeMessagePosition = count + 1;
+  const events = [...Array.from({ length: count }, (_, i) => ({ type: "message", id: `old-${i}`, parentId: i ? `old-${i - 1}` : null,
     timestamp: i, message: { role: "user", content: `invented old ${i}` } })),
-  { type: "message", id: "user-entry", parentId: "old-19", timestamp: 30, message: turn.messages[0] },
-  { type: "message", id: "terminal", parentId: "user-entry", timestamp: 31, message: turn.messages[1] }];
+  { type: "message", id: "user-entry", parentId: `old-${count - 1}`, timestamp: count + 10, message: turn.messages[0] },
+  { type: "message", id: "terminal", parentId: "user-entry", timestamp: count + 11, message: turn.messages[1] }];
   const consumer = f.consumer(store); assert.deepEqual(await consumer.commitTurn(turn), { status: "committed" }); await consumer.dispose();
   const state = { loads: 0, reads: 0 };
   const sdk: HistoryIntakeSdk = { async loadTranscriptEvents(request) {
@@ -34,6 +34,36 @@ async function fixture(enabled = true) {
   }
   return { f, store, state, sdk, events, attach };
 }
+
+test("intake operation fan-out is bounded for one versus two append chunks", async t => {
+  const measurements: { host: number; calls: Record<string, number> }[] = [];
+  for (const count of [16, 32]) {
+    const x = await fixture(true, count); let access: SessionAccess | undefined;
+    try {
+      const calls: Record<string, number> = {};
+      const runtime = Object.fromEntries(Object.entries(x.store).map(([name, method]) => [name, typeof method !== "function" ? method : (...args: unknown[]) => {
+        calls[name] = (calls[name] ?? 0) + 1; return method.apply(x.store, args);
+      }])) as unknown as RuntimeStore;
+      const bound = await x.attach(runtime); access = bound.access;
+      x.f.lookups.length = 0; for (const name of Object.keys(calls)) delete calls[name];
+      const result = await access.intakeHistory!(bound.scope);
+      assert.equal(result.status, "sealed"); if (result.status !== "sealed") assert.fail();
+      assert.equal(result.metadata.storedEventCount, String(count));
+      assert.equal(x.state.reads, 1); assert.equal(calls.appendHistoricalEntries, count / 16);
+      measurements.push({ host: x.f.lookups.length, calls });
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+  t.diagnostic(JSON.stringify(measurements));
+  // Fresh pre/post proofs per protected operation, not a recursive proof per
+  // policy-context callback or per metadata column. Leave room for proof changes.
+  for (const m of measurements) {
+    assert.ok(m.host <= 300, `host lookups: ${m.host}`);
+    assert.ok(Object.values(m.calls).reduce((a, b) => a + b, 0) <= 180, JSON.stringify(m.calls));
+  }
+  assert.ok(measurements[1].host - measurements[0].host <= 30);
+  const total = (m: typeof measurements[number]) => Object.values(m.calls).reduce((a, b) => a + b, 0);
+  assert.ok(total(measurements[1]) - total(measurements[0]) <= 20);
+});
 
 test("accepted commit -> fresh background access seals only pre-activation history; sealed reopen is metadata only", async () => {
   const x = await fixture(); let access: SessionAccess | undefined;
@@ -116,6 +146,28 @@ test("issued native read stays joined on cancellation or config revocation; no l
       await Promise.resolve(); assert.equal(settled, false); assert.equal(writes, 0);
       release.release(); await rejected; await disposal; assert.equal(writes, 0);
     } finally { release.release(); await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("a changed current identity or window between successful chunk writes withholds the next chunk", async () => {
+  for (const reason of ["identity", "window"] as const) {
+    const x = await fixture(true, 32); let access: SessionAccess | undefined;
+    try {
+      let appends = 0, seals = 0;
+      const runtime: RuntimeStore = { ...x.store, async appendHistoricalEntries(request) {
+        appends++;
+        const reply = await x.store.appendHistoricalEntries(request);
+        assert.equal(ok(reply).outcome, "stored");
+        if (appends === 1) {
+          if (reason === "identity") x.f.setSession("replacement");
+          else assert.equal((await x.store.resetLocator({ databasePath: request.databasePath, locator: access!.locator })).status, "ok");
+        }
+        return reply;
+      }, async sealHistoricalImport(request) { seals++; return x.store.sealHistoricalImport(request); } };
+      const bound = await x.attach(runtime); access = bound.access;
+      await assert.rejects(access.intakeHistory!(bound.scope), /^Error: OM_/);
+      assert.equal(x.state.reads, 1); assert.equal(appends, 1, reason); assert.equal(seals, 0, reason);
+    } finally { await access?.dispose(); await x.f.clean(); }
   }
 });
 
