@@ -159,7 +159,7 @@ test("typed loader preserves the captured native receiver for comparison", async
   const dir = mkdtempSync(join(tmpdir(), "om-compare-receiver-"));
   try {
     const path = join(dir, "receiver.cjs");
-    writeFileSync(path, `const addon = module.exports = { prepareMemoryView(json) { if (this !== addon || JSON.parse(json).operation !== 'compare_maintenance') throw Error('receiver'); return '${JSON.stringify(error("CANNOT_FIT"))}'; }, runtimeStoreCommand(){}, prepareStageCandidate(){}, prepareSourceFields(){}, inspectJson(){}, readAdmission(){}, createRecorder(){}, createWorkCoordinator(){}, getBindingInfo: () => (${JSON.stringify(binding.getBindingInfo())}) };`);
+    writeFileSync(path, `const addon = module.exports = { prepareInstalledReflectorCandidate(){}, historicalFragmentCommand(){}, prepareMemoryView(json) { if (this !== addon || JSON.parse(json).operation !== 'compare_maintenance') throw Error('receiver'); return '${JSON.stringify(error("CANNOT_FIT"))}'; }, runtimeStoreCommand(){}, prepareStageCandidate(){}, prepareSourceFields(){}, inspectJson(){}, readAdmission(){}, createRecorder(){}, createWorkCoordinator(){}, getBindingInfo: () => (${JSON.stringify(binding.getBindingInfo())}) };`);
     assert.deepEqual(await loadNativeBinding(path).compareMaintenance(request(empty())), error("CANNOT_FIT"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

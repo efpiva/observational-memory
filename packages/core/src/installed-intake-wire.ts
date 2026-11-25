@@ -35,7 +35,7 @@ export function memoryOwner(v: unknown, expected?: MemoryOwner): MemoryOwner {
   return Object.freeze(result);
 }
 const owner = memoryOwner;
-export function memoryOwnerBinding(v: unknown, s: RuntimeScope): MemoryOwnerBinding {
+export function memoryOwnerBinding(v: unknown, s: MemoryOwner): MemoryOwnerBinding {
   const b = plainData(v, ["owner", "activeWindow"]);
   return Object.freeze({ owner: owner(b.owner, s), activeWindow: rev(b.activeWindow) });
 }

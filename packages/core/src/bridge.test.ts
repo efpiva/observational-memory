@@ -8,16 +8,16 @@ import { loadNativeBinding } from "./bridge.ts";
 import type { BindingInfo, NativeBinding } from "./bridge.ts";
 
 const addonPath = fileURLToPath(new URL("../../../.native/om-node.node", import.meta.url));
-const info = { apiVersion: 30, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 2, sourceWireVersion: 1, coreVersion: "0.1.0", storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+const info = { apiVersion: 31, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: "0.1.0", storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 
-test("real addon reports API 30, schema 21 and runtime wire 3 and stage wire 2 through the typed loader", () => {
+test("real addon reports API 31, schema 21 and runtime wire 3 and stage wire 3 through the typed loader", () => {
   const manifest = readFileSync(new URL("../../../Cargo.toml", import.meta.url), "utf8");
   const coreVersion = /^version = "([^"]+)"$/m.exec(manifest)?.[1];
   assert.ok(coreVersion);
   const binding: NativeBinding = loadNativeBinding(addonPath);
   const actual: BindingInfo = binding.getBindingInfo();
   assert.deepEqual(actual, { ...info, coreVersion });
-  assert.deepEqual(Object.keys(binding), ["runtimeStore", "getBindingInfo", "createWorkCoordinator", "createRecorder", "createMaintenanceRecorder", "planHistoricalFragments", "renderHistoricalFragment", "inspectJson", "prepareSourceFields", "prepareStageCandidate", "prepareInstalledObserverCandidate", "prepareMaintenanceCandidate", "renderCurrentMemory", "renderOwnerCurrentMemory", "selectOwnerMemoryOrientation", "compareMaintenance", "compareProjectionCost", "selectMemoryOrientation", "readAdmission"]);
+  assert.deepEqual(Object.keys(binding), ["runtimeStore", "getBindingInfo", "createWorkCoordinator", "createRecorder", "createMaintenanceRecorder", "planHistoricalFragments", "renderHistoricalFragment", "inspectJson", "prepareSourceFields", "prepareStageCandidate", "prepareInstalledObserverCandidate", "prepareInstalledReflectorCandidate", "prepareMaintenanceCandidate", "renderCurrentMemory", "renderOwnerCurrentMemory", "selectOwnerMemoryOrientation", "compareMaintenance", "compareProjectionCost", "selectMemoryOrientation", "readAdmission"]);
 });
 test("loader rejects relative, absent and unloadable addons without leaking paths or exceptions", () => {
   assert.throws(() => loadNativeBinding("relative.node"), /^Error: NATIVE_LOAD_FAILURE$/);
@@ -33,7 +33,7 @@ test("loader binds the work factory and returned synchronous method to their act
   try {
     const path = join(dir, "work.cjs");
     writeFileSync(path, `const addon = module.exports = {
-      historicalFragmentCommand() {}, prepareMemoryView() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {},
+      prepareInstalledReflectorCandidate() {}, historicalFragmentCommand() {}, prepareMemoryView() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {},
       getBindingInfo: () => (${JSON.stringify(info)}),
       createWorkCoordinator(wire) {
         if (this !== addon || wire !== '{"wireVersion":1,"maxWorkers":"6"}') throw new Error('wrong factory receiver/input');
@@ -53,7 +53,7 @@ test("loader uses one captured recorder factory and receiver for extraction and 
   try {
     const path = join(dir, "recorder.cjs");
     writeFileSync(path, `const addon = module.exports = {
-      historicalFragmentCommand() {}, prepareMemoryView() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createWorkCoordinator() {},
+      prepareInstalledReflectorCandidate() {}, historicalFragmentCommand() {}, prepareMemoryView() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createWorkCoordinator() {},
       getBindingInfo: () => (${JSON.stringify(info)}), calls: [],
       createRecorder(wire) {
         if (this !== addon) throw new Error('wrong receiver');
@@ -84,7 +84,7 @@ test("maintenance candidate reuses captured memory-view receiver without creatin
         if (this !== addon || JSON.parse(wire).operation !== 'maintenance_candidate') throw Error('wrong receiver/operation');
         return '{"wireVersion":1,"status":"error","code":"CANNOT_FIT"}';
       },
-      historicalFragmentCommand() {}, runtimeStoreCommand() { throw Error('no store'); }, createRecorder() { throw Error('no retained recorder'); },
+      prepareInstalledReflectorCandidate() {}, historicalFragmentCommand() {}, runtimeStoreCommand() { throw Error('no store'); }, createRecorder() { throw Error('no retained recorder'); },
       prepareStageCandidate() { throw Error('not extraction'); }, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createWorkCoordinator() {},
       getBindingInfo: () => (${JSON.stringify(info)})
     };`);
@@ -101,7 +101,7 @@ test("loader refuses missing functions, extra fields, malformed versions and thr
     ["module.exports = { getBindingInfo: () => ({}), readAdmission: 1 }", "NATIVE_LOAD_FAILURE"],
     ["module.exports = { readAdmission() {} }", "NATIVE_LOAD_FAILURE"],
     ["throw new Error('protected module failure')", "NATIVE_LOAD_FAILURE"],
-    ["module.exports = { historicalFragmentCommand() {}, prepareMemoryView() {}, createWorkCoordinator() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo() { throw new Error('protected call failure') } }", "INCOMPATIBLE_BINDING"],
+    ["module.exports = { prepareInstalledReflectorCandidate() {}, historicalFragmentCommand() {}, prepareMemoryView() {}, createWorkCoordinator() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo() { throw new Error('protected call failure') } }", "INCOMPATIBLE_BINDING"],
     [`module.exports = { prepareMemoryView() {}, createWorkCoordinator() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo: () => (${JSON.stringify(info)}) }`, "NATIVE_LOAD_FAILURE"],
     [`module.exports = { createWorkCoordinator() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo: () => (${JSON.stringify(info)}) }`, "NATIVE_LOAD_FAILURE"],
     [`module.exports = { prepareMemoryView: 1, createWorkCoordinator() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo: () => (${JSON.stringify(info)}) }`, "NATIVE_LOAD_FAILURE"],
@@ -110,13 +110,16 @@ test("loader refuses missing functions, extra fields, malformed versions and thr
     [`module.exports = { inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo: () => (${JSON.stringify(info)}) }`, "NATIVE_LOAD_FAILURE"],
     [`module.exports = { readAdmission() {}, getBindingInfo: () => (${JSON.stringify(info)}) }`, "NATIVE_LOAD_FAILURE"],
   ];
-  for (const value of [null, {}, { ...info, apiVersion: 29 }, { ...info, apiVersion: 28 }, { ...info, runtimeStoreWireVersion: 2 }, ...[15, 16, 17, 18, 19, 20].map(storeSchemaVersion => ({ ...info, storeSchemaVersion })), { ...info, memoryViewWireVersion: undefined }, { ...info, memoryViewWireVersion: 2 }, { ...info, apiVersion: 16 }, { ...info, apiVersion: 17 }, { ...info, apiVersion: 18 }, { ...info, apiVersion: 19 }, { ...info, apiVersion: 20 }, { ...info, apiVersion: 21 }, { ...info, apiVersion: 22 }, { ...info, apiVersion: 23 }, { ...info, apiVersion: 24 }, { ...info, apiVersion: 25 }, { ...info, apiVersion: 26 }, { ...info, apiVersion: 27 }, { ...info, storeSchemaVersion: 14 }, { ...info, historicalFragmentWireVersion: undefined }, { ...info, historicalFragmentWireVersion: 2 }, { ...info, storeSchemaVersion: 12 }, { ...info, storeSchemaVersion: 13 }, { ...info, storeSchemaVersion: 11 }, { ...info, workWireVersion: undefined }, { ...info, workWireVersion: 2 }, { ...info, apiVersion: 1 }, { ...info, apiVersion: 2 }, { ...info, apiVersion: 3 }, { ...info, apiVersion: 4 }, { ...info, apiVersion: 5 }, { ...info, apiVersion: 6 }, { ...info, apiVersion: 7 }, { ...info, apiVersion: 8 }, { ...info, apiVersion: 9 }, { ...info, apiVersion: 10 }, { ...info, apiVersion: 11 }, { ...info, apiVersion: 12 }, { ...info, apiVersion: 12, storeSchemaVersion: 8 }, { ...info, apiVersion: 13 }, { ...info, apiVersion: 14 }, { ...info, apiVersion: 15, storeSchemaVersion: 10 }, { ...info, apiVersion: "16" }, { ...info, runtimeStoreWireVersion: undefined }, { ...info, runtimeStoreWireVersion: 1 }, { ...info, stageWireVersion: 1 }, { ...info, stageWireVersion: 3 }, { ...info, stageWireVersion: undefined }, { ...info, sourceWireVersion: 2 }, { ...info, sourceWireVersion: undefined }, { ...info, jsonWireVersion: 2 }, { ...info, jsonWireVersion: undefined },
+  const required = `historicalFragmentCommand(){},prepareMemoryView(){},createWorkCoordinator(){},runtimeStoreCommand(){},prepareStageCandidate(){},prepareSourceFields(){},inspectJson(){},readAdmission(){},createRecorder(){},getBindingInfo:()=>(${JSON.stringify(info)})`;
+  cases.push([`module.exports={${required}}`,"NATIVE_LOAD_FAILURE"],
+    [`module.exports={${required},get prepareInstalledReflectorCandidate(){throw Error('must not invoke')}}`,"NATIVE_LOAD_FAILURE"]);
+  for (const value of [null, {}, { ...info, apiVersion: 29 }, { ...info, apiVersion: 28 }, { ...info, runtimeStoreWireVersion: 2 }, ...[15, 16, 17, 18, 19, 20].map(storeSchemaVersion => ({ ...info, storeSchemaVersion })), { ...info, memoryViewWireVersion: undefined }, { ...info, memoryViewWireVersion: 2 }, { ...info, apiVersion: 16 }, { ...info, apiVersion: 17 }, { ...info, apiVersion: 18 }, { ...info, apiVersion: 19 }, { ...info, apiVersion: 20 }, { ...info, apiVersion: 21 }, { ...info, apiVersion: 22 }, { ...info, apiVersion: 23 }, { ...info, apiVersion: 24 }, { ...info, apiVersion: 25 }, { ...info, apiVersion: 26 }, { ...info, apiVersion: 27 }, { ...info, storeSchemaVersion: 14 }, { ...info, historicalFragmentWireVersion: undefined }, { ...info, historicalFragmentWireVersion: 2 }, { ...info, storeSchemaVersion: 12 }, { ...info, storeSchemaVersion: 13 }, { ...info, storeSchemaVersion: 11 }, { ...info, workWireVersion: undefined }, { ...info, workWireVersion: 2 }, { ...info, apiVersion: 1 }, { ...info, apiVersion: 2 }, { ...info, apiVersion: 3 }, { ...info, apiVersion: 4 }, { ...info, apiVersion: 5 }, { ...info, apiVersion: 6 }, { ...info, apiVersion: 7 }, { ...info, apiVersion: 8 }, { ...info, apiVersion: 9 }, { ...info, apiVersion: 10 }, { ...info, apiVersion: 11 }, { ...info, apiVersion: 12 }, { ...info, apiVersion: 12, storeSchemaVersion: 8 }, { ...info, apiVersion: 13 }, { ...info, apiVersion: 14 }, { ...info, apiVersion: 15, storeSchemaVersion: 10 }, { ...info, apiVersion: "16" }, { ...info, runtimeStoreWireVersion: undefined }, { ...info, runtimeStoreWireVersion: 1 }, { ...info, apiVersion: 30 }, { ...info, stageWireVersion: 1 }, { ...info, stageWireVersion: 2 }, { ...info, stageWireVersion: undefined }, { ...info, sourceWireVersion: 2 }, { ...info, sourceWireVersion: undefined }, { ...info, jsonWireVersion: 2 }, { ...info, jsonWireVersion: undefined },
     { ...info, storeSchemaVersion: 2 }, { ...info, storeSchemaVersion: 3 }, { ...info, storeSchemaVersion: 4 }, { ...info, storeSchemaVersion: 5 }, { ...info, storeSchemaVersion: 6 }, { ...info, storeSchemaVersion: 7 }, { ...info, storeSchemaVersion: 8 }, { ...info, storeSchemaVersion: 9 }, { ...info, storeSchemaVersion: 10 }, { ...info, admissionWireVersion: 2 },
     { ...info, recordingWireVersion: 2 }, { ...info, recordingWireVersion: undefined },
     { ...info, coreVersion: 1 }, { ...info, coreVersion: "garbage" },
     { ...info, coreVersion: "1.0.0-01" }, { ...info, coreVersion: "1.0.0\n" },
     { ...info, extra: true }]) {
-    cases.push([`module.exports = { historicalFragmentCommand() {}, prepareMemoryView() {}, createWorkCoordinator() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo: () => (${JSON.stringify(value)}) }`, "INCOMPATIBLE_BINDING"]);
+    cases.push([`module.exports = { prepareInstalledReflectorCandidate() {}, historicalFragmentCommand() {}, prepareMemoryView() {}, createWorkCoordinator() {}, runtimeStoreCommand() {}, prepareStageCandidate() {}, prepareSourceFields() {}, inspectJson() {}, readAdmission() {}, createRecorder() {}, getBindingInfo: () => (${JSON.stringify(value)}) }`, "INCOMPATIBLE_BINDING"]);
   }
   try {
     for (const [index, [source, code]] of cases.entries()) {

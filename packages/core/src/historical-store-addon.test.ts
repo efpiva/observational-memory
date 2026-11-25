@@ -50,7 +50,7 @@ async function seal(f: Awaited<ReturnType<typeof fixture>>) {
 test("actual historical addon routes retain exact source bytes and confirmed commits across reopen/replay/cuts/reset/retirement", async () => {
   const f = await fixture();
   try {
-    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 30); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 21);
+    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 31); assert.equal(loadNativeBinding(addon).getBindingInfo().storeSchemaVersion, 21);
     assert.equal(ok(await store.readHistoricalImportStatus({ ...f.scoped, importId: "history" })), null);
     // Seed independent accepted delivery and clean-empty ordinary progress, not a historical adoption.
     const s = f.scoped.scope, messagesJson = '[{"role":"user","content":"ordinary"}]';

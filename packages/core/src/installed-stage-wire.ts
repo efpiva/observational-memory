@@ -98,20 +98,36 @@ function coreEdge(e: OwnerRecordEdge): unknown {
 export function coreOwnerHeader(h: OwnerRecordHeader) { return { owner: coreOwner(h.owner), birth_window: numeric(h.birthWindow), created_at_ms: numeric(h.createdAtMs), id: h.id, kind: h.kind === "observation" ? "Observation" : "Reflection", created_revision: numeric(h.createdRevision), append_ordinal: numeric(h.appendOrdinal), admitted_classification: coreClassification(h.admittedClassification), payload_digest: h.payloadDigest, lineage: h.lineage.map(coreEdge), integrity_digest: h.integrityDigest }; }
 const header = ownerHeader, coreHeader = coreOwnerHeader;
 function coreCoordinate(c: CreationCoordinate | null): unknown { return c === null ? null : { revision: numeric(c.revision), ordinal: numeric(c.ordinal) }; }
-function page(v: unknown, s: RuntimeScope): OwnerReflectorPage {
+export function captureOwnerReflectorPage(v: unknown, s: MemoryOwner): OwnerReflectorPage {
   const p = plainData(v, ["binding", "expectedRevision", "after", "upperGraphRevision", "sourceCut", "limit", "maxBytes", "headers", "frontier"]), b = memoryOwnerBinding(p.binding, s), expectedRevision = revision(p.expectedRevision), after = p.after === null ? null : coordinate(p.after), upperGraphRevision = revision(p.upperGraphRevision), limit = bounded(p.limit, 64), maxBytes = bounded(p.maxBytes, PAGE);
   if ((expectedRevision === "0") !== (after === null) || (after !== null && BigInt(after.revision) > BigInt(upperGraphRevision))) invalid();
   const ct = p.sourceCut === null ? null : plainData(p.sourceCut, ["descriptor", "observerRevision"]);
-  const sourceCut = ct === null ? null : Object.freeze({ descriptor: historicalDescriptor(ct.descriptor, { ...s, nativeGeneration: null }), observerRevision: revision(ct.observerRevision) });
-  let previous = after; const ids = new Set<string>();
-  const headers = Object.freeze(array(p.headers, limit).map(v => { const h = header(v, s), c = { revision: h.createdRevision, ordinal: h.appendOrdinal }; if (h.birthWindow !== b.activeWindow || h.kind !== "observation" || ids.has(h.id) || BigInt(h.createdRevision) > BigInt(upperGraphRevision) || (previous !== null && compareCreation(previous, c) >= 0)) invalid(); previous = c; ids.add(h.id); return h; }));
+  let sourceCut: OwnerReflectorPage["sourceCut"] = null;
+  if (ct !== null) {
+    const claimed = plainData(ct.descriptor,["scope","importId","sourceFormat","snapshotDigest","expectedEventCount","expectedEncodedBytes"]);
+    const capturedScope = runtimeScope(claimed.scope);
+    if (capturedScope.nativeGeneration !== null) invalid();
+    for (const k of scopeKeys) if (k !== "nativeGeneration" && capturedScope[k] !== s[k]) invalid();
+    sourceCut = Object.freeze({ descriptor:historicalDescriptor(ct.descriptor,capturedScope),observerRevision:revision(ct.observerRevision) });
+  }
+  let previous = after, headerBytes = 0; const ids = new Set<string>();
+  const headers = Object.freeze(array(p.headers, limit).map(v => { const h = header(v, s), c = { revision: h.createdRevision, ordinal: h.appendOrdinal };
+    headerBytes += Buffer.byteLength(historicalCoreJson(coreHeader(h))); if (headerBytes > maxBytes) invalid();
+    if (h.birthWindow !== b.activeWindow || h.kind !== "observation" || ids.has(h.id) || BigInt(h.createdRevision) > BigInt(upperGraphRevision) || (previous !== null && compareCreation(previous, c) >= 0)) invalid(); previous = c; ids.add(h.id); return h; }));
   const f = plainData(p.frontier, ["kind", "at"], ["at"]);
   let frontier: OwnerReflectorPage["frontier"];
   if (f.kind === "blocked") { plainData(f, ["kind", "at"]); const at = coordinate(f.at); if (BigInt(at.revision) > BigInt(upperGraphRevision) || (previous !== null && compareCreation(previous, at) >= 0)) invalid(); frontier = Object.freeze({ kind: "blocked", at }); }
   else { plainData(f, ["kind"]); if (f.kind !== "end_of_cut" && f.kind !== "page_limit") invalid(); frontier = Object.freeze({ kind: f.kind }); }
   const r = Object.freeze({ binding: b, expectedRevision, after, upperGraphRevision, sourceCut, limit, maxBytes, headers, frontier });
-  const core = { binding: { owner: coreOwner(b.owner), active_window: numeric(b.activeWindow) }, expected_revision: numeric(expectedRevision), after: coreCoordinate(after), upper_graph_revision: numeric(upperGraphRevision), source_cut: sourceCut === null ? null : { descriptor: coreDescriptor(sourceCut.descriptor), observer_revision: numeric(sourceCut.observerRevision) }, limit, max_bytes: maxBytes, headers: headers.map(coreHeader), frontier: frontier.kind === "blocked" ? { kind: "blocked", at: coreCoordinate(frontier.at) } : frontier };
-  if (Buffer.byteLength(historicalCoreJson(core)) > maxBytes) invalid(); return r;
+  if (Buffer.byteLength(historicalCoreJson(coreOwnerReflectorPage(r))) > maxBytes) invalid(); return r;
+}
+const page = captureOwnerReflectorPage;
+export function coreOwnerReflectorPage(p: OwnerReflectorPage) {
+  return { binding:{owner:coreOwner(p.binding.owner),active_window:numeric(p.binding.activeWindow)},
+    expected_revision:numeric(p.expectedRevision),after:coreCoordinate(p.after),upper_graph_revision:numeric(p.upperGraphRevision),
+    source_cut:p.sourceCut === null ? null : {descriptor:coreDescriptor(p.sourceCut.descriptor),observer_revision:numeric(p.sourceCut.observerRevision)},
+    limit:p.limit,max_bytes:p.maxBytes,headers:p.headers.map(coreHeader),
+    frontier:p.frontier.kind === "blocked" ? {kind:"blocked",at:coreCoordinate(p.frontier.at)} : p.frontier };
 }
 function observerBinding(v: unknown, s: RuntimeScope): InstalledObserverBinding {
   const b = plainData(v, ["owner", "scope", "processingStart", "expectedStageRevision", "afterRevision", "capturedRevision", "target", "captureFormat"]);

@@ -83,7 +83,12 @@ function captureInstalled(input: unknown): ReturnType<typeof captureLegacy> {
   if (r.stage !== "installed_observer") invalid();
   const captured = captureLegacy({ stage: "observer", scope: r.scope, sources: r.sources, orientation: [], classificationMode: r.classificationMode, maxOutputBytes: r.maxOutputBytes, ...(Object.hasOwn(r,"provenance") ? { provenance:r.provenance } : {}) });
   const e = plainData(r.expected,["owner","activeWindow"]), expected = { owner:memoryOwner(e.owner), activeWindow:revision(e.activeWindow,true) };
-  const o = plainData(r.ownerOrientation,["purpose","identity","selected"]), i = plainData(o.identity,["owner","window","cut","viewVersion","snapshotDigest"]);
+  const ownerOrientation = captureOwnerOrientation(r.ownerOrientation);
+  const json = text(JSON.stringify({ wireVersion:2,stage:"installed_observer",expected,scope:captured.scope,sources:captured.sources,classificationMode:captured.classificationMode,maxOutputBytes:captured.maxOutputBytes,...(captured.provenance ? {provenance:captured.provenance} : {}),ownerOrientation }),WIRE_BYTES,false);
+  return { ...captured, wireVersion:2, expected, ownerOrientation, json };
+}
+export function captureOwnerOrientation(input: unknown): ProtectedOwnerOrientation {
+  const o = plainData(input,["purpose","identity","selected"]), i = plainData(o.identity,["owner","window","cut","viewVersion","snapshotDigest"]);
   if (o.purpose !== "bounded_orientation") invalid();
   const identity = { owner:memoryOwner(i.owner), window:revision(i.window,true), cut:revision(i.cut), viewVersion:revision(i.viewVersion), snapshotDigest:digest(i.snapshotDigest) };
   const selected: OwnerPriorMemory[] = array(o.selected,64).map(value => {
@@ -94,15 +99,13 @@ function captureInstalled(input: unknown): ReturnType<typeof captureLegacy> {
     return { id:id(v.id), recordKind:v.recordKind, text:text(v.text,65536), sourceTime:timestamp(v.sourceTime), eventTime:timestamp(v.eventTime), importance:v.importance as OwnerPriorMemory["importance"], classification:classification(v.classification),
       headerBinding:{birthWindow:revision(h.birthWindow,true),createdRevision:revision(h.createdRevision,true),appendOrdinal:counter(h.appendOrdinal,"63"),payloadDigest:h.payloadDigest,integrityDigest:digest(h.integrityDigest)} };
   });
-  const ownerOrientation: ProtectedOwnerOrientation = { purpose:"bounded_orientation",identity,selected };
-  const json = text(JSON.stringify({ wireVersion:2,stage:"installed_observer",expected,scope:captured.scope,sources:captured.sources,classificationMode:captured.classificationMode,maxOutputBytes:captured.maxOutputBytes,...(captured.provenance ? {provenance:captured.provenance} : {}),ownerOrientation }),WIRE_BYTES,false);
-  return { ...captured, wireVersion:2, expected, ownerOrientation, json };
+  return deepFreeze({ purpose:"bounded_orientation",identity,selected });
 }
 function capture(input: unknown, installed: boolean) { return installed ? captureInstalled(input) : captureLegacy(input); }
-function orientationBinding(o: ProtectedOwnerOrientation): OwnerOrientationBinding {
-  return { purpose:o.purpose, identity:o.identity, selected:o.selected.map(v=>({role:"owner_orientation",citable:false,id:v.id,recordKind:v.recordKind,headerBinding:v.headerBinding,classification:v.classification})) };
+export function orientationBinding(o: ProtectedOwnerOrientation): OwnerOrientationBinding {
+  return deepFreeze({ purpose:o.purpose, identity:o.identity, selected:o.selected.map(v=>({role:"owner_orientation" as const,citable:false as const,id:v.id,recordKind:v.recordKind,headerBinding:v.headerBinding,classification:v.classification})) });
 }
-function ownerBodyView(v: OwnerPriorMemory) { return { id:v.id,recordKind:v.recordKind,text:v.text,contentDigest:v.headerBinding.payloadDigest,sourceTime:v.sourceTime,eventTime:v.eventTime,importance:v.importance,classification:v.classification }; }
+export function ownerBodyView(v: OwnerPriorMemory) { return { id:v.id,recordKind:v.recordKind,text:v.text,contentDigest:v.headerBinding.payloadDigest,sourceTime:v.sourceTime,eventTime:v.eventTime,importance:v.importance,classification:v.classification }; }
 function schemaObject(input: unknown): Data {
   const s = plainData(input, ["type", "properties", "required", "additionalProperties"]);
   if (s.type !== "object" || s.additionalProperties !== false) invalid();
@@ -112,7 +115,7 @@ function schemaObject(input: unknown): Data {
   if (new Set(required).size !== required.length || !same([...required].sort(), Object.keys(p).sort())) invalid();
   return p as Data;
 }
-function validateTools(input: unknown, stage: RecorderStage): readonly StageTool[] {
+export function validateTools(input: unknown, stage: RecorderStage): readonly StageTool[] {
   const names = stage === "observer" ? ["validate_source_entry_ids", "record_observations"] : ["validate_supporting_observation_ids", "record_reflections"];
   const descriptions = ["Read-only check of exact supplied reference IDs; not authorization or semantic support", "Replace the complete staged proposal; not persistence or coverage"];
   const tools = array(input, 2); if (tools.length !== 2) invalid();
