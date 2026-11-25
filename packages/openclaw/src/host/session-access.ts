@@ -45,8 +45,8 @@ import { intakeSessionHistory } from "./session-history-intake.ts";
 import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
 import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
 import { prepareSessionInstalledObserver } from "./installed-observer-execution.ts";
-import { runSessionInstalledObserverPublication } from "../workers.ts";
-import type { createNativeStageWorkers, InstalledObserverPublicationResult } from "../workers.ts";
+import { runSessionInstalledReflectorPublication, runSessionInstalledObserverPublication } from "../workers.ts";
+import type { createNativeStageWorkers, InstalledObserverPublicationResult, InstalledReflectorPublicationResult } from "../workers.ts";
 import { prepareSessionHistoricalObserver } from "./session-history-observer.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
 import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
@@ -114,6 +114,8 @@ export interface SessionAccess {
   prepareInstalledObserverExecution?(scope: RuntimeScope): ReturnType<typeof prepareSessionInstalledObserver>;
   /** Trusted one-unit background publication. Bounded status, no draft resubmission. */
   publishInstalledObserver?(scope: RuntimeScope): Promise<InstalledObserverPublicationResult>;
+  /** Background-only common Reflector. One exact owner page and atomic publication. */
+  publishInstalledReflector?(scope: RuntimeScope): Promise<InstalledReflectorPublicationResult>;
   /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
   prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
   /** Service-only exact accepted source unit. No model, publication or advancement grant. */
@@ -144,6 +146,9 @@ export interface SessionAccessOptions {
   loadInstalledObserverCandidate?(): Promise<Pick<NativeBinding, "prepareInstalledObserverCandidate">>;
   /** Trusted construction-time worker owner, never caller-selected per wake. */
   installedObserverWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledObserver">;
+  /** Internal matched native pair and fixed worker owner. No public registration. */
+  loadInstalledReflectorCandidate?(): Promise<Pick<NativeBinding, "prepareInstalledReflectorCandidate">>;
+  installedReflectorWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledReflector">;
   /** Actor-only live native authority. Background stages intentionally omit it. */
   assertActorInvocationCurrent?: () => void;
   /** Projection-only live callback authority. Mutually exclusive with actor mode. */
@@ -178,6 +183,7 @@ export async function createSessionAccess(activation: SessionActivation, options
     ...(raw.storePath === undefined ? {} : { storePath: text(raw.storePath, 4096) }) });
   const { host } = options;
   const installedWorker = options.installedObserverWorkers && Object.freeze({ runInstalledObserver: options.installedObserverWorkers.runInstalledObserver.bind(options.installedObserverWorkers) });
+  const reflectorWorker = options.installedReflectorWorkers && Object.freeze({ runInstalledReflector: options.installedReflectorWorkers.runInstalledReflector.bind(options.installedReflectorWorkers) });
   const controller = new AbortController(), invalidators = new Set<() => void>(), boundaries = new Set<PolicyBoundary>();
   const pending = new Set<Promise<unknown>>();
   let closed = false;
@@ -958,6 +964,15 @@ export async function createSessionAccess(activation: SessionActivation, options
           return supervise(() => prepareSessionOwnerOrientation({ scope, identity, store, revision: env.revision,
             live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
             loadSelection: options.loadOwnerMemorySelection! }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemorySelection && options.loadInstalledReflectorCandidate && reflectorWorker ? {
+        publishInstalledReflector(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => runSessionInstalledReflectorPublication({ scope, identity, store, revision: env.revision,
+            config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledReflectorCandidate! }, reflectorWorker));
         },
       } : {}),
       ...(!foregroundCurrent && options.config.backfill.enabled ? {

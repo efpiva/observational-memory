@@ -56,7 +56,7 @@ export interface ManifestItem {
 export type InputManifest = readonly ManifestItem[];
 export type GuardAction =
   | "source_access" | "record_access" | "search_rank" | "model_request"
-  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "commit";
+  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "commit";
 export interface EmbeddingProfileBinding {
   readonly protocol: "openai-compatible";
   readonly provider: string;
@@ -115,8 +115,22 @@ export interface InstalledObserverDisclosureRequest {
     readonly sourceAuthorityDigest: string;
   };
 }
-export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | {
-  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure">;
+/** Exact owner-page model disclosure. Manifest is caller context, not source identity. */
+export interface InstalledReflectorDisclosureRequest {
+  readonly action: "installed_reflector_disclosure";
+  readonly manifest: InputManifest;
+  readonly disclosure: {
+    readonly version: 1;
+    readonly owner: import("../runtime-store.ts").MemoryOwnerBinding;
+    readonly pageDigest: string;
+    readonly inventoryDigest: string;
+    readonly candidateDigest: string;
+    readonly promptVersion: "om-reflector-v5";
+    readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
+  };
+}
+export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | InstalledReflectorDisclosureRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure">;
   readonly manifest: InputManifest;
   readonly proposed?: Classification;
 };
@@ -169,6 +183,7 @@ export type Outcome<T> =
 export interface PolicyHost {
   readonly apiVersion: 3;
   readonly installedObserverDisclosureVersion?: 1;
+  readonly installedReflectorDisclosureVersion?: 1;
   resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
@@ -178,6 +193,7 @@ export interface PolicyHost {
 export interface Policy {
   readonly apiVersion: 3;
   readonly installedObserverDisclosureVersion?: 1;
+  readonly installedReflectorDisclosureVersion?: 1;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
   authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;

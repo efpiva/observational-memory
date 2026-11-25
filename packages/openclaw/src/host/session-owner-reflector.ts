@@ -13,11 +13,16 @@ const refuse = (): never => { throw Error("OM_OWNER_REFLECTOR_REFUSED"); };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** One native frozen page for historical and accepted originals, without source hydration. */
-export async function prepareSessionOwnerReflector(input: {
+type PreparationInput = {
   scope: Readonly<RuntimeScope>; identity: StorageIdentity; store: RuntimeStore; revision: string;
   live(): void; current(): Promise<{ readonly storePath: string; readonly placement: Placement }>;
   subscribe(invalidate: () => void): () => void;
-}): Promise<ProtectedOwnerReflector> {
+};
+export async function prepareSessionOwnerReflector(input: PreparationInput): Promise<ProtectedOwnerReflector> {
+  return (await prepareSessionOwnerReflectorAuthority(input)).protected;
+}
+/** Internal metadata-only renewal retains the original frozen page. */
+export async function prepareSessionOwnerReflectorAuthority(input: PreparationInput) {
   const { scope, store } = input, scoped = Object.freeze({ databasePath: input.identity.databasePath, scope });
   const policy = createSessionHistoryPolicy(input), placement = await input.current(); input.live();
   async function current() {
@@ -70,6 +75,11 @@ export async function prepareSessionOwnerReflector(input: {
   await renew(); input.live();
   // A nonempty prefix remains usable even when its next coordinate is blocked.
   // Renewal deliberately never re-prepares or expands this frozen page.
-  return Object.freeze({ status: bodies.length ? "ready" : page.frontier.kind === "blocked" ? "blocked" : "empty",
+  const protectedInput: ProtectedOwnerReflector = Object.freeze({ status: bodies.length ? "ready" : page.frontier.kind === "blocked" ? "blocked" : "empty",
     page, bodies: Object.freeze(bodies) });
+  return Object.freeze({ protected: protectedInput, renew, async renewAfterIssue() {
+    // Publication advanced the frontier. Never renew the stale pre-write cursor.
+    if (!same(await binding(), owner)) return refuse();
+    await current(); input.live();
+  } });
 }

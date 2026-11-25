@@ -3,7 +3,7 @@ import { observeOperation } from "./telemetry.ts";
 import type { TelemetryObserver } from "./telemetry.ts";
 import type { Admission, InputManifest, PolicyBoundary, PolicyScope } from "@efpiva/observational-memory/policy/types";
 import { policyScope, scope } from "@efpiva/observational-memory/recording-wire";
-import type { EvidenceTimestamp, RecorderDraft } from "@efpiva/observational-memory/recording-wire";
+import type { DraftFields, EvidenceTimestamp } from "@efpiva/observational-memory/recording-wire";
 import type { MemoryRecord, RuntimeResult, RuntimeScope } from "@efpiva/observational-memory/runtime-store";
 import type { ServiceDriveContext } from "./service.ts";
 import type { CandidateInventory, StageCandidateRequest } from "@efpiva/observational-memory/stage-candidate";
@@ -36,7 +36,7 @@ function sharedTime(times: readonly EvidenceTimestamp[]): EvidenceTimestamp {
   return first?.kind === "unix_millis" && times.every(t => t.kind === "unix_millis" && t.value === first.value) ? first : unknownTime;
 }
 /** Shared draft conversion. Admission stays operation-owned, with no inferred label. */
-export function admittedStageRecord(record: RecorderDraft, admitted: Admission, derivation: MemoryRecord["derivation"], times: readonly EvidenceTimestamp[]): MemoryRecord {
+export function admittedStageRecord(record: DraftFields, admitted: Admission, derivation: MemoryRecord["derivation"], times: readonly EvidenceTimestamp[]): MemoryRecord {
   return { id: randomUUID(), text: record.text, derivation, metadata: {
     sourceTime: sharedTime(times), eventTime: unknownTime, importance: record.importance,
     proposedClassification: admitted.proposed, admittedClassification: admitted.admitted, policyRevision: null, explanation: null,

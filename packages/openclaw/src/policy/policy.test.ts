@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createPolicyBoundary } from "./boundary.ts";
 import { standalonePolicyFactory } from "./standalone.ts";
 import { canonical } from "../worker-input.ts";
-import type { InstalledObserverDisclosureRequest } from "@efpiva/observational-memory/policy/types";
+import type { InstalledReflectorDisclosureRequest, InstalledObserverDisclosureRequest } from "@efpiva/observational-memory/policy/types";
 import { prepareEmbedding } from "../host/embeddings.ts";
 import { POLICY_LIMITS } from "@efpiva/observational-memory/policy/types";
 import type {
@@ -149,6 +149,43 @@ test("installed disclosure codec binds synthetic metadata without exposing a ser
       try { denied(await old.guard(request, () => { effects++; })); } finally { old.dispose(); }
     }
     assert.equal(effects, 2);
+  } finally { boundary.dispose(); }
+});
+
+test("owner Reflector disclosure is exact, stage-distinct and additive default-deny on both API-3 sides", async () => {
+  const { nativeGeneration: _generation, ...owner } = scope;
+  const request: InstalledReflectorDisclosureRequest = { action: "installed_reflector_disclosure",
+    manifest: [{ ...item("read", nc, "om-installed-reflector-inventory-v1"), contentDigest: "b".repeat(64) }],
+    disclosure: { version: 1, owner: { owner, activeWindow: "1" }, pageDigest: "a".repeat(64), inventoryDigest: "b".repeat(64), candidateDigest: "c".repeat(64),
+      promptVersion: "om-reflector-v5", worker: { agentId: "om-worker", provider: "synthetic", model: "synthetic", api: "openai-responses" } } };
+  const host: PolicyHost = { apiVersion: 3, installedReflectorDisclosureVersion: 1,
+    resolvePolicyContext: () => ({ scope, policyRevision: "synthetic", classificationMode: "not_configured", trustedCaller: "observational-memory" }),
+    authorizeAccess: binding => ({ status: canonical(binding.request) === canonical(request) ? "allowed" : "denied" }),
+    attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  let effects = 0;
+  const boundary = allowed(createPolicyBoundary(scope, host));
+  try {
+    allowed(await boundary.guard(request, () => { effects++; }));
+    for (const change of [
+      (r: any) => { r.manifest = []; }, (r: any) => { r.manifest[0].kind = "observation"; },
+      (r: any) => { r.disclosure.owner.owner.nativeGeneration = "fabricated"; }, (r: any) => { r.disclosure.owner.activeWindow = "2"; },
+      (r: any) => { r.disclosure.owner.owner.sessionId = "other"; }, (r: any) => { r.disclosure.pageDigest = "d".repeat(64); },
+      (r: any) => { r.disclosure.inventoryDigest = "d".repeat(64); }, (r: any) => { r.disclosure.candidateDigest = "d".repeat(64); },
+      (r: any) => { r.disclosure.worker.api = "openai-completions"; }, (r: any) => { r.disclosure.worker.model = "other"; },
+      (r: any) => { r.disclosure.promptVersion = "om-observer-v5"; }, (r: any) => { r.disclosure.extra = true; },
+      (r: any) => { r.disclosure.sourceAuthorityDigest = "e".repeat(64); },
+    ]) {
+      const changed = structuredClone(request); change(changed);
+      assert.notEqual((await boundary.guard(changed, () => { effects++; })).status, "allowed");
+    }
+    for (const action of ["model_request", "source_access", "installed_observer_disclosure"] as const)
+      assert.notEqual((await boundary.guard({ ...request, action } as any, () => { effects++; })).status, "allowed");
+    for (const [h, p] of [[{ ...host, installedReflectorDisclosureVersion: undefined }, standalonePolicyFactory], [host, permissivePolicy()],
+      [{ ...host, installedReflectorDisclosureVersion: undefined, installedObserverDisclosureVersion: 1 }, permissivePolicy({ installedObserverDisclosureVersion: 1 })]] as const) {
+      const old = allowed(createPolicyBoundary(scope, h, p));
+      try { denied(await old.guard(request, () => { effects++; })); } finally { old.dispose(); }
+    }
+    assert.equal(effects, 1);
   } finally { boundary.dispose(); }
 });
 

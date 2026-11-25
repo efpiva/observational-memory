@@ -638,9 +638,10 @@ test("owner orientation: complete-view cumulative budget stops hydration before 
 const executionLoaders = {
   loadOwnerMemorySelection: async () => orientationNative,
   loadInstalledObserverCandidate: async () => orientationNative,
+  loadInstalledReflectorCandidate: async () => orientationNative,
 };
 function installedWorker(x: Awaited<ReturnType<typeof fixture>>, opts: {
-  afterRun?: () => void | Promise<void>; beforeWorkspace?: () => void; empty?: boolean;
+  afterRun?: () => void | Promise<void>; beforeWorkspace?: () => void; empty?: boolean; noSubmission?: boolean;
   binding?: Pick<ReturnType<typeof loadNativeBinding>, "prepareStageCandidate" | "createRecorder">;
 } = {}) {
   const calls: NativeStageParams[] = [], retained: NativeStageTool[][] = [];
@@ -656,12 +657,15 @@ function installedWorker(x: Awaited<ReturnType<typeof fixture>>, opts: {
         const event = { runId: p.runId, sessionId: p.sessionId, provider: p.provider, model: p.model,
           systemPrompt: p.extraSystemPrompt, prompt: p.prompt, historyMessages: [], imagesCount: 0, tools };
         worker.inputObserver(event, p); responsesTurn(p, worker, 1);
-        const body = JSON.parse(p.prompt), sourceId = body.sourceFields.sources[0].sourceId;
+        const body = JSON.parse(p.prompt), reflector = body.stage === "reflector";
+        const sourceId = reflector ? body.observations[0].id : body.sourceFields.sources[0].sourceId;
+        assert.deepEqual(p.toolsAllow, reflector ? ["validate_supporting_observation_ids", "record_reflections"] : ["validate_source_entry_ids", "record_observations"]);
+        assert.equal(p.terminalReplyExpectation, "optional");
         assert.equal((await tools[0].execute("source", { ids: [sourceId] })).details && true, true);
         // Owner prior is context only, never citable through the fixed recorder.
         if (body.orientation.length) assert.equal((await tools[0].execute("owner", { ids: [body.orientation[0].id] })).content[0].text.includes('"status":"error"'), true);
-        await tools[1].execute("record", { outcome: "complete", records: opts.empty ? [] : [{ text: "Synthetic unadmitted extraction", importance: "high",
-          proposedClassification: { state: "not_configured" }, sourceEntryIds: [sourceId] }] });
+        if (!opts.noSubmission) await tools[1].execute("record", { outcome: "complete", records: opts.empty ? [] : [{ text: "Synthetic unadmitted extraction", importance: "high",
+          proposedClassification: { state: "not_configured" }, ...(reflector ? { supportingObservationIds: body.observations.map((v: { id: string }) => v.id) } : { sourceEntryIds: [sourceId] }) }] });
         responsesTurn(p, worker, 2);
         await opts.afterRun?.(); return clean(p, event, tools);
       } },
@@ -1368,4 +1372,181 @@ test("common Reflector: unfinished fragments block, while a preceding frozen pre
     assert.equal(blocked.status, "blocked"); assert.equal(blocked.page.frontier.kind, "blocked"); assert.deepEqual(blocked.bodies, []);
     assert.deepEqual(await readFile(owned.databasePath), blockedBefore);
   } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("common installed Reflector: real shared Observer handoff, noncitable orientation, lineage and durable witnesses", async () => {
+  const x = await fixture(true, 2, true, true), runner = installedWorker(x);
+  let access: SessionAccess | undefined, pages = 0, writes = 0;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    const runtime: RuntimeStore = { ...x.store,
+      async prepareOwnerReflector(r) { pages++; return x.store.prepareOwnerReflector(r); },
+      async commitOwnerReflector(r) { writes++; return x.store.commitOwnerReflector(r); },
+    };
+    const a = await x.attach(runtime, { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker }); access = a.access;
+    await access.intakeHistory!(a.scope);
+    const history = await access.publishInstalledObserver!(a.scope);
+    assert.equal(history.status, "saved", JSON.stringify(history)); if (!("progress" in history)) assert.fail();
+    const historyId = history.progress.recordIds[0], scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    assert.deepEqual(await access.publishInstalledObserver!(a.scope), { status: "no_work", reason: "pending_reflector" });
+    const reflected = await access.publishInstalledReflector!(a.scope);
+    assert.equal(reflected.status, "saved", JSON.stringify(reflected)); if (!("progress" in reflected)) assert.fail();
+    assert.equal(reflected.records, 1); assert.equal(pages, 1); assert.equal(writes, 1);
+    const historyReflection = reflected.progress.recordIds[0], firstBody = JSON.parse(runner.calls[1].prompt);
+    assert.deepEqual(firstBody.observations.map((v: { id: string }) => v.id), [historyId]);
+    assert.deepEqual(firstBody.orientation, [], "exact overlap appears once, as citable evidence");
+    const accepted = await access.publishInstalledObserver!(a.scope);
+    assert.equal(accepted.status, "saved", JSON.stringify(accepted)); if (!("progress" in accepted) || accepted.source !== "accepted") assert.fail();
+    const acceptedId = accepted.progress.recordIds[0];
+    const next = await access.publishInstalledReflector!(a.scope);
+    assert.equal(next.status, "saved", JSON.stringify(next)); if (!("progress" in next)) assert.fail();
+    const body = JSON.parse(runner.calls[3].prompt);
+    assert.deepEqual(body.observations.map((v: { id: string }) => v.id), [acceptedId]);
+    assert.deepEqual(new Set(body.orientation.map((v: { id: string }) => v.id)), new Set([historyId, historyReflection]));
+    // The fake host attempted to preflight the orientation ID. The real paired
+    // recorder refused it, but accepted only the actual new original below.
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const snapshot = ok(await reopened.readOwnerActiveMemorySnapshot({ ...scoped, owner: expected.owner, window: expected.activeWindow, upperRevision: null }));
+    const header = snapshot.active.find(v => v.header.id === next.progress.recordIds[0])!.header;
+    assert.deepEqual(header.lineage.map(e => e.kind === "memory" ? e.id : null), [acceptedId]);
+    const record = ok(await reopened.readOwnerRecordBound({ ...scoped, header, upperRevision: snapshot.cut, maxBytes: ownerBytes })); assert.ok(record);
+    assert.deepEqual(record.record.derivation, { kind: "reflection", observationIds: [acceptedId] });
+    assert.deepEqual(record.record.metadata.admittedClassification, { kind: "not_configured" });
+    const acceptedHeader = snapshot.active.find(v => v.header.id === acceptedId)!.header;
+    const acceptedRecord = ok(await reopened.readOwnerRecordBound({ ...scoped, header: acceptedHeader, upperRevision: snapshot.cut, maxBytes: ownerBytes })); assert.ok(acceptedRecord);
+    assert.deepEqual(record.record.metadata.sourceTime, acceptedRecord.record.metadata.sourceTime);
+    const progress = ok(await reopened.readOwnerReflectorProgress(owned));
+    assert.equal(progress.revision, "2"); assert.deepEqual(progress.lastResult, next.progress);
+    assert.ok(progress.lastBatchId); assert.match(progress.lastBatchDigest!, /^[a-f0-9]{64}$/);
+    assert.deepEqual(progress.after, { revision: acceptedHeader.createdRevision, ordinal: acceptedHeader.appendOrdinal });
+    await access.dispose();
+    const b = await x.attach(reopened, { ...executionLoaders, installedReflectorWorkers: runner.worker }); access = b.access;
+    const before = await readFile(scoped.databasePath);
+    assert.deepEqual(await access.publishInstalledReflector!(b.scope), { status: "no_work", reason: "empty" });
+    assert.deepEqual(await readFile(scoped.databasePath), before); assert.equal(runner.calls.length, 4); assert.equal(pages, 2); assert.equal(writes, 2);
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+for (const mode of ["empty", "no_submission", "pre-dispatch", "stale", "lost", "malformed", "late-close", "dispose"] as const)
+test(`common installed Reflector ${mode}: exact page, retained Observer progress, bounded issue`, async () => {
+  const x = await fixture(false, 2, true, true), entered = gate(), release = gate();
+  let access: SessionAccess | undefined, writes = 0, abandoned = 0, draftReturned = false;
+  const observer = installedWorker(x);
+  const runner = installedWorker(x, { empty: mode === "empty", noSubmission: mode === "no_submission",
+    beforeWorkspace() { if (mode === "pre-dispatch") access!.close(); } });
+  try {
+    const runtime: RuntimeStore = { ...x.store,
+      async readOwnerReflectorProgress(r) {
+        const reply = await x.store.readOwnerReflectorProgress(r);
+        return mode === "stale" && draftReturned && reply.status === "ok" ? { ...reply, result: { ...reply.result, revision: "1" } } : reply;
+      },
+      async commitOwnerReflector(r) {
+        writes++; const reply = await x.store.commitOwnerReflector(r);
+        if (mode === "lost") throw Error("synthetic lost response after commit");
+        if (mode === "malformed" && reply.status === "ok") return { ...reply, result: { ...reply.result, recordIds: [] } };
+        if (mode === "late-close") access!.close();
+        if (mode === "dispose") { entered.release(); await release.promise; }
+        return reply;
+      },
+    };
+    const a = await x.attach(runtime, { ...executionLoaders, installedObserverWorkers: observer.worker,
+      loadInstalledReflectorCandidate: async () => ({ async prepareInstalledReflectorCandidate(r) {
+        const pair = await orientationNative.prepareInstalledReflectorCandidate(r);
+        if (pair.status !== "candidate") return pair;
+        return Object.freeze({ ...pair, recorder: { preflight: pair.recorder.preflight.bind(pair.recorder), submit: pair.recorder.submit.bind(pair.recorder),
+          finish: pair.recorder.finish.bind(pair.recorder), abandon() { abandoned++; pair.recorder.abandon(); } } });
+      } }),
+      installedReflectorWorkers: { async runInstalledReflector(ticket) { const result = await runner.worker.runInstalledReflector(ticket); draftReturned = true; return result; } },
+    }); access = a.access;
+    const saved = await access.publishInstalledObserver!(a.scope); assert.equal(saved.status, "saved", JSON.stringify(saved));
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope }, expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    const observerProgress = ok(await x.store.readInstalledObserverProgress(owned)), before = await readFile(scoped.databasePath);
+    const pending = access.publishInstalledReflector!(a.scope);
+    if (mode === "dispose") {
+      await entered.promise;
+      let joined = false; const disposing = access.dispose().then(() => { joined = true; });
+      await Promise.resolve(); assert.equal(joined, false); release.release();
+      assert.deepEqual(await pending, { status: "unconfirmed" }); await disposing;
+    } else {
+      const result = await pending;
+      assert.equal(result.status, mode === "empty" ? "clean_empty" : ["lost", "malformed", "late-close"].includes(mode) ? "unconfirmed" : "refused", JSON.stringify(result));
+    }
+    const issued = ["empty", "lost", "malformed", "late-close", "dispose"].includes(mode);
+    assert.equal(writes, Number(issued)); assert.equal(runner.calls.length, mode === "pre-dispatch" ? 0 : 1); assert.ok(abandoned > 0);
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    assert.deepEqual(ok(await reopened.readInstalledObserverProgress(owned)), observerProgress, "Observer publication is never rolled back");
+    const progress = ok(await reopened.readOwnerReflectorProgress(owned)); assert.equal(progress.revision, issued ? "1" : "0");
+    if (!issued) assert.deepEqual(await readFile(scoped.databasePath), before);
+    else {
+      assert.equal(progress.lastResult?.recordIds.length, mode === "empty" ? 0 : 1);
+      if (mode === "empty") assert.equal(progress.lastResult!.graphRevision, "1", "clean-empty examines without adding graph records");
+      await access.dispose();
+      const b = await x.attach(reopened, { ...executionLoaders, installedReflectorWorkers: runner.worker }); access = b.access;
+      assert.deepEqual(await access.publishInstalledReflector!(b.scope), { status: "no_work", reason: "empty" });
+      assert.equal(writes, 1); assert.equal(runner.calls.length, 1, "unconfirmed effects are never blindly replayed");
+    }
+  } finally { release.release(); await observer.worker.dispose(); await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+test("common installed Reflector: processes one eligible prefix, never passes an unfinished fragment barrier", async () => {
+  const x = await fixture(true, 2, true, true), runner = installedWorker(x);
+  let access: SessionAccess | undefined, pages = 0, writes = 0;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    x.events[1].message.content = "synthetic fragment-only text ".repeat(4000);
+    const runtime: RuntimeStore = { ...x.store,
+      async prepareOwnerReflector(r) { pages++; return x.store.prepareOwnerReflector(r); },
+      async commitOwnerReflector(r) { writes++; return x.store.commitOwnerReflector(r); },
+    };
+    const a = await x.attach(runtime, { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker }); access = a.access;
+    await access.intakeHistory!(a.scope);
+    const prefix = await access.publishInstalledObserver!(a.scope); assert.equal(prefix.status, "saved", JSON.stringify(prefix)); if (!("progress" in prefix)) assert.fail();
+    const partial = await access.publishInstalledObserver!(a.scope); assert.equal(partial.status, "saved", JSON.stringify(partial)); if (!("progress" in partial)) assert.fail();
+    assert.ok("nextOrdinal" in partial.progress.cursor && partial.progress.cursor.fragment);
+    const saved = await access.publishInstalledReflector!(a.scope); assert.equal(saved.status, "saved", JSON.stringify(saved));
+    assert.deepEqual(JSON.parse(runner.calls[2].prompt).observations.map((v: { id: string }) => v.id), prefix.progress.recordIds);
+    const before = await readFile(access.identity.databasePath);
+    assert.deepEqual(await access.publishInstalledReflector!(a.scope), { status: "no_work", reason: "blocked" });
+    assert.equal(runner.calls.length, 3); assert.equal(pages, 2); assert.equal(writes, 1);
+    assert.deepEqual(await readFile(access.identity.databasePath), before);
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope }, expected = ok(await x.store.readMemoryOwnerBinding(scoped));
+    const association = ok(await x.store.readBackfillImport({ ...scoped, expected })); assert.ok(association);
+    const progress = ok(await x.store.readInstalledHistoricalObserverProgress({ ...scoped, expected, scope: association.storage.descriptor.scope, descriptor: association.storage.descriptor }));
+    assert.deepEqual(progress.lastResult, partial.progress);
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+test("common installed Reflector: benign graph growth does not re-page or replace the frozen evidence cut", async () => {
+  const x = await fixture(false, 2, true, true), observer = installedWorker(x);
+  let access: SessionAccess | undefined, pages = 0, concurrentError: unknown;
+  const runner = installedWorker(x, { async afterRun() {
+    try {
+    const scoped = { databasePath: access!.identity.databasePath, scope: savedScope! }, expected = ok(await x.store.readMemoryOwnerBinding(scoped));
+    const turn = x.f.turn("future");
+    Object.assign(turn.admission, { entryId: "future-user", rawSeq: 4, activeMessagePosition: 4, effectiveParentId: "terminal", logicalTurnId: "future" });
+    Object.assign(turn.terminal, { entryId: "future-end", rawSeq: 5, activeMessagePosition: 5, effectiveParentId: "future-user" });
+    const captured = ownTurn(turn);
+    ok(await x.store.capture({ ...scoped, target: descriptor(captured, savedScope!.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: captured.messagesJson }));
+    const prepared = ok(await x.store.prepareInstalledObserver({ ...scoped, expected, maxBytes: ownerBytes }));
+    assert.equal(prepared.status, "ready"); if (prepared.status !== "ready") assert.fail();
+    // Synthetic concurrent writer, not a substitute for this journey's shared
+    // Observer or the common Reflector under test.
+    ok(await x.store.commitInstalledObserver({ ...scoped, expected, input: prepared.input, batchId: "concurrent-new-original",
+      records: [priorRecord("future-original", "new unrelated original", { kind: "observation", sources: [prepared.input.messages[0].binding.source] })] }));
+    } catch (error) { concurrentError = error; throw error; }
+  } });
+  let savedScope: Awaited<ReturnType<typeof x.attach>>["scope"] | undefined;
+  try {
+    const a = await x.attach({ ...x.store, async prepareOwnerReflector(r) { pages++; return x.store.prepareOwnerReflector(r); } },
+      { ...executionLoaders, installedObserverWorkers: observer.worker, installedReflectorWorkers: runner.worker }); access = a.access; savedScope = a.scope;
+    const observed = await access.publishInstalledObserver!(a.scope); assert.equal(observed.status, "saved", JSON.stringify(observed)); if (!("progress" in observed)) assert.fail();
+    const reflected = await access.publishInstalledReflector!(a.scope); assert.ifError(concurrentError); assert.equal(reflected.status, "saved", JSON.stringify(reflected)); if (!("progress" in reflected)) assert.fail();
+    assert.equal(pages, 1); assert.equal(runner.calls.length, 1);
+    assert.deepEqual(JSON.parse(runner.calls[0].prompt).observations.map((v: { id: string }) => v.id), observed.progress.recordIds);
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope }, expected = ok(await x.store.readMemoryOwnerBinding(scoped));
+    const page = ok(await loadNativeBinding(addonPath).runtimeStore.prepareOwnerReflector({ ...scoped, expected, limit: 64, maxBytes: ownerBytes }));
+    assert.deepEqual(page.headers.map(h => h.id), ["future-original"]);
+    assert.deepEqual(page.after, reflected.progress.after);
+  } finally { await observer.worker.dispose(); await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });

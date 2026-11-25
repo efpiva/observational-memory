@@ -3,10 +3,12 @@ import { types } from "node:util";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
 import { array } from "@efpiva/observational-memory/recording-wire";
 import type { OwnerOrientationBinding, StageCandidateResult } from "@efpiva/observational-memory/stage-candidate";
+import type { OwnerReflectorCandidate } from "@efpiva/observational-memory/bridge";
 import type { MaintenanceCandidateResult } from "@efpiva/observational-memory/maintenance-candidate";
 
 type Data = Record<string, any>;
-type Candidate = Pick<Extract<StageCandidateResult | MaintenanceCandidateResult, { status: "candidate" }>,  "systemPrompt" | "body" | "tools" | "inputInventory" | "promptVersion"> & { readonly ownerOrientationBinding?: OwnerOrientationBinding };
+type Candidate = Pick<Extract<StageCandidateResult | MaintenanceCandidateResult, { status: "candidate" }>, "systemPrompt" | "body" | "tools" | "inputInventory" | "promptVersion"> & { readonly ownerOrientationBinding?: OwnerOrientationBinding } | OwnerReflectorCandidate;
+const isReflector = (candidate: Candidate): candidate is OwnerReflectorCandidate => "stage" in candidate && candidate.stage === "installed_reflector";
 function invalid(): never { throw new Error("OM_UNSUPPORTED_INPUT"); }
 export const inputHash = (s: string): string => createHash("sha256").update(s).digest("hex");
 /** Read only named own data properties. In particular, never inspect native tool methods
@@ -110,12 +112,13 @@ export interface PreparedObservation {
   readonly observationHash: string;
 }
 export interface PreparedInputReceipt extends PreparedObservation {
-  readonly version: 1; readonly profile: "openclaw-2026.11.5-llm-input-v1" | "openclaw-2026.11.5-installed-observer-input-v1"; readonly promptVersion: string;
+  readonly version: 1; readonly profile: "openclaw-2026.11.5-llm-input-v1" | "openclaw-2026.11.5-installed-observer-input-v1" | "openclaw-2026.11.5-installed-reflector-input-v1"; readonly promptVersion: string;
   readonly agentId: string; readonly runId: string; readonly requestedSessionId: string;
   readonly effectiveSessionId: string; readonly sessionKey: string;
   readonly budget: Readonly<Record<string, number | string | boolean>>;
 }
 export function candidateManifestHash(candidate: Candidate): string {
+  if (isReflector(candidate)) return inputHash(`om-installed-reflector-owner-inventory-v1\0${canonical({ page: candidate.recorderRequest.binding, observations: candidate.inputInventory, ownerOrientation: candidate.ownerOrientationBinding })}`);
   return "ownerOrientationBinding" in candidate
     ? inputHash(`om-installed-observer-source-owner-inventory-v1\0${canonical({ sources: candidate.inputInventory, ownerOrientation: candidate.ownerOrientationBinding })}`)
     : inputHash(JSON.stringify(candidate.inputInventory));
@@ -185,6 +188,6 @@ export function correlatePreparedInput(observed: PreparedObservation, native: un
     || b.promptBudgetBeforeReserve !== b.contextTokenBudget - b.effectiveReserveTokens || b.estimatedPromptTokens > b.promptBudgetBeforeReserve
     || b.remainingPromptBudgetTokens !== b.promptBudgetBeforeReserve - b.estimatedPromptTokens || b.overflowTokens !== 0
     || (a.contextTokens !== undefined && a.contextTokens !== b.contextTokenBudget)) invalid();
-  return freeze({ ...observed, version: 1, profile: "ownerOrientationBinding" in candidate ? "openclaw-2026.11.5-installed-observer-input-v1" : "openclaw-2026.11.5-llm-input-v1", promptVersion: candidate.promptVersion,
+  return freeze({ ...observed, version: 1, profile: isReflector(candidate) ? "openclaw-2026.11.5-installed-reflector-input-v1" : "ownerOrientationBinding" in candidate ? "openclaw-2026.11.5-installed-observer-input-v1" : "openclaw-2026.11.5-llm-input-v1", promptVersion: candidate.promptVersion,
     agentId: identity.agentId, runId: identity.runId, requestedSessionId: identity.sessionId, effectiveSessionId, sessionKey: identity.sessionKey, budget: { ...b } });
 }

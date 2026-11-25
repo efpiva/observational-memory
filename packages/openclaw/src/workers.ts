@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
-import type { CandidateSource, NativeBinding, StageCandidateRequest } from "@efpiva/observational-memory/bridge";
+import type { OwnerReflectorCandidate, OwnerReflectorRecorder, OwnerReflectorFinishResult, CandidateSource, NativeBinding, StageCandidateRequest } from "@efpiva/observational-memory/bridge";
 import type { OmConfig } from "./config.ts";
 import { PLUGIN_ID } from "./host/capture-data.ts";
 import { selectHostProfile } from "./host/profile.ts";
@@ -31,11 +31,14 @@ import { createPolicyBoundary } from "./policy/boundary.ts";
 import type { CaptureHost } from "./host/accepted-capture.ts";
 import { prepareSessionHistoricalObserverAuthority } from "./host/session-history-observer.ts";
 import { prepareSessionOwnerOrientationAuthority } from "./host/session-owner-orientation.ts";
-import { admittedStageRecord, sameScope as sameStageScope } from "./stage-publication.ts";
+import { admittedStageRecord, canonicalScope, sameScope as sameStageScope } from "./stage-publication.ts";
 import { historyHash } from "./host/session-history-policy.ts";
 import { prepareSessionAcceptedDeliveryAuthority } from "./host/session-accepted-delivery.ts";
 import { ACCEPTED_MESSAGE_PROFILE } from "./host/source-content.ts";
 import { selectAcceptedBatchFields } from "./host/source-prepare.ts";
+import { prepareSessionOwnerReflectorAuthority } from "./host/session-owner-reflector.ts";
+import { reflectorDisclosureRequest } from "./policy/installed-reflector-binding.ts";
+import type { OwnerReflectorCommitResult } from "@efpiva/observational-memory/runtime-store";
 
 export type InstalledObserverPublicationResult =
   | Readonly<{ status: "saved" | "clean_empty" | "exclusions_only"; records: number } & (
@@ -99,12 +102,17 @@ export type NativeMaintenanceResult = { readonly status: "error"; readonly code:
   readonly deliveredManifest: InputManifest; readonly fullReads: readonly MaintenanceFullRead[];
   readonly sourceHeaders: readonly CapturedSourceHeader[];
 };
-type WorkerResult = NativeStageResult | NativeMaintenanceResult;
+export type NativeInstalledReflectorResult = { readonly status: "error"; readonly code: WorkerCode } | {
+  readonly status: "finished"; readonly result: OwnerReflectorFinishResult;
+  readonly inputAccounting: "host_reported_prepared_input"; readonly tokenFit: "native_pre_prompt_estimate";
+  readonly preparedInput: PreparedInputReceipt; readonly responses: ResponsesReceipt;
+};
+type WorkerResult = NativeStageResult | NativeMaintenanceResult | NativeInstalledReflectorResult;
 export interface NativeStageOptions {
   readonly route?: { readonly provider: string; readonly model: string };
   readonly signal?: AbortSignal;
 }
-const failure = (code: WorkerCode): NativeStageResult => Object.freeze({ status: "error", code });
+const failure = (code: WorkerCode): Extract<NativeStageResult, { status: "error" }> => Object.freeze({ status: "error", code });
 function sameScope(a: PolicyScope, b: PolicyScope): boolean {
   return JSON.stringify(scope(a, false)) === JSON.stringify(scope(b, false));
 }
@@ -465,6 +473,172 @@ export async function runSessionInstalledObserverPublication(input: InstalledObs
   } catch { return Object.freeze({ status: "refused" }); }
 }
 
+type InstalledReflectorPayload = Readonly<{
+  candidate: OwnerReflectorCandidate; recorder: OwnerReflectorRecorder; scope: PolicyScope;
+  request: ReturnType<typeof reflectorDisclosureRequest>; policy: PolicyBoundary;
+  signal: AbortSignal; live(): void; configuration: string;
+  supervise<T>(operation: () => Promise<T>): Promise<T>;
+}>;
+const reflectorIssuer = Symbol("installed-reflector-preparation");
+let consumeInstalledReflector: (ticket: PreparedInstalledReflector) => InstalledReflectorPayload;
+class PreparedInstalledReflector {
+  #payload: InstalledReflectorPayload | undefined;
+  constructor(token: symbol, payload: InstalledReflectorPayload) {
+    if (token !== reflectorIssuer) throw Error("OM_INSTALLED_REFLECTOR_UNAVAILABLE");
+    this.#payload = payload; Object.freeze(this);
+  }
+  dispose() {
+    const p = this.#payload; this.#payload = undefined;
+    p?.recorder.abandon(); p?.policy.dispose();
+  }
+  static {
+    consumeInstalledReflector = ticket => {
+      if (!ticket || typeof ticket !== "object" || !(#payload in ticket) || !(ticket instanceof PreparedInstalledReflector)) throw Error("OM_INSTALLED_REFLECTOR_UNAVAILABLE");
+      const p = ticket.#payload; ticket.#payload = undefined;
+      if (!p) throw Error("OM_INSTALLED_REFLECTOR_UNAVAILABLE");
+      try { p.live(); return p; } catch (error) { p.recorder.abandon(); p.policy.dispose(); throw error; }
+    };
+  }
+}
+Object.freeze(PreparedInstalledReflector.prototype); Object.freeze(PreparedInstalledReflector);
+export type InstalledReflectorPublicationResult =
+  | Readonly<{ status: "saved" | "clean_empty"; records: number; progress: OwnerReflectorCommitResult }>
+  | Readonly<{ status: "no_work"; reason: "empty" | "blocked" }>
+  | Readonly<{ status: "refused" | "unconfirmed" }>;
+export type InstalledReflectorPreparationInput = Parameters<typeof prepareSessionOwnerOrientationAuthority>[0] & {
+  readonly config: OmConfig; readonly host: CaptureHost; readonly signal: AbortSignal; readonly environment?: HostEnvironment;
+  supervise<T>(operation: () => Promise<T>): Promise<T>;
+  loadCandidate(): Promise<Pick<NativeBinding, "prepareInstalledReflectorCandidate">>;
+};
+/** One method-owned page and pair, one model invocation, at most one atomic issue.
+ * No external draft, recorder, callback or policy enters this composition. */
+export async function runSessionInstalledReflectorPublication(input: InstalledReflectorPreparationInput,
+  workers: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledReflector">,
+): Promise<InstalledReflectorPublicationResult> {
+  let pair: Awaited<ReturnType<NativeBinding["prepareInstalledReflectorCandidate"]>> | undefined;
+  let policy: PolicyBoundary | undefined, prepared: PreparedInstalledReflector | undefined, issued = false;
+  const refuse = (): never => { throw Error("OM_INSTALLED_REFLECTOR_REFUSED"); };
+  const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
+  try {
+    input.live();
+    const config = input.config;
+    const frozen = await prepareSessionOwnerReflectorAuthority(input); input.live();
+    const original = frozen.protected;
+    if (original.status !== "ready") return Object.freeze({ status: "no_work", reason: original.status });
+    if (!config.enabled || !config.worker || config.reflector.model !== null || config.reflector.instructions !== "") return refuse();
+    const owner = await prepareSessionOwnerOrientationAuthority(input); input.live();
+    if (!same(owner.expected, original.page.binding)) return refuse();
+    const workerId = config.worker.agentId;
+    function modelLive() {
+      input.live();
+      const cfg = input.host.currentConfig();
+      const plugins = inputFields(cfg, ["plugins"]).plugins, entries = inputFields(plugins, ["entries"]).entries;
+      const plugin = inputFields(entries, [PLUGIN_ID])[PLUGIN_ID], hooks = inputFields(plugin, ["hooks"]).hooks;
+      if (inputFields(hooks, ["allowConversationAccess"]).allowConversationAccess !== true) return refuse();
+    }
+    async function route() {
+      const cfg = await input.host.currentConfig(); input.live();
+      const selected = selectHostProfile({ ...input.host.profileApi as object, config: cfg }, config.worker!, input.environment);
+      if (selected.status !== "selected" || selected.worker.agentId !== workerId) return refuse();
+      const resolver = (input.host.profileApi as { runtime: { modelConfig: { resolveDefaultModelForAgent(p: unknown): unknown } } }).runtime.modelConfig;
+      const raw = await resolver.resolveDefaultModelForAgent({ cfg, agentId: workerId }); input.live();
+      const r = plainData(raw, ["provider", "model"]), result = Object.freeze({ provider: text(r.provider, 1024), model: text(r.model, 1024) });
+      modelLive(); if (!configuredResponsesRoute(cfg, result)) return refuse(); return result;
+    }
+    const selectedRoute = await route(); input.live();
+    const native = await input.loadCandidate(); input.live();
+    pair = await native.prepareInstalledReflectorCandidate({ stage: "installed_reflector", expected: owner.expected,
+      page: original.page, bodies: original.bodies, ownerOrientation: owner.orientation, classificationMode: "not_configured", maxOutputBytes: 2 * 1024 * 1024 });
+    input.live();
+    if (pair.status !== "candidate" || pair.wireVersion !== 3) return refuse();
+    // Native facade already owns and validates this pair. Never clone the holder.
+    const candidate = pair;
+    const scope = canonicalScope(input.scope);
+    const request = reflectorDisclosureRequest(candidate, scope, { agentId: workerId, ...selectedRoute });
+    const context: PolicyContext = Object.freeze({ scope, policyRevision: input.revision, classificationMode: "not_configured", trustedCaller: PLUGIN_ID });
+    async function renew(afterIssue = false) {
+      await input.current(); input.live();
+      if (afterIssue) await frozen.renewAfterIssue(); else await frozen.renew();
+      input.live(); await owner.renew(); input.live();
+      if (!same(await route(), selectedRoute)) return refuse();
+      modelLive();
+    }
+    let publicationManifest: InputManifest | undefined, commitManifest: InputManifest | undefined;
+    const host: PolicyHost = {
+      apiVersion: 3, installedReflectorDisclosureVersion: 1,
+      resolvePolicyContext() { modelLive(); return context; },
+      authorizeAccess(binding) {
+        modelLive(); const r = binding.request;
+        const allowed = same(binding.context, context) && (r.action === "installed_reflector_disclosure" ? same(r, request)
+          : r.action === "classification_admission" ? !!publicationManifest && same(r.manifest, publicationManifest) && same(r.proposed, { kind: "not_configured" })
+          : r.action === "storage_resolution" ? !!publicationManifest && r.manifest.length === 0
+          : r.action === "commit" && !!commitManifest && same(r.manifest, commitManifest) && !("proposed" in r));
+        return { status: allowed ? "allowed" : "denied" };
+      },
+      attachExposure: () => ({ status: "denied" }),
+      resolveStorage() { modelLive(); return { status: "allowed", value: { context, mode: "local_database", databasePath: input.identity.databasePath } }; },
+      subscribeInvalidation(_scope, invalidate) { return input.subscribe(invalidate); },
+    };
+    const made = createPolicyBoundary(scope, host); if (made.status !== "allowed") return refuse();
+    policy = made.value;
+    const workerPolicy = Object.freeze<PolicyBoundary>({
+      guard: (r, effect) => input.supervise(() => made.value.guard(r, async access => {
+        await renew(); input.live(); const value = await effect(access); await renew(); input.live(); return value;
+      })),
+      admitClassification: async () => ({ status: "denied" as const, code: "policy_denied" as const }),
+      expose: async () => ({ status: "denied" as const, code: "policy_denied" as const }),
+      resolveStorage: async () => ({ status: "denied" as const, code: "storage_denied" as const }),
+      // Publication owns the underlying policy through confirmation.
+      dispose() {},
+    });
+    await renew(); input.live();
+    prepared = new PreparedInstalledReflector(reflectorIssuer, Object.freeze({ candidate, recorder: candidate.recorder, scope,
+      request, policy: workerPolicy, signal: input.signal, live: modelLive, configuration: JSON.stringify(config), supervise: input.supervise }));
+    const result = await workers.runInstalledReflector(prepared); input.live();
+    if (result.status !== "finished" || result.result.status !== "draft" || result.result.stage !== "installed_reflector"
+      || !same(result.result.binding, candidate.recorderRequest.binding)) return refuse();
+    const receipt = result.preparedInput;
+    if (result.inputAccounting !== "host_reported_prepared_input" || result.tokenFit !== "native_pre_prompt_estimate"
+      || receipt.profile !== "openclaw-2026.11.5-installed-reflector-input-v1" || receipt.promptVersion !== candidate.promptVersion
+      || receipt.manifestHash !== candidateManifestHash(candidate) || receipt.bodyHash !== inputHash(candidate.body)
+      || receipt.agentId !== workerId || receipt.provider !== selectedRoute.provider || receipt.model !== selectedRoute.model
+      || !verifyResponsesReceipt(result.responses, receipt, "openclaw-2026.11.5-installed-reflector-input-v1")) return refuse();
+    publicationManifest = Object.freeze([{ kind: "read", id: "om-installed-reflector-publication-v1", scope,
+      contentDigest: historyHash("om-installed-reflector-publication-v1", { page: original.page, disclosure: request.disclosure, receipt }), classification: { kind: "not_configured" } }]);
+    const records: MemoryRecord[] = [];
+    for (const draft of result.result.records) {
+      const ids = draft.observations.map(o => {
+        const h = original.page.headers[Number(o.index)];
+        if (!h || h.id !== o.id || o.recordKind !== "observation") return refuse();
+        return h.id;
+      });
+      if (!ids.length || new Set(ids).size !== ids.length) return refuse();
+      const admitted = await policy.admitClassification({ manifest: publicationManifest, proposed: draft.proposedClassification }); input.live();
+      if (admitted.status !== "allowed") return refuse();
+      const converted = admittedStageRecord(draft, admitted.value, { kind: "reflection", observationIds: ids },
+        ids.map(id => { const body = original.bodies.find(b => b.header.id === id); if (!body) return refuse(); return body.record.metadata.sourceTime; }));
+      records.push({ ...converted, metadata: { ...converted.metadata, policyRevision: input.revision } });
+    }
+    const storage = await policy.resolveStorage(); input.live();
+    if (storage.status !== "allowed" || storage.value.mode !== "local_database" || storage.value.databasePath !== input.identity.databasePath) return refuse();
+    const args = { databasePath: input.identity.databasePath, scope: input.scope, input: original.page, batchId: randomUUID(), records };
+    const captured = captureRuntimeRequest("commit_owner_reflector", args);
+    commitManifest = Object.freeze([...publicationManifest, { kind: "read", id: "om-installed-reflector-write-v1", scope,
+      contentDigest: historyHash("om-installed-reflector-write-v1", args), classification: { kind: "not_configured" } }]);
+    const committed = await policy.guard({ action: "commit", manifest: commitManifest }, async () => {
+      await renew(); input.live();
+      issued = true;
+      const raw = await input.store.commitOwnerReflector(args);
+      const reply = validateRuntimeReply(JSON.stringify(raw.status === "ok" ? { ...raw, operation: "commit_owner_reflector" } : raw), captured);
+      if (reply.status !== "ok" || !("result" in reply)) return refuse();
+      await renew(true); input.live();
+      return reply.result as OwnerReflectorCommitResult;
+    });
+    if (committed.status !== "allowed") return refuse();
+    return Object.freeze({ status: records.length ? "saved" : "clean_empty", records: records.length, progress: committed.value });
+  } catch { return Object.freeze({ status: issued ? "unconfirmed" : "refused" }); }
+  finally { prepared?.dispose(); if (pair?.status === "candidate") pair.recorder.abandon(); policy?.dispose(); }
+}
 /** Thin native invocation owner. It neither admits source work nor persists drafts. */
 export function createNativeStageWorkers(input: {
   readonly host: NativeStageHost; readonly config: OmConfig;
@@ -482,11 +656,11 @@ export function createNativeStageWorkers(input: {
   type Invocation = {
     readonly id: string; readonly key: string; readonly controller: AbortController;
     readonly mode: "extraction" | "maintenance";
-    admission: boolean; reason?: WorkerCode; recorder?: RecorderInvocation | MaintenanceRecorderInvocation;
+    admission: boolean; reason?: WorkerCode; recorder?: RecorderInvocation | MaintenanceRecorderInvocation | OwnerReflectorRecorder;
     ledger?: ReturnType<typeof createMaintenanceInputLedger>; maintenance?: ReturnType<typeof createMaintenanceTools>;
     observation?: PreparedObservation; route?: { provider: string; model: string };
     responses?: ReturnType<typeof createResponsesEvidence>;
-    candidate?: Extract<Awaited<ReturnType<typeof prepareCandidate>>, { status: "candidate" }> | InstalledCandidate | Extract<MaintenanceCandidateResult, { status: "candidate" }>;
+    candidate?: Extract<Awaited<ReturnType<typeof prepareCandidate>>, { status: "candidate" }> | InstalledCandidate | OwnerReflectorCandidate | Extract<MaintenanceCandidateResult, { status: "candidate" }>;
     readonly issued: Set<Promise<unknown>>;
     rejection: number; repaired: number; toolCalls: number;
     close: (reason?: WorkerCode) => void;
@@ -612,7 +786,7 @@ export function createNativeStageWorkers(input: {
       };
     });
   }
-  async function perform(request: StageCandidateRequest | MaintenanceCandidateRequest | undefined, authority: PolicyBoundary | SessionScopeAccess, options: NativeStageOptions, mode: "extraction" | "maintenance", installed?: InstalledObserverPayload): Promise<WorkerResult> {
+  async function perform(request: StageCandidateRequest | MaintenanceCandidateRequest | undefined, authority: PolicyBoundary | SessionScopeAccess, options: NativeStageOptions, mode: "extraction" | "maintenance", installed?: InstalledObserverPayload | InstalledReflectorPayload): Promise<WorkerResult> {
     const id = randomUUID(), key = `agent:${config.worker?.agentId}:om-worker:${id}`, controller = new AbortController();
     let ownedPolicy: PolicyBoundary | undefined = installed?.policy;
     let capturedMaintenance: MaintenanceCandidateRequest | undefined;
@@ -656,15 +830,16 @@ export function createNativeStageWorkers(input: {
       if (candidate.status !== "candidate") return failure("CANDIDATE_REFUSED");
       // Owner prior memory needs a separate disclosure grant. The existing
       // source-only manifest cannot authorize it, even for an empty selection.
-      if (installed ? candidate !== installed.candidate || candidate.wireVersion !== 2 || !("ownerOrientationBinding" in candidate)
+      const ownerReflector = installed && "recorder" in installed ? installed : undefined;
+      if (installed ? candidate !== installed.candidate || candidate.wireVersion !== (ownerReflector ? 3 : 2) || !("ownerOrientationBinding" in candidate)
         : candidate.wireVersion !== 1 || "ownerOrientationBinding" in candidate) return failure("CANDIDATE_REFUSED");
       if (installed && (config.worker?.agentId !== installed.request.disclosure.worker.agentId || JSON.stringify(config) !== installed.configuration)) return failure("INVALID_CONFIGURATION");
       inv.candidate = candidate;
-      const boundScope = policyScope(scope(candidate.recorderRequest.scope, false));
-      const stageConfig = config[candidate.stage === "observation_maintenance" ? "observationMaintenance" : candidate.stage === "reflection_maintenance" ? "reflectionMaintenance" : candidate.stage];
+      const boundScope = policyScope(scope(ownerReflector ? ownerReflector.scope : (candidate as Exclude<typeof candidate, OwnerReflectorCandidate>).recorderRequest.scope, false));
+      const stageConfig = config[candidate.stage === "installed_reflector" ? "reflector" : candidate.stage === "observation_maintenance" ? "observationMaintenance" : candidate.stage === "reflection_maintenance" ? "reflectionMaintenance" : candidate.stage];
       if (!config.enabled || !config.worker || !config.worker.sourceAgentIds.includes(boundScope.agentId)
         || stageConfig.instructions !== "" || (stageConfig.model !== null && !route)) return failure("INVALID_CONFIGURATION");
-      const manifest: InputManifest = Object.freeze(candidate.inputInventory.map(({ role, ...rest }) => Object.freeze({ kind: role, ...rest })));
+      const manifest: InputManifest = installed ? installed.request.manifest : Object.freeze((candidate as Exclude<typeof candidate, OwnerReflectorCandidate>).inputInventory.map(({ role, ...rest }) => Object.freeze({ kind: role, ...rest })));
       const scoped = mode === "maintenance" ? authority as SessionScopeAccess : undefined;
       const policy = scoped ? (ownedPolicy = scoped.createStagePolicy(manifest)) : authority as PolicyBoundary;
       if (scoped && capturedMaintenance && "references" in candidate.recorderRequest) {
@@ -678,7 +853,7 @@ export function createNativeStageWorkers(input: {
       const guarded = await policy.guard(modelRequest, async access => {
         if (!sameScope(boundScope, access.context.scope)) return failure("POLICY_REFUSED");
         if (inv.reason) return failure(inv.reason);
-        const created = mode === "maintenance"
+        const created = ownerReflector ? { status: "created" as const, recorder: ownerReflector.recorder } : mode === "maintenance"
           ? await input.binding.createMaintenanceRecorder!(candidate.recorderRequest as Extract<MaintenanceCandidateResult,{ status: "candidate" }>["recorderRequest"])
           : await createRecorder(candidate.recorderRequest as Extract<Awaited<ReturnType<typeof prepareCandidate>>,{ status: "candidate" }>["recorderRequest"]);
         if (created.status !== "created") return failure(inv.reason ?? "RECORDER_REFUSED");
@@ -801,8 +976,10 @@ export function createNativeStageWorkers(input: {
         }
         const returned = await policy.guard(modelRequest, access => {
           if (!sameScope(boundScope, access.context.scope)) return failure("POLICY_REFUSED");
-          return inv.reason ? failure(inv.reason) : Object.freeze({ status: "finished" as const, result: result as FinishResult,
-            inputAccounting: "host_reported_prepared_input" as const, tokenFit: "native_pre_prompt_estimate" as const, preparedInput, responses });
+          if (inv.reason) return failure(inv.reason);
+          const evidence = { inputAccounting: "host_reported_prepared_input" as const, tokenFit: "native_pre_prompt_estimate" as const, preparedInput, responses };
+          return ownerReflector ? Object.freeze({ status: "finished" as const, result: result as OwnerReflectorFinishResult, ...evidence })
+            : Object.freeze({ status: "finished" as const, result: result as FinishResult, ...evidence });
         });
         if (returned.status !== "allowed") { inv.close("POLICY_REFUSED"); return failure(inv.reason!); }
         return returned.value;
@@ -815,7 +992,7 @@ export function createNativeStageWorkers(input: {
       inv.close();
       if (!installed) inv.recorder?.abandon();
       await Promise.allSettled([...inv.issued]);
-      if (installed) inv.recorder?.abandon();
+      if (installed) { inv.recorder?.abandon(); if ("recorder" in installed && inv.recorder !== installed.recorder) installed.recorder.abandon(); }
       invocations.delete(id); ownedPolicy?.dispose(); clearTimeout(deadline);
       signal.removeEventListener("abort", shutdown); options.signal?.removeEventListener("abort", cancel);
       installed?.signal.removeEventListener("abort", revoke);
@@ -844,6 +1021,14 @@ export function createNativeStageWorkers(input: {
       catch { installed.policy.dispose(); return Promise.resolve(failure("POLICY_REFUSED")); }
       runs.add(run);
       void run.then(() => runs.delete(run), () => runs.delete(run)); return run;
+    },
+    runInstalledReflector(prepared: PreparedInstalledReflector): Promise<NativeInstalledReflectorResult> {
+      let installed: InstalledReflectorPayload;
+      try { installed = consumeInstalledReflector(prepared); } catch { return Promise.resolve(failure("POLICY_REFUSED")); }
+      let run: Promise<NativeInstalledReflectorResult>;
+      try { run = installed.supervise(() => perform(undefined, installed.policy, {}, "extraction", installed) as Promise<NativeInstalledReflectorResult>); }
+      catch { installed.recorder.abandon(); installed.policy.dispose(); return Promise.resolve(failure("POLICY_REFUSED")); }
+      runs.add(run); void run.then(() => runs.delete(run), () => runs.delete(run)); return run;
     },
     runMaintenance(request: MaintenanceCandidateRequest, access: SessionScopeAccess, options: NativeStageOptions = {}): Promise<NativeMaintenanceResult> {
       const run = perform(request,access,options,"maintenance") as Promise<NativeMaintenanceResult>; runs.add(run);

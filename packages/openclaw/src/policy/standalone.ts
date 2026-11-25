@@ -1,3 +1,4 @@
+import { captureReflectorDisclosure } from "./installed-reflector-binding.ts";
 import { captureInstalledDisclosure } from "./installed-observer-binding.ts";
 import type { Classification, InputManifest, Policy, PolicyFactory } from "@efpiva/observational-memory/policy/types";
 
@@ -14,7 +15,14 @@ export const standalonePolicyFactory: PolicyFactory = Object.freeze({
     return Object.freeze<Policy>({
       apiVersion: 3 as const,
       installedObserverDisclosureVersion: 1 as const,
+      installedReflectorDisclosureVersion: 1 as const,
       authorizeAccess({ context, request }) {
+        if (request.action === "installed_reflector_disclosure") {
+          try {
+            captureReflectorDisclosure(request.disclosure, request.manifest, context.scope);
+            return decision(context.classificationMode === "not_configured" && context.trustedCaller === "observational-memory");
+          } catch { return decision(false); }
+        }
         if (request.action === "installed_observer_disclosure") {
           try {
             captureInstalledDisclosure(request.disclosure, request.manifest, context.scope);
