@@ -282,7 +282,7 @@ fn fresh() -> (TempDir, MemoryStore, MemoryOwnerBinding) {
 
 #[test]
 fn ordered_conflict_after_prepare_refuses_without_writes_and_preserves_receipts() {
-    for variant in 0..3 {
+    for variant in 0..10 {
         let (d, mut s, expected) = fresh();
         let ap = next(&s, &expected);
         let saved = s
@@ -305,10 +305,17 @@ fn ordered_conflict_after_prepare_refuses_without_writes_and_preserves_receipts(
                 z.admission.anchor.message_position = Some(0);
                 z.terminal.message_position = Some(2);
             }
-            _ => {
+            2 => {
                 z.admission.anchor.sequence = None;
                 z.terminal.sequence = None;
             }
+            3 => z.admission.anchor.entry_id = "A-user".into(),
+            4 => z.terminal.entry_id = "A-terminal".into(),
+            5 => z.admission.anchor.sequence = Some(12),
+            6 => z.admission.anchor.message_position = Some(21),
+            7 => z.terminal.entry_id = z.admission.anchor.entry_id.clone(),
+            8 => z.terminal.entry_id = "A-user".into(),
+            _ => z.admission.anchor.entry_id = "A-terminal".into(),
         }
         s.capture_turn(&z, CAPTURE_FORMAT, "[{}]").unwrap();
         let before = std::fs::read(path(&d)).unwrap();
@@ -350,6 +357,7 @@ fn ordered_receipt_failure_rolls_back_graph_sources_and_checkpoint() {
     for trigger in [
         "CREATE TRIGGER fail BEFORE INSERT ON accepted_receipts BEGIN SELECT RAISE(ABORT,'test'); END",
         "CREATE TRIGGER fail BEFORE INSERT ON accepted_receipts BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fail BEFORE UPDATE ON delivery_order BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fail BEFORE INSERT ON accepted_owner_outputs BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fail BEFORE INSERT ON record_positions BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fail BEFORE UPDATE OF processed_through ON scopes BEGIN SELECT RAISE(IGNORE); END",
@@ -613,7 +621,7 @@ fn ordered_bound_prepare_refuses_gapped_successor_before_payload_lookup() {
 }
 
 #[test]
-fn ordered_complete_candidate_domain_overflow_is_pending_without_body_reads() {
+fn ordered_large_gapped_pending_domain_is_not_source_order() {
     let (_d, mut s, expected) = fresh();
     let InstalledObserverSelection::Ready(binding) =
         s.select_installed_observer(&expected).unwrap()
@@ -623,9 +631,14 @@ fn ordered_complete_candidate_domain_overflow_is_pending_without_body_reads() {
     let ap = next(&s, &expected);
     s.commit_installed_observer(&expected, "A", &ap, &[])
         .unwrap();
-    for n in 1..=256 {
+    for n in 1..=260 {
         let id = format!("turn-{n}");
-        let t = turn(&s, &id, &format!("parent-{n}"), n, "[{}]");
+        let parent = if n == 1 {
+            "B-terminal".into()
+        } else {
+            format!("turn-{}-terminal", n - 1)
+        };
+        let t = turn(&s, &id, &parent, n + 1, "[{}]");
         s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
     }
     let reads = deny_bodies(&s.connection);
@@ -643,4 +656,152 @@ fn ordered_complete_candidate_domain_overflow_is_pending_without_body_reads() {
         Err(StoreError::ReadBindingMismatch)
     );
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    // Completing the gap authorizes the next unique successor even with more
+    // than 256 retained unread captures. No arrival-order shortcut is used.
+    let b = turn(&s, "B", "A-terminal", 1, "[{}]");
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    let bp = next(&s, &expected);
+    assert_eq!(bp.target, b);
+    s.commit_installed_observer(&expected, "B", &bp, &[])
+        .unwrap();
+    assert_eq!(next(&s, &expected).target.advancement_id, "turn-1");
+}
+
+#[test]
+fn ordered_frontier_indexes_preserve_native_u64_successors_above_sqlite_integer_range() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = acquire(&d, "live");
+    let expected = s.read_memory_owner_binding().unwrap();
+    for (n, id, parent) in [(0, "A", "previous"), (1, "B", "A-terminal")] {
+        let mut t = turn(&s, id, parent, n, "[{}]");
+        t.admission.anchor.sequence = Some(u64::MAX - 9 + 5 * n);
+        t.terminal.sequence = Some(u64::MAX - 5 + 5 * n);
+        t.admission.anchor.message_position = Some(u64::MAX - 5 + 3 * n);
+        t.terminal.message_position = Some(u64::MAX - 3 + 3 * n);
+        if n == 0 {
+            s.capture_turn_installed_live(&t, CAPTURE_FORMAT, "[{}]", &expected, &setup())
+                .unwrap();
+        } else {
+            s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
+        }
+        let input = next(&s, &expected);
+        assert_eq!(input.target, t);
+        s.commit_installed_observer(&expected, id, &input, &[])
+            .unwrap();
+    }
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::Drained
+    );
+}
+
+#[test]
+fn ordered_capture_metadata_failure_rolls_back_capture_and_frontier() {
+    let (d, mut s, expected) = fresh();
+    let before = std::fs::read(path(&d)).unwrap();
+    s.connection.execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON delivery_order BEGIN SELECT RAISE(IGNORE); END").unwrap();
+    let b = turn(&s, "B", "A-terminal", 1, "[{}]");
+    assert!(s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").is_err());
+    assert_eq!(std::fs::read(path(&d)).unwrap(), before);
+    assert_eq!(count(&s.connection, "delivery_order"), 1);
+    assert_eq!(next(&s, &expected).target.advancement_id, "A");
+    s.connection.execute_batch("DROP TRIGGER fail").unwrap();
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    assert_eq!(count(&s.connection, "delivery_order"), 2);
+}
+
+#[test]
+fn ordered_live_checkpoint_crosses_256_reopens_reconciles_and_continues() {
+    let (d, mut s, expected) = fresh();
+    let mut last = None;
+    let mut early_work = None;
+    for n in 0..260 {
+        if n > 0 {
+            let parent = if n == 1 {
+                "A-terminal".into()
+            } else {
+                format!("turn-{}-terminal", n - 1)
+            };
+            let t = turn(&s, &format!("turn-{n}"), &parent, n, "[{}]");
+            s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
+        }
+        if n == 31 || n == 259 {
+            let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let measured = ticks.clone();
+            s.connection.progress_handler(
+                100,
+                Some(move || {
+                    measured.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    false
+                }),
+            );
+            assert!(matches!(
+                s.select_installed_observer(&expected).unwrap(),
+                InstalledObserverSelection::Ready(_)
+            ));
+            s.connection.progress_handler(0, None::<fn() -> bool>);
+            let work = ticks.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(early) = early_work {
+                assert!(work <= early + 20, "selection replayed the committed prefix: {early} -> {work} hundred VM instructions");
+            } else {
+                early_work = Some(work);
+            }
+        }
+        let input = next(&s, &expected);
+        assert_eq!(input.messages[0].position.item, n + 1);
+        let batch = format!("batch-{n}");
+        let records = if n >= 255 {
+            vec![observed(&input, &format!("output-{n}"))]
+        } else {
+            vec![]
+        };
+        let result = s
+            .commit_installed_observer(&expected, &batch, &input, &records)
+            .unwrap();
+        assert_eq!(result.stage_revision, n + 1);
+        assert_eq!(
+            s.read_checkpoint().unwrap().current,
+            input.captured_revision
+        );
+        last = Some((batch, input, records, result));
+    }
+    let (batch, input, records, result) = last.unwrap();
+    // Lose the reply, reopen, and replay the exact old operation once. Neither
+    // publication nor examination advances a second time.
+    let scope = s.scope.clone();
+    drop(s);
+    let mut s = MemoryStore::open_managed(&path(&d), scope).unwrap();
+    assert_eq!(
+        s.commit_installed_observer(&expected, &batch, &input, &records)
+            .unwrap(),
+        result
+    );
+    assert_eq!(count(&s.connection, "accepted_receipts"), 260);
+    assert_eq!(count(&s.connection, "accepted_owner_outputs"), 5);
+    let t = turn(&s, "continued", "turn-259-terminal", 260, "[{}]");
+    s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
+    let continued = next(&s, &expected);
+    assert_eq!(continued.target, t);
+    assert_eq!(continued.messages[0].position.item, 261);
+    s.commit_installed_observer(
+        &expected,
+        "continued",
+        &continued,
+        &[observed(&continued, "continued-output")],
+    )
+    .unwrap();
+    assert_eq!(count(&s.connection, "accepted_receipts"), 261);
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::Drained
+    );
+    // Loading the accepted positions also exercises the former secondary cap.
+    let page = s
+        .prepare_owner_reflector(&expected, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap();
+    assert_eq!(page.headers().len(), 6);
 }

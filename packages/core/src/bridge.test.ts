@@ -8,9 +8,9 @@ import { loadNativeBinding } from "./bridge.ts";
 import type { BindingInfo, NativeBinding } from "./bridge.ts";
 
 const addonPath = fileURLToPath(new URL("../../../.native/om-node.node", import.meta.url));
-const info = { apiVersion: 35, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: "0.1.0", storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+const info = { apiVersion: 35, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: "0.1.0", storeSchemaVersion: 22, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 
-test("real addon reports API 35, schema 21 and runtime wire 3 and stage wire 3 through the typed loader", () => {
+test("real addon reports API 35, schema 22 and runtime wire 3 and stage wire 3 through the typed loader", () => {
   const manifest = readFileSync(new URL("../../../Cargo.toml", import.meta.url), "utf8");
   const coreVersion = /^version = "([^"]+)"$/m.exec(manifest)?.[1];
   assert.ok(coreVersion);

@@ -690,6 +690,7 @@ impl MemoryStore {
                 .ok_or(StoreError::RevisionExhausted)?;
             *phase = Some(CaptureSqlPhase::InsertCapture);
             tx.execute("INSERT INTO admission_targets(scope,advancement_id,recorded_revision,payload,capture_format,messages_json) VALUES (?1,?2,?3,?4,?5,?6)", params![self.scope_key,target.advancement_id,next as i64,payload,capture_format,messages_json])?;
+            progress::installed::record_delivery(&tx, &self.scope_key, next, target)?;
             *phase = Some(CaptureSqlPhase::UpdateRevision);
             if tx.execute(
                 "UPDATE scopes SET revision=?1 WHERE identity=?2 AND revision=?3",

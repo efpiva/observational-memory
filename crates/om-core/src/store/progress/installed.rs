@@ -1,13 +1,12 @@
 //! Ordered accepted examination in the common owner/window destination.
 use super::*;
 mod activation;
+mod frontier;
 mod order;
 mod receipts;
-/// Development bound on the complete captured domain, not just unread work.
-/// Overflow is an explicit hold until a separately reviewed indexed strategy.
-pub(in crate::store) const MAX_ORDERED_DELIVERIES: usize = 256;
 pub(in crate::store) use activation::{bind_history, bind_live, LiveRequest};
 pub(in crate::store) use activation::{destination, route, Activation, Route};
+pub(in crate::store) use frontier::record_delivery;
 pub(super) use receipts::{
     arrival_frontier, read_receipt, reconcile_receipt, save_receipt, source_ordinal,
 };
