@@ -255,7 +255,7 @@ fn check_view<'a>(
     }
     Ok(())
 }
-fn owner_view_wire(v: &OwnerPriorMemory) -> Value {
+pub(crate) fn owner_view_wire(v: &OwnerPriorMemory) -> Value {
     json!({"id":v.id,"recordKind":kind(v.record_kind),"text":v.text,"contentDigest":v.payload_digest,
         "sourceTime":time_wire(&v.source_time),"eventTime":time_wire(&v.event_time),
         "importance":match v.importance {Importance::Critical=>"critical",Importance::High=>"high",Importance::Medium=>"medium",Importance::Low=>"low"},
@@ -542,7 +542,7 @@ fn construct_candidate(
     encode_bounded(&candidate, MAX_WIRE_BYTES)?;
     Ok(candidate)
 }
-fn request_size(prompt: &str, body: &str, tools: &[Value], max: usize) -> Result<usize> {
+pub(crate) fn request_size(prompt: &str, body: &str, tools: &[Value], max: usize) -> Result<usize> {
     let tool_json = encode_bounded(&tools, MAX_REQUEST_BYTES)?;
     let bytes = prompt
         .len()

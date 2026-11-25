@@ -175,6 +175,7 @@ redacted_debug!(
 );
 
 pub mod maintenance;
+pub mod owner_maintenance;
 pub mod owner_reflector;
 
 type Result<T> = std::result::Result<T, RecordingError>;
