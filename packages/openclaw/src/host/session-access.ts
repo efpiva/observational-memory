@@ -9,13 +9,13 @@ import { memoryInputBudget } from "@efpiva/observational-memory/memory-view";
 import { noteProjection, projectionGuard, projectionReplyReason } from "./projection-diagnostic.ts";
 import type { ProjectionFailureNote } from "./projection-diagnostic.ts";
 import { createProjectionScopeAccess, ownSelectedProjectionReply } from "./projection-access.ts";
-import type { ProjectionScopeAccess } from "./projection-access.ts";
+import type { BoundedReplacementProofNotAttempted, ProjectionScopeAccess } from "./projection-access.ts";
 import { captureProjectionCommand, validateProjectionReply } from "@efpiva/observational-memory/projection-store-wire";
 import type { ProjectionSaveReceipt, SavedProjection } from "@efpiva/observational-memory/projection-store-wire";
 import { prepareNativeProjectionSource } from "./projection-native-source.ts";
 import { prepareCommonProjectionSource } from "./projection-receipt-source.ts";
 import { historyHash } from "./session-history-policy.ts";
-import type { AcceptedReceiptSource, CapturedTurn } from "@efpiva/observational-memory/runtime-store";
+import type { AcceptedReceiptSource, CapturedTurn, MemoryOwnerBinding } from "@efpiva/observational-memory/runtime-store";
 import type { ProjectionSdk } from "./projection-native-source.ts";
 import { ProjectionJsonBudget } from "./projection-source.ts";
 import type { CapturedMemoryInput, CurrentMemoryRendering, MemoryOrientationSelection } from "@efpiva/observational-memory/memory-view";
@@ -725,20 +725,34 @@ export async function createSessionAccess(activation: SessionActivation, options
             // complete owner cut. Later Observer work cannot widen this prefix
             // or renumber captures. Coverage grants removal only, not additive access.
             const covered = await checkpoint(scope);
-            let receipts: AcceptedReceiptSource | undefined;
+            let receipts: AcceptedReceiptSource | undefined, replacementProof: BoundedReplacementProofNotAttempted | undefined;
+            let expected: MemoryOwnerBinding | undefined;
             // Historical-only attachments have no accepted-delivery route. Empty
             // accepted coverage needs no removal proof, but still prepares the owner.
             if (covered.current !== covered.start) {
               const scoped = { databasePath: identity!.databasePath, scope };
-              const expected = await protectedRead("record_access", [], () => ownStoreRead("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped)));
-              const args = { ...scoped, expected, maxBytes: 1024 * 1024 };
-              receipts = await protectedRead("record_access", [], () => ownStoreRead("read_accepted_receipts", args, () => store.readAcceptedReceipts(args)));
+              expected = await protectedRead("record_access", [], () => ownStoreRead("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped)));
+              // Installed accepted receipts use the original processing window.
+              // Bind the count to that exact owner/window, not a legacy cursor or
+              // lifetime capture count. Malformed/failed/denied reads still throw.
+              if (covered.start !== "0" || expected.activeWindow !== "1") return refuse();
+              const progressArgs = { ...scoped, expected };
+              const progress = await protectedRead("record_access", [], () => ownStoreRead("read_installed_observer_progress", progressArgs, () => store.readInstalledObserverProgress(progressArgs)));
+              if (BigInt(progress.revision) > 64n) {
+                // No receipt enumeration or source I/O. The count proves only
+                // that complete replacement proof exceeds this call's work cap.
+                replacementProof = Object.freeze({ status: "bounded_proof_not_attempted", reason: "receipt_count_limit", acceptedExaminations: progress.revision });
+              } else {
+                const args = { ...scoped, expected, maxBytes: 1024 * 1024 };
+                receipts = await protectedRead("record_access", [], () => ownStoreRead("read_accepted_receipts", args, () => store.readAcceptedReceipts(args)));
+              }
             }
             const prepared = await prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
               live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
               loadRendering: options.loadOwnerMemoryRendering! });
             if (!prepared) return undefined;
-            const result = Object.freeze({ ...prepared, checkpoint: covered });
+            if (expected && (!same(prepared.identity.owner, expected.owner) || prepared.identity.window !== expected.activeWindow)) return refuse();
+            const result = Object.freeze({ ...prepared, checkpoint: covered, ...(replacementProof ? { replacementProof } : {}) });
             if (receipts) receiptSources.set(result, receipts);
             return result;
           },
@@ -812,6 +826,9 @@ export async function createSessionAccess(activation: SessionActivation, options
                 },
               });
             }
+            // Absence of common receipt proof never authorizes the legacy
+            // arrival-page reader, including deliberately bounded-out calls.
+            if (options.config.backfill.enabled) return refuse();
             return await prepareNativeProjectionSource(hooks);
           } catch (error) {
             if (fence !== undefined && error === fence) throw fence;

@@ -29,3 +29,14 @@ fact was preserved or that a selected snapshot proves provider consumption.
 ```
 
 The carrier is delimited by `<om-context-v2>` and `</om-context-v2>`. The guidance and selected rendering must be delivered in the same returned message array that removes the verified processed originals. Marker-looking text is not evidence of eligibility. A failed bound, policy check or construction discards the entire proposed replacement.
+
+For opt-in common owner context, complete authorized memory may instead be added
+without removing any originals. Replacement proof is optional foreground work,
+not additive access authority. A validated installed examination count above 64
+explicitly skips that bounded proof attempt while still independently preparing
+and reauthorizing the complete owner cut. This preserves every raw message and
+never falls back to legacy source proof. Generic size errors, invalid or ambiguous
+state, denied/stale authority and failed reads remain raw-only. All representation,
+complete-carrier and actual callback input-budget limits still apply. See
+[local qualification](local-public-entrypoint-qualification.md) for the exact
+receipt-count disposition and actual-addon evidence.

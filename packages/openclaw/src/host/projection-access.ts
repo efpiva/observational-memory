@@ -16,8 +16,15 @@ import type { ProcessingCheckpoint, ProjectionState } from "@efpiva/observationa
 import type { ProjectionCorrespondence } from "./projection-source.ts";
 import type { PreparedProjectionSource, ProjectionSourcePreparation } from "./projection-native-source.ts";
 
+/** Invocation-local disposition of optional foreground work, never coverage. */
+export interface BoundedReplacementProofNotAttempted {
+  readonly status: "bounded_proof_not_attempted";
+  readonly reason: "receipt_count_limit";
+  readonly acceptedExaminations: string;
+}
 export interface PreparedOwnerContext {
   readonly identity: CapturedOwnerMemoryIdentity;
+  readonly replacementProof?: BoundedReplacementProofNotAttempted;
   /** Optional removal proof, bounded by the committed accepted checkpoint.
    * Absence does not withhold independently authorized additive owner context. */
   readonly correspondence?: ProjectionCorrespondence;
@@ -65,7 +72,7 @@ export function createProjectionScopeAccess(hooks: {
   noteFailure?: ProjectionFailureNote;
   /** Legacy manifests bind a source graph, never the common owner graph. */
   legacyReplacement?: boolean;
-  prepareOwnerContext?: () => Promise<(NonNullable<Awaited<ReturnType<typeof prepareSessionOwnerContext>>> & { checkpoint: ProcessingCheckpoint }) | undefined>;
+  prepareOwnerContext?: () => Promise<(NonNullable<Awaited<ReturnType<typeof prepareSessionOwnerContext>>> & { checkpoint: ProcessingCheckpoint; replacementProof?: BoundedReplacementProofNotAttempted }) | undefined>;
   scope: Readonly<RuntimeScope>;
   revision: string;
   live(): void;
@@ -90,10 +97,11 @@ export function createProjectionScopeAccess(hooks: {
       const check = async () => { await hooks.checkWindow(prepared.checkpoint.start); await prepared.renew(); hooks.live(); };
       // Empty accepted coverage or known source incompatibility means no removal
       // proof, not no owner context. Invalid/denied reads still throw and fail raw.
-      const source = prepared.checkpoint.current === prepared.checkpoint.start ? undefined
+      const source = prepared.replacementProof?.status === "bounded_proof_not_attempted" || prepared.checkpoint.current === prepared.checkpoint.start ? undefined
         : await hooks.prepareSource(prepared, { checkpoint: prepared.checkpoint }, undefined, check);
       await check(); hooks.live();
       return Object.freeze({ identity: prepared.identity,
+        ...(prepared.replacementProof ? { replacementProof: prepared.replacementProof } : {}),
         ...(source?.status === "prepared" ? { correspondence: source.bundle.correspondence } : {}),
         expose: <T>(consumer: (text: string) => T) => hooks.supervise(async () => {
           await check(); hooks.live();

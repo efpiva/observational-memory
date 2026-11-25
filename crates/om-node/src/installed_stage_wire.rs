@@ -717,12 +717,7 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
         Command::ReadInstalledObserverProgress { scope, expected } => {
             let s = read!(scope);
             let e = expected.core()?;
-            if s.read_memory_owner_binding().map_err(stage_code)? != e {
-                return Err("READ_BINDING_MISMATCH");
-            }
-            let p = s
-                .read_stage_progress(0, Stage::Observer)
-                .map_err(stage_code)?;
+            let p = s.read_installed_observer_progress(&e).map_err(stage_code)?;
             (
                 "read_installed_observer_progress",
                 scope_value(s.scope()),

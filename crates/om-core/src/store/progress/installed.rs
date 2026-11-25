@@ -150,6 +150,20 @@ pub(super) fn input(
 }
 
 impl MemoryStore {
+    /// Exact installed owner/window progress, never a legacy examination count.
+    /// Prove the accepted activation and read progress in one SQLite snapshot.
+    pub fn read_installed_observer_progress(
+        &self,
+        expected: &MemoryOwnerBinding,
+    ) -> Result<StageProgress> {
+        self.require_managed()?;
+        let tx = self.connection.unchecked_transaction()?;
+        route(&tx, &self.scope, &self.scope_key, expected, 0)?;
+        let out = read_progress(&tx, &self.scope_key, 0, Stage::Observer)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Select bounded store metadata without reading source or memory payload
     /// columns, including at historical fragment barriers. No body-read authority
     /// is granted; bound preparation must reprove this selection.

@@ -48,11 +48,13 @@ test("common session uses authorized receipt metadata and exact bodies, never ar
     const receipts = ok(await store.readAcceptedReceipts({ ...owned, maxBytes: 1024 * 1024 }));
     assert.equal(checkpoint.current, receipts.receipts[0].capturedRevision);
     assert.ok(BigInt(receipts.receipts[1].capturedRevision) > BigInt(checkpoint.current));
+    const tooLarge = await store.readAcceptedReceipts({ ...owned, maxBytes: 1 });
+    assert.equal(tooLarge.status, "error"); if (tooLarge.status === "error") assert.equal(tooLarge.code, "TOO_LARGE");
     const config = { ...f.config, backfill: { ...f.config.backfill, enabled: true } };
     f.cfg.plugins.entries["observational-memory"].config.backfill = { enabled: true };
     const events = turns.flatMap(t => t.messages.map((message, i) => ({ entryId: i ? t.terminal.entryId : t.admission.entryId,
       parentId: i ? t.terminal.effectiveParentId : t.admission.effectiveParentId, role: message.role, message }))).map((e, i) => ({ ...e, seq: i + 1 }));
-    for (const mode of ["allowed", "revoked", "invalid_metadata"] as const) {
+    for (const mode of ["allowed", "revoked", "invalid_metadata", "too_large", "read_failure", "arbitrary"] as const) {
       let current = true, nativeReads = 0;
       const reads: string[] = [];
       const attached = await createSessionAccess(activation, { host: f.host, config, environment: target, loadSdk: async () => f.sdk,
@@ -61,7 +63,11 @@ test("common session uses authorized receipt metadata and exact bodies, never ar
         loadStore: async () => ({ ...store,
           async page() { assert.fail("common replacement must not read arrival capture pages"); },
           async readAcceptedReceipts(r) {
-            reads.push("metadata"); const reply = await store.readAcceptedReceipts(r);
+            reads.push("metadata");
+            if (mode === "too_large") return store.readAcceptedReceipts({ ...r, maxBytes: 1 });
+            if (mode === "read_failure") throw Error("synthetic receipt read failure");
+            if (mode === "arbitrary") return { wireVersion: 3, status: "ok", scope: r.scope, result: { status: "bounded_proof_not_attempted" } } as never;
+            const reply = await store.readAcceptedReceipts(r);
             if (mode === "revoked") current = false;
             if (mode === "invalid_metadata" && reply.status === "ok") return { ...reply, result: { ...reply.result, scopeCut: "0" } };
             return reply;
