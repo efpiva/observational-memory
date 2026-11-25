@@ -1345,7 +1345,8 @@ for (const mode of ["benign", "empty", "closed", "selection", "lost", "malformed
     await access.dispose();
     const b = await x.attach(reopened, { ...executionLoaders, installedObserverWorkers: runner.worker }); access = b.access;
     if (mode === "closed") assert.equal((await access.prepareInstalledAcceptedDelivery!(b.scope)).status, "ready", "refusal leaves the turn eligible");
-    else assert.deepEqual(await access.publishInstalledObserver!(b.scope), { status: "no_work", reason: mode === "benign" ? "unsupported_pending_delivery" : "drained" });
+    else if (mode === "benign") assert.equal((await access.prepareInstalledAcceptedDelivery!(b.scope)).status, "ready", "later saved input remains eligible across a native gap");
+    else assert.deepEqual(await access.publishInstalledObserver!(b.scope), { status: "no_work", reason: "drained" });
     assert.equal(commits, refused ? 0 : 1); assert.equal(runner.calls.length, 1, "uncertain writes are never automatically repeated");
   } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
@@ -1734,9 +1735,9 @@ test("installed extraction callback: reopen resumes interrupted Reflector before
   } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
 
-for (const mode of ["alternate", "null", "disabled-history", "paused", "uninstalled", "gap"] as const)
+for (const mode of ["alternate", "null", "disabled-history", "paused", "uninstalled"] as const)
 test(`installed extraction callback ${mode}: no owner-wide Reflector effects without exact enabled route`, async () => {
-  const history = mode !== "uninstalled" && mode !== "gap";
+  const history = mode !== "uninstalled";
   const x = await fixture(history, 2, mode !== "uninstalled", true), runner = installedWorker(x);
   let access: SessionAccess | undefined, pages = 0;
   try {
@@ -1751,14 +1752,6 @@ test(`installed extraction callback ${mode}: no owner-wide Reflector effects wit
     if (mode === "alternate") {
       const acquired = await x.store.acquire({ databasePath: access.identity.databasePath, locator: access.locator, nativeGeneration: "alternate" });
       assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail(); scope = acquired.scope;
-    }
-    if (mode === "gap") {
-      const turn = x.f.turn("gap");
-      Object.assign(turn.admission, { entryId: "future-user", rawSeq: 20, activeMessagePosition: 20, effectiveParentId: "unfilled-gap", logicalTurnId: "future" });
-      Object.assign(turn.terminal, { entryId: "future-end", rawSeq: 21, activeMessagePosition: 21, effectiveParentId: "future-user" });
-      const captured = ownTurn(turn);
-      ok(await x.store.capture({ databasePath: access.identity.databasePath, scope, target: descriptor(captured, scope.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: captured.messagesJson }));
-      assert.equal((await access.publishInstalledObserver!(scope)).status, "saved");
     }
     await access.dispose();
     let config = x.f.config;

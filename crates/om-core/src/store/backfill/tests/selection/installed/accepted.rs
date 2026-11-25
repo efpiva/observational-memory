@@ -374,10 +374,11 @@ fn first_accepted_reopens_in_one_graph_then_same_reflector_without_history_reexa
         s.prepare_observer(0, MAX_STAGE_INPUT_BYTES),
         Err(StoreError::ReadBindingMismatch)
     );
-    assert_eq!(
-        preparation(&f),
-        InstalledObserverPreparation::UnsupportedPendingDelivery
-    );
+    // A native link gap does not block the next complete saved turn.
+    let InstalledObserverPreparation::Ready(next) = preparation(&f) else {
+        panic!("saved later turn")
+    };
+    assert_eq!(next.target, later);
     let page = s
         .prepare_owner_reflector(&f.expected, 64, MAX_REFLECTOR_INPUT_BYTES)
         .unwrap();

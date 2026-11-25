@@ -173,9 +173,9 @@ test("ordered delivery: exact metadata selection and bound hydration share both 
       }
       ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: "selection-A", input: plain, records: [] }));
       assert.equal((await reopened.prepareInstalledObserverBound({ ...f.scoped, binding, maxBytes })).status, "error");
-      assert.deepEqual(ok(await reopened.selectInstalledObserver(f.owned)), { status: "unsupported_pending_delivery" });
+      assert.equal(ok(await reopened.selectInstalledObserver(f.owned)).status, "ready", "saved C needs no native predecessor");
       ok(await save(1));
-      for (const id of ["turn-1", "turn-2"]) {
+      for (const id of ["turn-2", "turn-1"]) {
         const next = ok(await reopened.selectInstalledObserver(f.owned)); if (next.status !== "ready") assert.fail();
         const input = ok(await reopened.prepareInstalledObserverBound({ ...f.scoped, binding: next.binding, maxBytes }));
         assert.equal(input.target.advancementId, id);
@@ -272,20 +272,18 @@ test("actual addon: true live-only A,C,B uses one ordinal and saved provenance, 
   try {
     ok(await f.store.captureTurnInstalledLive(f.capture(2)));
     const saved: { input: ObserverInput; batchId: string; records: readonly MemoryRecord[] }[] = [];
-    for (const [ordinal, provenance] of [["1", "1"], ["2", "4"], ["3", "2"]]) {
-      if (ordinal === "2") {
-        assert.deepEqual(ok(await f.store.prepareInstalledObserver({ ...f.owned, maxBytes })), { status: "unsupported_pending_delivery" });
-        ok(await f.store.captureTurnInstalledLive(f.capture(1)));
-      }
+    for (const [ordinal, provenance] of [["1", "1"], ["2", "2"], ["3", "4"]]) {
+      if (ordinal === "2") ok(await f.store.captureTurnInstalledLive(f.capture(1)));
       const input = await f.ready(); assert.equal(input.messages[0].position.item, ordinal); assert.equal(input.capturedRevision, provenance);
-      if (ordinal === "3") assert.ok(BigInt(input.capturedRevision) < BigInt(input.afterRevision));
+      assert.equal(input.target.advancementId, ordinal === "1" ? "turn-0" : ordinal === "2" ? "turn-2" : "turn-1");
+      if (ordinal !== "1") assert.ok(BigInt(input.capturedRevision) > BigInt(input.afterRevision));
       const request = { input, batchId: `live-${ordinal}`, records: [record(`obs-${ordinal}`, { kind: "observation", sources: [input.messages[0].binding.source] })] }; saved.push(request);
       const bytes = readFileSync(f.databasePath);
       const spliced = structuredClone(input); (spliced.messages[0].position as { item: string }).item = input.capturedRevision;
-      if (ordinal !== "1") assert.equal((await f.store.commitInstalledObserver({ ...f.owned, ...request, input: spliced })).status, "error");
+      if (ordinal !== provenance) assert.equal((await f.store.commitInstalledObserver({ ...f.owned, ...request, input: spliced })).status, "error");
       assert.deepEqual(readFileSync(f.databasePath), bytes);
       ok(await f.store.commitInstalledObserver({ ...f.owned, ...request }));
-      const cp = ok(await f.store.readCheckpoint(f.scoped)); if (ordinal === "2") assert.equal(cp.current, "1"); if (ordinal === "3") assert.equal(cp.current, "4");
+      const cp = ok(await f.store.readCheckpoint(f.scoped)); assert.equal(cp.current, provenance);
     }
     assert.deepEqual(ok(await f.store.prepareInstalledObserver({ ...f.owned, maxBytes })), { status: "drained" });
     const p = await f.page(); assert.equal(p.sourceCut, null); assert.equal(p.headers.length, 3);

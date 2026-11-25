@@ -1,20 +1,5 @@
-//! Checkpoint-driven selection. Arrival revision is never source order.
+//! Saved input is examined in durable OM read order, not native chronology.
 use super::*;
-
-fn successor(a: &AdmissionTarget, b: &AdmissionTarget) -> bool {
-    let x = &a.terminal;
-    let y = &b.admission.anchor;
-    x.native_generation.is_some()
-        && x.native_generation == y.native_generation
-        && y.effective_parent_id.as_ref() == Some(&x.entry_id)
-        && x.entry_id != y.entry_id
-        && x.sequence
-            .and_then(|n| n.checked_add(1))
-            .is_some_and(|n| Some(n) == y.sequence)
-        && x.message_position
-            .and_then(|n| n.checked_add(1))
-            .is_some_and(|n| Some(n) == y.message_position)
-}
 
 /// Metadata only. Indexed seeks are bounded independently of the committed
 /// prefix. The caller must reprove this selection before hydration.
@@ -25,51 +10,22 @@ pub(super) fn select(
     p: &StageProgress,
 ) -> Result<InstalledObserverSelection> {
     let b = &route.boundary;
-    if frontier::conflicted(c, key)? {
-        return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
-    }
-    let previous = if p.revision == 0 {
-        None
-    } else {
-        Some(read_receipt(c, key, p.revision)?.target)
-    };
-    let selected = if let Some(previous) = &previous {
-        // Parent identity has an index. A repeated parent was durably marked
-        // conflicting in the capture transaction, including late arrivals.
-        let mut stmt = c.prepare(
-            "SELECT captured_revision FROM delivery_order WHERE scope=?1 AND parent=?2 LIMIT 2",
-        )?;
-        let rows = stmt
-            .query_map(params![key, previous.terminal.entry_id], |r| {
-                r.get::<_, u64>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if rows.len() > 1 {
-            return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
-        }
-        if let Some(rev) = rows.first() {
-            let target = frontier::target(c, key, *rev, &b.capture_scope)?;
-            if successor(previous, &target) {
-                Some((*rev, target))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
+    if p.revision == 0 {
         // Never skip an earlier retained delivery to adopt the activation cut.
         let first: Option<u64> = c.query_row("SELECT recorded_revision FROM admission_targets WHERE scope=?1 AND capture_format IS NOT NULL ORDER BY recorded_revision LIMIT 1", [key], |r|r.get(0)).optional()?;
         if first != Some(b.recorded_revision) {
             return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
         }
-        let target = frontier::target(c, key, b.recorded_revision, &b.capture_scope)?;
-        if target != b.target {
-            return Err(StoreError::InvalidStoredData);
-        }
-        Some((b.recorded_revision, target))
-    };
-    let Some((rev, target)) = selected else {
+    }
+    // Route validation binds this exact scope to the initial active window.
+    // Pending membership also covers old stores whose receipts were committed
+    // in native order and thus have nonmonotonic capture revisions.
+    let rev: Option<u64> = c.query_row(
+        "SELECT captured_revision FROM delivery_order WHERE scope=?1 AND pending=1 ORDER BY captured_revision LIMIT 1",
+        [key], |r| r.get(0),
+    ).optional()?;
+    let Some(rev) = rev else {
+        // A foreign generation's pending wake must not be reported as drained.
         let unexamined: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM delivery_order WHERE owner_locator=?1 AND pending=1)",
             [NativeSessionLocator::from_scope(&b.capture_scope).key()?],
@@ -81,21 +37,38 @@ pub(super) fn select(
             InstalledObserverSelection::Drained
         });
     };
-    if frontier::pending_not_after(c, key, rev, previous.as_ref().unwrap_or(&b.target))? {
-        return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
+    let target = frontier::target(c, key, rev, &b.capture_scope)?;
+    if p.revision == 0 && (rev != b.recorded_revision || target != b.target) {
+        return Err(StoreError::InvalidStoredData);
     }
     let already: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM accepted_receipts WHERE scope=?1 AND captured_revision=?2)",
         params![key, rev as i64],
         |r| r.get(0),
     )?;
-    let pending: bool = c.query_row(
-        "SELECT pending FROM delivery_order WHERE scope=?1 AND captured_revision=?2",
-        params![key, rev as i64],
-        |r| r.get(0),
-    )?;
-    if already || !pending {
+    if already {
         return Err(StoreError::InvalidStoredData);
+    }
+    // Malformed single-turn identity is not a cross-turn conflict. Save/ACK it,
+    // but refuse examination of this unit without poisoning earlier work.
+    if target.admission.anchor.entry_id == target.terminal.entry_id {
+        return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
+    }
+    if b.history {
+        let link = route
+            .history
+            .as_ref()
+            .ok_or(StoreError::InvalidStoredData)?;
+        let d = &link.storage.descriptor;
+        let overlap: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM historical_entries WHERE scope=?1 AND import_id=?2 AND native_entry_id IN (?3,?4))",
+            params![scope_key(&d.scope)?,d.import_id,target.admission.anchor.entry_id,target.terminal.entry_id],
+            |r| r.get(0),
+        )?;
+        if overlap {
+            // Possible sealed-prefix overlap is not an installed disposition.
+            return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
+        }
     }
     let StageCursor::Observer {
         captured_revision: after,

@@ -94,42 +94,34 @@ fn journey(history: bool) {
     let scope = s.scope.clone();
     drop(s);
     let mut s = MemoryStore::open_managed(&path(d), scope).unwrap();
-    let before = std::fs::read(path(d)).unwrap();
-    assert_eq!(
-        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
-            .unwrap(),
-        InstalledObserverPreparation::UnsupportedPendingDelivery
-    );
-    assert_eq!(std::fs::read(path(d)).unwrap(), before);
-    assert_eq!(s.read_checkpoint().unwrap().current, ap.captured_revision);
+    // Reopen before commit: saved C is available even though B has never arrived.
+    let cp = next(&s, &expected);
+    assert_eq!(cp.target, c);
+    assert_eq!(cp.messages[0].position.item, 2);
+    let cr = vec![observed(&cp, "C-output")];
+    let cresult = s
+        .commit_installed_observer(&expected, "C-batch", &cp, &cr)
+        .unwrap();
+    assert_eq!(s.read_checkpoint().unwrap().current, cp.captured_revision);
 
     let b = turn(&s, "B", "A-terminal", 1, "[{},{},{}]");
     s.capture_turn(&b, CAPTURE_FORMAT, "[{},{},{}]").unwrap();
     let bp = next(&s, &expected);
     assert_eq!(bp.target, b);
     assert_eq!(bp.messages.len(), 3);
-    assert_eq!(bp.messages[0].position.item, 2);
+    assert_eq!(bp.messages[0].position.item, 3);
     assert_ne!(bp.captured_revision, bp.messages[0].position.item);
     let bresult = s
         .commit_installed_observer(&expected, "B-empty", &bp, &[])
         .unwrap();
-    // C arrived earlier, but has not been examined. B cannot move the scalar
-    // arrival frontier over C's hole, despite being the latest source turn.
-    assert_eq!(s.read_checkpoint().unwrap().current, ap.captured_revision);
+    // A,C,B is examination order, not a claim about a native prefix.
+    assert_eq!(s.read_checkpoint().unwrap().current, bp.captured_revision);
     assert_eq!(
         s.read_projection_state().unwrap().observer.cursor,
         bresult.cursor
     );
-    let cp = next(&s, &expected);
-    assert_eq!(cp.target, c);
-    assert_eq!(cp.after_revision, bp.captured_revision);
+    assert_eq!(bp.after_revision, cp.captured_revision);
     assert!(cp.captured_revision < bp.captured_revision);
-    assert_eq!(cp.messages[0].position.item, 3);
-    assert_ne!(cp.captured_revision, cp.messages[0].position.item);
-    let cr = vec![observed(&cp, "C-output")];
-    let cresult = s
-        .commit_installed_observer(&expected, "C-batch", &cp, &cr)
-        .unwrap();
     assert_eq!(s.read_checkpoint().unwrap().current, bp.captured_revision);
     assert_eq!(
         s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
@@ -221,7 +213,7 @@ fn journey(history: bool) {
         .map(|r| decode(&r.unwrap()).unwrap())
         .collect();
     assert_eq!(positions[0].start.item, 1);
-    assert_eq!(positions[1].end.item, 3);
+    assert_eq!(positions[1].end.item, 2);
     assert_eq!(
         s.read_stage_progress(0, Stage::Observer).unwrap().revision,
         3
@@ -264,11 +256,11 @@ fn journey(history: bool) {
     historical.take();
 }
 #[test]
-fn ordered_history_first_abc_uses_common_memory_and_exact_older_batches() {
+fn read_order_history_first_acb_uses_common_memory_and_exact_older_batches() {
     journey(true);
 }
 #[test]
-fn ordered_live_only_abc_uses_common_memory_without_history_imports() {
+fn read_order_live_only_acb_uses_common_memory_without_history_imports() {
     journey(false);
 }
 
@@ -283,7 +275,7 @@ fn fresh() -> (TempDir, MemoryStore, MemoryOwnerBinding) {
 }
 
 #[test]
-fn ordered_conflict_after_prepare_refuses_without_writes_and_preserves_receipts() {
+fn ordered_later_overlap_does_not_poison_prepared_work_and_single_turn_is_refused() {
     for variant in 0..10 {
         let (d, mut s, expected) = fresh();
         let ap = next(&s, &expected);
@@ -320,36 +312,34 @@ fn ordered_conflict_after_prepare_refuses_without_writes_and_preserves_receipts(
             _ => z.admission.anchor.entry_id = "A-terminal".into(),
         }
         s.capture_turn(&z, CAPTURE_FORMAT, "[{}]").unwrap();
-        let before = std::fs::read(path(&d)).unwrap();
-        let reads = deny_bodies(&s.connection);
         assert_eq!(
-            s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
-            Err(StoreError::ReadBindingMismatch)
-        );
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
-        s.connection
-            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-        assert_eq!(
-            s.commit_installed_observer(
-                &expected,
-                "B",
-                &prepared,
-                &[observed(&prepared, "B-output")]
-            ),
-            Err(StoreError::InvalidCursor)
+            s.select_installed_observer(&expected).unwrap(),
+            InstalledObserverSelection::Ready(binding.clone())
         );
         assert_eq!(
-            s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
                 .unwrap(),
-            InstalledObserverPreparation::UnsupportedPendingDelivery
+            prepared
         );
+        s.commit_installed_observer(&expected, "B", &prepared, &[])
+            .unwrap();
+        let before = std::fs::read(path(&d)).unwrap();
+        if variant == 7 {
+            assert_eq!(
+                s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+                    .unwrap(),
+                InstalledObserverPreparation::UnsupportedPendingDelivery
+            );
+        } else {
+            assert_eq!(next(&s, &expected).target, z);
+        }
         assert_eq!(std::fs::read(path(&d)).unwrap(), before);
         assert_eq!(
             s.commit_installed_observer(&expected, "A", &ap, &[])
                 .unwrap(),
             saved
         );
-        assert_eq!(count(&s.connection, "accepted_receipts"), 1);
+        assert_eq!(count(&s.connection, "accepted_receipts"), 2);
         assert_eq!(count(&s.connection, "accepted_owner_outputs"), 0);
     }
 }
@@ -381,7 +371,7 @@ fn ordered_receipt_failure_rolls_back_graph_sources_and_checkpoint() {
 }
 
 #[test]
-fn ordered_unrelated_future_does_not_stale_successor_but_foreign_generation_is_not_adopted() {
+fn ordered_unrelated_future_does_not_stale_selection_but_foreign_generation_is_not_adopted() {
     let (d, mut s, expected) = fresh();
     let ap = next(&s, &expected);
     s.commit_installed_observer(&expected, "A", &ap, &[])
@@ -416,17 +406,21 @@ fn ordered_unrelated_future_does_not_stale_successor_but_foreign_generation_is_n
     assert!(foreign
         .prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
         .is_err());
+    let dp = next(&s, &expected);
+    assert_eq!(dp.target, future);
+    s.commit_installed_observer(&expected, "D", &dp, &[])
+        .unwrap();
     assert_eq!(
         s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
             .unwrap(),
         InstalledObserverPreparation::UnsupportedPendingDelivery
     );
     assert_eq!(foreign.read_checkpoint().unwrap().current, 0);
-    assert_eq!(count(&s.connection, "accepted_receipts"), 2);
+    assert_eq!(count(&s.connection, "accepted_receipts"), 3);
 }
 
 #[test]
-fn ordered_join_requires_parent_raw_sequence_and_message_position_without_overflow() {
+fn ordered_inter_turn_links_and_coordinates_are_not_selection_gates() {
     for variant in 0..6 {
         let (_d, mut s, expected) = fresh();
         let ap = next(&s, &expected);
@@ -442,11 +436,7 @@ fn ordered_join_requires_parent_raw_sequence_and_message_position_without_overfl
             _ => b.admission.anchor.entry_id = "A-terminal".into(),
         }
         s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
-        assert_eq!(
-            s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
-                .unwrap(),
-            InstalledObserverPreparation::UnsupportedPendingDelivery
-        );
+        assert_eq!(next(&s, &expected).target, b);
         assert_eq!(count(&s.connection, "accepted_receipts"), 1);
     }
     let d = tempfile::tempdir().unwrap();
@@ -460,20 +450,16 @@ fn ordered_join_requires_parent_raw_sequence_and_message_position_without_overfl
     let p = next(&s, &expected);
     s.commit_installed_observer(&expected, "A", &p, &[])
         .unwrap();
-    // An absent successor sequence must never equal checked_add overflow.
+    // Previous u64::MAX imposes no cross-turn successor arithmetic.
     let mut b = turn(&s, "B", "A-terminal", 1, "[{}]");
     b.admission.anchor.sequence = None;
     b.terminal.sequence = None;
     s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
-    assert_eq!(
-        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
-            .unwrap(),
-        InstalledObserverPreparation::UnsupportedPendingDelivery
-    );
+    assert_eq!(next(&s, &expected).target, b);
 }
 
 #[test]
-fn ordered_late_competing_predecessor_holds_later_work_without_erasing_commits() {
+fn ordered_late_competing_predecessor_preserves_commits_and_saved_read_order() {
     let (d, mut s, expected) = fresh();
     let ap = next(&s, &expected);
     s.commit_installed_observer(&expected, "A", &ap, &[])
@@ -490,17 +476,17 @@ fn ordered_late_competing_predecessor_holds_later_work_without_erasing_commits()
     let conflict = turn(&s, "late-B", "A-terminal", 1, "[{}]");
     s.capture_turn(&conflict, CAPTURE_FORMAT, "[{}]").unwrap();
     let before = std::fs::read(path(&d)).unwrap();
-    assert_eq!(
-        s.commit_installed_observer(&expected, "C", &cp, &[]),
-        Err(StoreError::InvalidCursor)
-    );
+    assert_eq!(next(&s, &expected), cp);
     assert_eq!(std::fs::read(path(&d)).unwrap(), before);
+    s.commit_installed_observer(&expected, "C", &cp, &[])
+        .unwrap();
+    assert_eq!(next(&s, &expected).target, conflict);
     assert_eq!(
         s.commit_installed_observer(&expected, "B", &bp, &[])
             .unwrap(),
         saved
     );
-    assert_eq!(count(&s.connection, "accepted_receipts"), 2);
+    assert_eq!(count(&s.connection, "accepted_receipts"), 3);
 }
 
 #[test]
@@ -596,7 +582,7 @@ fn ordered_bound_prepare_refuses_forged_and_stale_bindings_before_payload_lookup
 }
 
 #[test]
-fn ordered_bound_prepare_refuses_gapped_successor_before_payload_lookup() {
+fn ordered_bound_prepare_allows_gapped_turn_but_refuses_old_binding() {
     let (_d, mut s, expected) = fresh();
     let InstalledObserverSelection::Ready(binding) =
         s.select_installed_observer(&expected).unwrap()
@@ -611,10 +597,12 @@ fn ordered_bound_prepare_refuses_gapped_successor_before_payload_lookup() {
     let c = turn(&s, "C", "B-terminal", 2, "[{}]");
     s.capture_turn(&c, CAPTURE_FORMAT, "[{}]").unwrap();
     let reads = deny_bodies(&s.connection);
-    assert_eq!(
-        s.select_installed_observer(&expected).unwrap(),
-        InstalledObserverSelection::UnsupportedPendingDelivery
-    );
+    let InstalledObserverSelection::Ready(selected) =
+        s.select_installed_observer(&expected).unwrap()
+    else {
+        panic!("gapped turn must be selectable")
+    };
+    assert_eq!(selected.target, c);
     assert_eq!(
         s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
         Err(StoreError::ReadBindingMismatch)
@@ -623,7 +611,7 @@ fn ordered_bound_prepare_refuses_gapped_successor_before_payload_lookup() {
 }
 
 #[test]
-fn ordered_large_gapped_pending_domain_is_not_source_order() {
+fn ordered_large_gapped_pending_domain_uses_indexed_read_order() {
     let (_d, mut s, expected) = fresh();
     let InstalledObserverSelection::Ready(binding) =
         s.select_installed_observer(&expected).unwrap()
@@ -644,15 +632,12 @@ fn ordered_large_gapped_pending_domain_is_not_source_order() {
         s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
     }
     let reads = deny_bodies(&s.connection);
-    assert_eq!(
-        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
-            .unwrap(),
-        InstalledObserverPreparation::UnsupportedPendingDelivery
-    );
-    assert_eq!(
-        s.select_installed_observer(&expected).unwrap(),
-        InstalledObserverSelection::UnsupportedPendingDelivery
-    );
+    let InstalledObserverSelection::Ready(selected) =
+        s.select_installed_observer(&expected).unwrap()
+    else {
+        panic!("oldest saved turn")
+    };
+    assert_eq!(selected.target.advancement_id, "turn-1");
     assert_eq!(
         s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
         Err(StoreError::ReadBindingMismatch)
@@ -660,19 +645,18 @@ fn ordered_large_gapped_pending_domain_is_not_source_order() {
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     s.connection
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    // Completing the gap authorizes the next unique successor even with more
-    // than 256 retained unread captures. No arrival-order shortcut is used.
+    // A late predecessor cannot skip 260 already saved pending captures.
     let b = turn(&s, "B", "A-terminal", 1, "[{}]");
     s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
     let bp = next(&s, &expected);
-    assert_eq!(bp.target, b);
-    s.commit_installed_observer(&expected, "B", &bp, &[])
+    assert_eq!(bp.target.advancement_id, "turn-1");
+    s.commit_installed_observer(&expected, "turn-1", &bp, &[])
         .unwrap();
-    assert_eq!(next(&s, &expected).target.advancement_id, "turn-1");
+    assert_eq!(next(&s, &expected).target.advancement_id, "turn-2");
 }
 
 #[test]
-fn ordered_frontier_indexes_preserve_native_u64_successors_above_sqlite_integer_range() {
+fn ordered_capture_preserves_native_u64_metadata_above_sqlite_integer_range() {
     let d = tempfile::tempdir().unwrap();
     let mut s = acquire(&d, "live");
     let expected = s.read_memory_owner_binding().unwrap();
@@ -806,4 +790,197 @@ fn ordered_live_checkpoint_crosses_256_reopens_reconciles_and_continues() {
         .prepare_owner_reflector(&expected, 64, MAX_REFLECTOR_INPUT_BYTES)
         .unwrap();
     assert_eq!(page.headers().len(), 6);
+}
+
+#[test]
+fn saved_turn_after_bookkeeping_gap_reopens_and_duplicate_callback_does_not_republish() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = acquire(&d, "live");
+    let expected = s.read_memory_owner_binding().unwrap();
+    let mut a = turn(&s, "A", "previous", 0, "[{}]");
+    a.admission.anchor.sequence = Some(9);
+    a.terminal.sequence = Some(10);
+    a.admission.anchor.message_position = Some(9);
+    a.terminal.message_position = Some(10);
+    s.capture_turn_installed_live(&a, CAPTURE_FORMAT, "[{}]", &expected, &setup())
+        .unwrap();
+    let ap = next(&s, &expected);
+    s.commit_installed_observer(&expected, "A", &ap, &[])
+        .unwrap();
+    let mut b = turn(&s, "B", "bookkeeping-11", 1, "[{}]");
+    b.admission.anchor.sequence = Some(12);
+    b.terminal.sequence = Some(13);
+    b.admission.anchor.message_position = Some(12);
+    b.terminal.message_position = Some(13);
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    let scope = s.scope.clone();
+    drop(s); // crash before inference/commit
+    let mut s = MemoryStore::open_managed(&path(&d), scope.clone()).unwrap();
+    let input = next(&s, &expected);
+    assert_eq!(input.target, b);
+    let before = s.revision().unwrap();
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    assert_eq!(s.revision().unwrap(), before);
+    let result = s
+        .commit_installed_observer(&expected, "B", &input, &[])
+        .unwrap();
+    drop(s); // lose successful reply
+    let mut s = MemoryStore::open_managed(&path(&d), scope).unwrap();
+    assert_eq!(
+        s.commit_installed_observer(&expected, "B", &input, &[])
+            .unwrap(),
+        result
+    );
+    assert_eq!(
+        s.read_accepted_receipts(&expected, 1024 * 1024)
+            .unwrap()
+            .receipts
+            .iter()
+            .map(|r| r.target.advancement_id.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B"]
+    );
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::Drained
+    );
+}
+
+#[test]
+fn history_first_delayed_prefix_endpoints_remain_pending_without_body_reads() {
+    for variant in 0..4 {
+        let mut f = Fixture::with_first(&setup(), |s| turn(s, "A", "previous", 0, "[{}]"));
+        install(&mut f);
+        drain(&mut f);
+        let mut s = acquire(&f.dir, "live");
+        let ap = next(&s, &f.expected);
+        s.commit_installed_observer(&f.expected, "A", &ap, &[])
+            .unwrap();
+        let mut t = turn(&s, "delayed", "unrelated-parent", 1, "[{}]");
+        match variant {
+            0 => {
+                t.admission.anchor.entry_id = "older-a".into();
+                t.terminal.entry_id = "older-b".into();
+            }
+            1 => t.admission.anchor.entry_id = "older-b".into(),
+            2 => t.terminal.entry_id = "older-a".into(),
+            _ => {}
+        }
+        s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
+        let progress = s.read_stage_progress(0, Stage::Observer).unwrap();
+        let checkpoint = s.read_checkpoint().unwrap();
+        let reads = deny_bodies(&s.connection);
+        let selected = s.select_installed_observer(&f.expected).unwrap();
+        if variant < 3 {
+            assert_eq!(
+                selected,
+                InstalledObserverSelection::UnsupportedPendingDelivery
+            );
+        } else {
+            let InstalledObserverSelection::Ready(binding) = selected else {
+                panic!("ordinary post-boundary turn")
+            };
+            assert_eq!(binding.target, t);
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(s.read_stage_progress(0, Stage::Observer).unwrap(), progress);
+        assert_eq!(s.read_checkpoint().unwrap(), checkpoint);
+        assert_eq!(count(&s.connection, "accepted_receipts"), 1);
+    }
+}
+
+#[test]
+fn pending_receipt_contradiction_is_not_silently_skipped() {
+    let (_d, mut s, expected) = fresh();
+    let ap = next(&s, &expected);
+    s.commit_installed_observer(&expected, "A", &ap, &[])
+        .unwrap();
+    s.connection
+        .execute(
+            "UPDATE delivery_order SET pending=1 WHERE captured_revision=?1",
+            [ap.captured_revision as i64],
+        )
+        .unwrap();
+    assert_eq!(
+        s.select_installed_observer(&expected),
+        Err(StoreError::InvalidStoredData)
+    );
+}
+
+#[test]
+fn legacy_nonmonotonic_receipts_keep_lower_pending_capture_and_do_not_replay_higher() {
+    let (d, mut s, expected) = fresh();
+    let ap = next(&s, &expected);
+    s.commit_installed_observer(&expected, "A", &ap, &[])
+        .unwrap();
+    let c = turn(&s, "C", "B-terminal", 2, "[{}]");
+    s.capture_turn(&c, CAPTURE_FORMAT, "[{}]").unwrap();
+    let cr = s.revision().unwrap();
+    let b = turn(&s, "B", "A-terminal", 1, "[{}]");
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
+    // Construct the schema-23 legacy state: native-order B was examined while
+    // earlier-arriving C was pending. No production selector skips C now.
+    s.connection
+        .execute(
+            "UPDATE delivery_order SET pending=0 WHERE captured_revision=?1",
+            [cr as i64],
+        )
+        .unwrap();
+    s.connection
+        .execute(
+            "UPDATE scopes SET processed_through=?1 WHERE identity=?2",
+            params![cr as i64, s.scope_key],
+        )
+        .unwrap();
+    let bp = next(&s, &expected);
+    assert_eq!(bp.target, b);
+    s.commit_installed_observer(&expected, "B", &bp, &[])
+        .unwrap();
+    s.connection
+        .execute(
+            "UPDATE delivery_order SET pending=1 WHERE captured_revision=?1",
+            [cr as i64],
+        )
+        .unwrap();
+    s.connection
+        .execute(
+            "UPDATE scopes SET processed_through=?1 WHERE identity=?2",
+            params![ap.captured_revision as i64, s.scope_key],
+        )
+        .unwrap();
+    // A legacy sticky overlap flag is compatibility residue, not an ordering gate.
+    s.connection
+        .execute("UPDATE delivery_order SET conflict=1", [])
+        .unwrap();
+    let scope = s.scope.clone();
+    drop(s);
+    let mut s = MemoryStore::open_managed(&path(&d), scope).unwrap();
+    let cp = next(&s, &expected);
+    assert_eq!(cp.target, c);
+    assert!(cp.captured_revision < cp.after_revision);
+    s.commit_installed_observer(&expected, "C", &cp, &[])
+        .unwrap();
+    assert_eq!(s.read_checkpoint().unwrap().current, bp.captured_revision);
+    let scope = s.scope.clone();
+    drop(s);
+    let s = MemoryStore::open_managed(&path(&d), scope).unwrap();
+    let receipts = s.read_accepted_receipts(&expected, 1024 * 1024).unwrap();
+    assert_eq!(
+        receipts
+            .receipts
+            .iter()
+            .map(|r| (r.ordinal, r.captured_revision))
+            .collect::<Vec<_>>(),
+        [
+            (1, ap.captured_revision),
+            (2, bp.captured_revision),
+            (3, cp.captured_revision)
+        ]
+    );
+    assert_eq!(
+        s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        InstalledObserverPreparation::Drained
+    );
 }

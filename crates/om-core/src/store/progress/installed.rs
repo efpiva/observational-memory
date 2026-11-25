@@ -212,7 +212,8 @@ impl MemoryStore {
     }
 
     /// Both startup modes share this positive, checkpoint-driven source path.
-    /// Gaps, ambiguity and foreign generations remain pending, never drained.
+    /// Saved input uses OM read order. Sealed-history overlap, malformed turns
+    /// and foreign generations remain pending, never silently drained.
     pub fn prepare_installed_observer(
         &self,
         expected: &MemoryOwnerBinding,

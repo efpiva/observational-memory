@@ -1045,7 +1045,10 @@ CREATE TABLE admission_targets (
 ) WITHOUT ROWID;
 CREATE INDEX captured_delivery_metadata ON admission_targets(scope,recorded_revision) WHERE capture_format IS NOT NULL;
 -- Transactional metadata index of retained captures, not another source cursor.
--- Coordinates are fixed-width hexadecimal TEXT to preserve the entire u64 domain.
+-- Schema-23 native coordinate/conflict columns and native-ordering indexes are
+-- compatibility residue, not active processing policy. New rows keep optional
+-- coordinates NULL and conflict=0. Physical cleanup requires separate migration
+-- and rollback design; old native-order builds must not reuse advanced stores.
 CREATE TABLE delivery_order (
     scope TEXT NOT NULL, owner_locator TEXT NOT NULL,
     captured_revision INTEGER NOT NULL CHECK(captured_revision>0),

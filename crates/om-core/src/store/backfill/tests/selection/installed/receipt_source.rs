@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn receipt_source_is_bounded_metadata_in_examination_not_arrival_order() {
+fn receipt_source_is_bounded_metadata_in_examination_order_with_exact_capture_revisions() {
     let d = tempfile::tempdir().unwrap();
     let mut s = acquire(&d, "live");
     let expected = s.read_memory_owner_binding().unwrap();
@@ -15,14 +15,14 @@ fn receipt_source_is_bounded_metadata_in_examination_not_arrival_order() {
     s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
     let br = s.revision().unwrap();
     let mut captures = Vec::new();
-    for id in ["A", "B"] {
+    for id in ["A", "C"] {
         let p = next(&s, &expected);
         assert_eq!(p.target.advancement_id, id);
         captures.push(p.captured_revision);
         s.commit_installed_observer(&expected, id, &p, &[]).unwrap();
     }
     assert!(cr < br);
-    assert_eq!(s.read_checkpoint().unwrap().current, captures[0]);
+    assert_eq!(s.read_checkpoint().unwrap().current, cr);
     let mut foreign = expected.clone();
     foreign.owner.session_id = "foreign".into();
     assert!(s.read_accepted_receipts(&foreign, 1024 * 1024).is_err());
@@ -38,7 +38,7 @@ fn receipt_source_is_bounded_metadata_in_examination_not_arrival_order() {
             .iter()
             .map(|r| r.target.advancement_id.as_str())
             .collect::<Vec<_>>(),
-        ["A", "B"]
+        ["A", "C"]
     );
     assert_eq!(
         frozen
@@ -52,7 +52,8 @@ fn receipt_source_is_bounded_metadata_in_examination_not_arrival_order() {
     s.connection
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     let p = next(&s, &expected);
-    s.commit_installed_observer(&expected, "C", &p, &[])
+    assert_eq!(p.target.advancement_id, "B");
+    s.commit_installed_observer(&expected, "B", &p, &[])
         .unwrap();
     let complete = s.read_accepted_receipts(&expected, 1024 * 1024).unwrap();
     assert_eq!(
@@ -61,7 +62,7 @@ fn receipt_source_is_bounded_metadata_in_examination_not_arrival_order() {
             .iter()
             .map(|r| (r.ordinal, r.captured_revision))
             .collect::<Vec<_>>(),
-        vec![(1, captures[0]), (2, br), (3, cr)]
+        vec![(1, captures[0]), (2, cr), (3, br)]
     );
     assert_eq!(frozen.receipts.len(), 2);
     s.connection

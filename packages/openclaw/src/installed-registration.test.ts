@@ -30,12 +30,13 @@ function assertAdditiveContext(result: { messages: readonly unknown[]; estimated
 
 // Public entrypoint, real addon/store and registered service/worker composition.
 // Only the public host/SDK and model transport are synthetic.
-for (const { conversationAccess, recentTokens } of [
+for (const { conversationAccess, recentTokens, bookkeepingGap = false } of [
+  { conversationAccess: true, recentTokens: undefined, bookkeepingGap: true },
   { conversationAccess: false, recentTokens: undefined },
   { conversationAccess: true, recentTokens: undefined },
   { conversationAccess: true, recentTokens: 1 },
   { conversationAccess: true, recentTokens: 50 },
-]) test(`installed public registration: ${conversationAccess ? `restart after Observer, ordered stages, pressure and recent target ${recentTokens ?? "default"}` : "model policy denial preserves captured input"}`, async t => {
+]) test(`installed public registration: ${conversationAccess ? `restart after Observer, ${bookkeepingGap ? "terminal 10 / bookkeeping 11 / user 12" : "ordered stages"}, pressure and recent target ${recentTokens ?? "default"}` : "model policy denial preserves captured input"}`, async t => {
   const f = await captureFixture({ enabled: true }), native = loadNativeBinding(addonPath), store = native.runtimeStore;
   const warnings: string[] = [], stages: string[] = [], orientations: number[] = [], pressureKinds: string[] = [];
   let historyReads = 0, legacyWrites = 0, observerWrites = 0, reflectorWrites = 0, comparisons = 0, coordinators = 0, legacyProjectionReads = 0;
@@ -56,11 +57,11 @@ for (const { conversationAccess, recentTokens } of [
     const raw = f.turn();
     const first = { ...raw, admission: { ...raw.admission, effectiveParentId: "retained-1" },
       messages: [{ role: "user", content: raw.messages[0].content }, { role: "assistant", content: [{ type: "text", text: "answer" }] }] };
-    first.admission.rawSeq = 2; first.admission.activeMessagePosition = 2;
-    first.terminal.rawSeq = 3; first.terminal.activeMessagePosition = 3;
+    first.admission.rawSeq = bookkeepingGap ? 9 : 2; first.admission.activeMessagePosition = bookkeepingGap ? 9 : 2;
+    first.terminal.rawSeq = bookkeepingGap ? 10 : 3; first.terminal.activeMessagePosition = bookkeepingGap ? 10 : 3;
     const second = { ...first, advancementKey: "accepted-second",
-      admission: { ...first.admission, entryId: "user-second", effectiveParentId: first.terminal.entryId, logicalTurnId: "logical-second", rawSeq: 4, activeMessagePosition: 4 },
-      terminal: { ...first.terminal, entryId: "terminal-second", effectiveParentId: "user-second", rawSeq: 5, activeMessagePosition: 5 },
+      admission: { ...first.admission, entryId: "user-second", effectiveParentId: bookkeepingGap ? "bookkeeping-11" : first.terminal.entryId, logicalTurnId: "logical-second", rawSeq: bookkeepingGap ? 12 : 4, activeMessagePosition: bookkeepingGap ? 12 : 4 },
+      terminal: { ...first.terminal, entryId: "terminal-second", effectiveParentId: "user-second", rawSeq: bookkeepingGap ? 13 : 5, activeMessagePosition: bookkeepingGap ? 13 : 5 },
       messages: [{ role: "user", content: "accepted é second turn" }, { role: "assistant", content: [{ type: "text", text: "second answer" }] }] };
     const visibleTurns = [first];
     const events = [
@@ -74,7 +75,7 @@ for (const { conversationAccess, recentTokens } of [
     f.api.runtime.agent.runEmbeddedAgent = async function(p: NativeStageParams) {
       assert.equal(this, f.api.runtime.agent); assert.equal(registering, false);
       const body = JSON.parse(p.prompt);
-      if (body.stage === "reflector" && interruptReflector) {
+      if (body.stage === "reflector" && interruptReflector && (!bookkeepingGap || orientations.length === 2)) {
         interruptReflector = false; reflectorHeld = true; reflectorEntered.release(); await reflectorRelease.promise;
         throw new Error("synthetic host interrupted before Reflector commit");
       }
@@ -180,7 +181,8 @@ for (const { conversationAccess, recentTokens } of [
             assert.equal(specifier, "openclaw/plugin-sdk/session-store-runtime");
             const module = { async loadTranscriptEvents(request: unknown) {
               assert.equal(this, module); historyReads++;
-              assert.deepEqual(request, { ...activation, storePath: f.legacyStore }); return events;
+              assert.deepEqual(request, { ...activation, storePath: f.legacyStore });
+              return bookkeepingGap ? [...events, { type: "custom", id: "bookkeeping-11", parentId: first.terminal.entryId, customType: "model-snapshot", data: { timestamp: 0, provider: "synthetic", modelApi: "openai-responses", modelId: "synthetic" } }] : events;
             } };
             return module;
           } });
@@ -209,9 +211,9 @@ for (const { conversationAccess, recentTokens } of [
         await Promise.race([reflectorEntered.promise, running]);
       }
       assert.equal(reflectorHeld, true, JSON.stringify({ stages, warnings, observerWrites, reflectorWrites, transportErrors }));
-      assert.equal(observerWrites, 1); assert.equal(reflectorWrites, 0); assert.equal(historyReads, 1);
-      assert.deepEqual(stages, ["observer"], "historical Observer is durable before interrupted handoff");
-      await t.test("historical owner memory is additive before any accepted checkpoint", async () => {
+      assert.equal(observerWrites, bookkeepingGap ? 2 : 1); assert.equal(reflectorWrites, bookkeepingGap ? 1 : 0); assert.equal(historyReads, 1);
+      assert.deepEqual(stages.filter(s => !s.endsWith("_maintenance")), bookkeepingGap ? ["observer", "reflector", "observer"] : ["observer"], "prior Observer work is durable before interrupted handoff");
+      if (!bookkeepingGap) await t.test("historical owner memory is additive before any accepted checkpoint", async () => {
         const rawContext = { ...first, messages: [...events.map(e => e.message), { role: "user", content: "current before live examination" }], tokenBudget: 100000 };
         const snapshot = structuredClone(rawContext.messages);
         const result = await engine.assemble(rawContext);
@@ -229,16 +231,27 @@ for (const { conversationAccess, recentTokens } of [
         const progress = ok(await store.readInstalledHistoricalObserverProgress({ ...owned,
           scope: imported.storage.descriptor.scope, descriptor: imported.storage.descriptor }));
         assert.equal(progress.revision, "1");
-        assert.equal(ok(await store.readOwnerReflectorProgress(owned)).revision, "0", "durable handoff is pending at restart");
-        assert.equal(ok(await store.readCheckpoint(scoped)).current, "0", "history cannot invent live coverage");
+        assert.equal(ok(await store.readOwnerReflectorProgress(owned)).revision, bookkeepingGap ? "1" : "0", "durable handoff is pending at restart");
+        assert.equal(ok(await store.readCheckpoint(scoped)).current, bookkeepingGap ? "1" : "0", "history cannot invent live coverage");
         committedHistory = progress;
       } finally { await interrupted.binding.dispose(); }
       const closing = f.registrations.dispose(); reflectorRelease.release();
       await running; await closing;
-      assert.equal(reflectorWrites, 0, "stopped service cannot publish held Reflector");
+      assert.equal(reflectorWrites, bookkeepingGap ? 1 : 0, "stopped service cannot publish held Reflector");
       transport = register(); f.registrations.service.start({ scheduler: transport.scheduler });
-      engine = f.registrations.engine.factory(); visibleTurns.push(second);
+      engine = f.registrations.engine.factory();
+      visibleTurns.push(second);
       assert.deepEqual(await engine.commitTurn(second), { status: "committed" }, "ordinary accepted turn wakes reopened service/store");
+      // ACK/storage is independent of inference. The scheduler has not run yet.
+      const saved = await createSessionAccess(activation, { host: f.host, config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store });
+      if (saved.status !== "attached") assert.fail();
+      try {
+        const scope = (await saved.binding.discoverScopes()).find(s => s.nativeGeneration !== null)!;
+        const scoped = { databasePath: saved.binding.identity.databasePath, scope };
+        const captures = ok(await store.page({ ...scoped, afterRevision: "0", upperRevision: null, limit: 64, maxBytes: 1024 * 1024 }));
+        assert.deepEqual(captures.targets.map(c => JSON.parse(c.messagesJson)), [first.messages, second.messages]);
+        assert.equal(ok(await store.readInstalledObserverProgress({ ...scoped, expected: ok(await store.readMemoryOwnerBinding(scoped)) })).revision, bookkeepingGap ? "1" : "0", "second capture ACK does not wait for inference");
+      } finally { await saved.binding.dispose(); }
     }
     await drain(transport);
     const attached = await createSessionAccess(activation, { host: f.host, config, environment: target,
@@ -257,7 +270,8 @@ for (const { conversationAccess, recentTokens } of [
       completed = await readState();
       if (conversationAccess) assert.deepEqual((completed as any).history, committedHistory, "reopen preserves the exact committed historical receipt");
       const checkpoint = ok(await store.readCheckpoint(scoped));
-      assert.equal(checkpoint.current, conversationAccess ? "2" : checkpoint.start, JSON.stringify({ stages, warnings, completed, comparisons, observerWrites, reflectorWrites, transportErrors }));
+      const acceptedReceipts = ok(await store.readAcceptedReceipts({ ...owned, maxBytes: 1024 * 1024 }));
+      assert.equal(checkpoint.current, acceptedReceipts.receipts.at(-1)?.capturedRevision ?? checkpoint.start, JSON.stringify({ stages, warnings, completed, comparisons, observerWrites, reflectorWrites, transportErrors }));
       const records = ok(await store.readOwnerRecordHeaders({ ...owned, after: null, upperRevision: null, limit: 64, maxBytes: 2 * 1024 * 1024 }));
       assert.equal(records.headers.length, conversationAccess ? 6 : 0, JSON.stringify({ stages, warnings, completed, comparisons, observerWrites, reflectorWrites, transportErrors }));
       if (conversationAccess) {
@@ -278,6 +292,9 @@ for (const { conversationAccess, recentTokens } of [
           limit: 64, maxBytes: 1024 * 1024 }));
         assert.equal(captures.hasMore, false); assert.equal(captures.targets.length, 2);
         assert.deepEqual(captures.targets.map(t => JSON.parse(t.messagesJson)), [first.messages, second.messages], "both accepted payloads remain durably recallable, in order");
+        const receipts = ok(await store.readAcceptedReceipts({ ...owned, maxBytes: 1024 * 1024 }));
+        assert.deepEqual(receipts.receipts.map(r => [r.ordinal, r.target.advancementId]), [["1", first.advancementKey], ["2", second.advancementKey]]);
+        if (bookkeepingGap) assert.deepEqual(receipts.receipts.map(r => [r.target.admission.anchor.sequence, r.target.terminal.sequence]), [["9", "10"], ["12", "13"]]);
         const sources = records.headers.flatMap(h => h.lineage).filter(e => e.kind === "terminal");
         assert.ok(sources.some(e => e.reference.scope.nativeGeneration === null));
         assert.ok(sources.some(e => e.reference.scope.nativeGeneration !== null));

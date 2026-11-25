@@ -40,13 +40,25 @@ The plugin does not replace the native memory-provider slot. It registers a cont
 
 This is the original session-processing requirement, not an optional optimization. On a later ordinary wake, read each stage's durable checkpoint. If committed, continue from there. If not committed, redo the work from retained input under current authority. After a lost write reply, reconcile the exact checkpoint or batch first: matching commit means continue; confirmed absence once the write has settled means redo; unreadable or conflicting state means leave pending. Keep earlier successful stages. A committed no-progress maintenance result is complete for that input; a `started` or failed attempt is not.
 
-Keep one worker per logical session in this runtime. New arrivals stay pending while it runs. Never self-spin on failure, but never require changed input, an operator retry, or a new session solely to recover unfinished work. Bound each read, not the lifetime of the session. Duplicate computation is acceptable; duplicate durable publication is not. No application locks, leases, second scheduler or exactly-once inference protocol. This does not relax source ordering, deletion, disclosure checks, or raw-history preservation.
+Keep one worker per logical session in this runtime. New arrivals stay pending while it runs. Never self-spin on failure, but never require changed input, an operator retry, or a new session solely to recover unfinished work. Bound each read, not the lifetime of the session. Duplicate computation is acceptable; duplicate durable publication is not. No application locks, leases, second scheduler or exactly-once inference protocol. This does not relax per-turn integrity, historical event/fragment ordering, deletion, disclosure checks or raw-history preservation.
 
 Review recovery changes against three outcomes: committed, confirmed absent, still unknown. Any proposed stronger coordination rule must identify the requirement it serves and be approved as a design change; a new test or implementation note cannot redefine the contract.
 
 ## Persistence and context
 
 Each stage saves records with its own completion checkpoint. Later-stage failure does not erase earlier committed progress. Captured deliveries are not automatically proof of current native transcript coverage.
+
+### Accepted turn read order
+
+Save the complete accepted turn and its immutable identity/digest before acknowledging it. ACK does not wait for inference. After the initial activation checks, the installed Observer selects the oldest pending saved capture in the exact authorized scope and active window, using the existing `(scope,pending,captured_revision)` index. Capture revisions order available OM input, not native history. Receipt ordinals order committed examinations. A receipt means this turn was processed, not that every earlier native message was processed.
+
+A receipt through native reply 10 does not require an accepted turn for bookkeeping entry 11 before processing saved user 12/reply 13. If OM saves A,C,B, it processes A,C,B. Later arrivals do not invalidate already prepared earlier work. Pending membership, not a scalar greater-than-last-receipt filter, also preserves lower pending captures in older schema-23 stores with nonmonotonic receipts. Publication rederives the exact selection and atomically saves records (or clean-empty output), receipt, pending transition and stage checkpoint. Exact batch readback reconciles a lost reply without a second publication.
+
+Per-turn descriptor and payload integrity remain mandatory. A turn whose admission and terminal share one entry remains saved but cannot be examined. History-first processing drains its sealed historical event/fragment lane before accepted input. If either endpoint of a later selected turn belongs to that bound sealed prefix, leave it pending: a possible overlap is not an installed duplication disposition. Foreign generations and reset windows retain their existing route refusals.
+
+Neither read order nor receipts authorize raw removal. Destructive projection still requires fresh, ordered, complete native correspondence for the exact accepted messages, current authority, recent-turn preservation and a complete replacement carrier within budget. A,C,B receipts against a native A,B,C view preserve all raw input; independently authorized additive memory may still fit.
+
+Schema 23 and existing APIs remain unchanged. Optional native-order columns/indexes and the conflict flag are compatibility residue, not processing policy. New capture rows keep real endpoint IDs, NULL optional coordinates and a neutral conflict flag. Removing physical residue requires separate migration/rollback design. Do not roll an older native-successor build onto a store advanced under read-order semantics without demonstrating compatibility; qualify with isolated stores.
 
 Compaction does not wait for background memory work. It selects a verified processed range using saved progress. The complete selected memory carrier and selected raw-message removals are returned together, so a later host assembly that ignores system-prompt additions cannot remove source context without its replacement. Unmatched messages and the current exchange retain their order and content.
 
