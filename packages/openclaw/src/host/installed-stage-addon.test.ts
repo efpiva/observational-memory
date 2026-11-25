@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -10,13 +11,16 @@ import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { BackfillSetup, HistoricalDescriptor, HistoricalEntry, HistoricalObserverInput, MemoryRecord, ObserverInput, OwnerReflectorPage, RuntimeResult } from "@efpiva/observational-memory/runtime-store";
 import { descriptor, ownTurn } from "./capture-data.ts";
+import { prepareInstalledHistoricalObserverUnit } from "./historical-observer-unit.ts";
+import type { HistoricalObserverUnit } from "./historical-observer-unit.ts";
+import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 const addon = fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
 const native = loadNativeBinding(addon), raw = createRequire(import.meta.url)(addon) as { runtimeStoreCommand(s: string): Promise<string> };
 const maxBytes = 2097152, sha = (s: string) => createHash("sha256").update(s).digest("hex");
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") assert.fail(); return r.result; }
 const setup: BackfillSetup = { setupId: "installed", profileId: "synthetic", configId: "config", sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: "5" };
 function record(id: string, derivation: MemoryRecord["derivation"]): MemoryRecord { return { id, text: "synthetic checkpoint result", metadata: { sourceTime: { kind: "unknown" }, eventTime: { kind: "unix_millis", value: "9223372036854775807" }, importance: "high", proposedClassification: { kind: "classified", catalogId: "catalog", labelIds: ["label"], basis: "inherited", explanation: null }, admittedClassification: { kind: "classified", catalogId: "catalog", labelIds: ["label"], basis: "inherited", explanation: null }, policyRevision: null, explanation: null }, derivation }; }
-async function fixture(live = false, fragmented = false) {
+async function fixture(live = false, fragmented = false, invented?: readonly Record<string, unknown>[]) {
   const dir = mkdtempSync(join(tmpdir(), "om-installed-stage-")), databasePath = join(dir, "memory.sqlite"), store = native.runtimeStore;
   const locator = { hostNamespace: "synthetic", agentId: "agent", nativeStoreId: "native", sessionKey: "key", sessionId: "session" };
   const a = await store.acquire({ databasePath, locator, nativeGeneration: "generation" }); if (a.status !== "ok") assert.fail();
@@ -31,14 +35,14 @@ async function fixture(live = false, fragmented = false) {
   if (!live) {
     assert.ok("setup" in c && c.setup.status === "bound"); if (!("setup" in c) || c.setup.status !== "bound") assert.fail(); const boundary = c.setup.boundary;
     const h = await store.acquire({ databasePath, locator, nativeGeneration: null }); if (h.status !== "ok") assert.fail();
-    const entries = [
+    const entries = invented?.map(e => ({ rawJson: JSON.stringify(e), native: { entryId: e.id as string, parentEntryId: e.parentId as string | null, timestamp: historicalSourceTimestamp(e.timestamp) } })) ?? [
       { rawJson: '{"text":"too old"}', native: { entryId: "old-0", parentEntryId: null, timestamp: { kind: "unix_millis" as const, value: fragmented ? "10" : "1" } } },
       { rawJson: fragmented ? JSON.stringify({ text: "x".repeat(135000), context: "synthetic" }) : '{"text":"retained evidence"}', native: { entryId: "old-1", parentEntryId: "old-0", timestamp: { kind: "unix_millis" as const, value: "10" } } },
       { rawJson: '{"summary":"generated"}', native: { entryId: "old-2", parentEntryId: "old-1", timestamp: { kind: "unknown" as const } } },
     ];
-    const d: HistoricalDescriptor = { scope: h.scope, importId: boundary.importId, sourceFormat: setup.sourceFormat, snapshotDigest: sha(entries.map(e => e.rawJson + "\n").join("")), expectedEventCount: "3", expectedEncodedBytes: String(entries.reduce((n, e) => n + Buffer.byteLength(e.rawJson) + 1, 0)) };
+    const d: HistoricalDescriptor = { scope: h.scope, importId: boundary.importId, sourceFormat: setup.sourceFormat, snapshotDigest: sha(entries.map(e => e.rawJson + "\n").join("")), expectedEventCount: String(entries.length), expectedEncodedBytes: String(entries.reduce((n, e) => n + Buffer.byteLength(e.rawJson) + 1, 0)) };
     described = { databasePath, scope: h.scope, expected, descriptor: d };
-    ok(await store.bindBackfillImport({ ...described, boundary, prefix: { endOrdinalExclusive: "3", boundaryEntryId: "user-0", prefixEncodedBytes: d.expectedEncodedBytes }, originalRead: { retainedEventCount: "4", retainedEncodedBytes: String(BigInt(d.expectedEncodedBytes) + 100n) } }));
+    ok(await store.bindBackfillImport({ ...described, boundary, prefix: { endOrdinalExclusive: d.expectedEventCount, boundaryEntryId: "user-0", prefixEncodedBytes: d.expectedEncodedBytes }, originalRead: { retainedEventCount: String(entries.length + 1), retainedEncodedBytes: String(BigInt(d.expectedEncodedBytes) + 100n) } }));
     ok(await store.appendHistoricalEntries({ databasePath, scope: h.scope, descriptor: d, startOrdinal: "0", entries })); ok(await store.sealHistoricalImport({ databasePath, scope: h.scope, descriptor: d }));
   }
   async function historyInput(start: string, limit: number): Promise<HistoricalObserverInput> {
@@ -174,5 +178,159 @@ test("installed stage wire: request-bound metadata rejects malformed replies wit
     const request = { ...f.owned, maxBytes };
     const reply = { wireVersion: 3, status: "ok", operation: "prepare_installed_observer", scope: f.scope, result: { status: "ready", input: i } };
     for (const change of [(r: any) => { r.result.input.messages[0].position.item = "2"; }, (r: any) => { r.result.input.messages[0].binding.origin.messageIndex = "1"; }, (r: any) => { r.result.input.target.advancementId = "foreign"; }, (r: any) => { r.result.input.capturedRevision = 1; }]) { const r = structuredClone(reply); change(r); assert.equal((await createRuntimeStore(() => JSON.stringify(r)).prepareInstalledObserver(request)).status, "error"); }
+  } finally { f.clean(); }
+});
+
+const messageEvent = (id: string, parentId: string | null, content: string, timestamp?: number) => ({ type: "message", id, parentId, ...(timestamp === undefined ? {} : { timestamp }), message: { role: "user", content } });
+async function unitRequest(f: Awaited<ReturnType<typeof fixture>>, binding = native, batchMaxTokens = 1024) {
+  const d = f.described!, store = binding.runtimeStore;
+  const progress = ok(await store.readInstalledHistoricalObserverProgress({ ...d }));
+  if (progress.cursor.stage !== "observer") assert.fail();
+  const input = await f.historyInput(progress.cursor.nextOrdinal, progress.cursor.fragment ? 1 : Number(BigInt(d.descriptor.expectedEventCount) - BigInt(progress.cursor.nextOrdinal)));
+  const savedPlan = progress.cursor.fragment ? ok(await store.readHistoricalFragmentPlan({ databasePath: d.databasePath, scope: d.scope, descriptor: d.descriptor, ordinal: progress.cursor.nextOrdinal })) : null;
+  const { nativeGeneration: _, ...bound } = d.scope;
+  return { input, progress, savedPlan, cutoffUnixMillis: setup.lookbackCutoffMs, batchMaxTokens, bound };
+}
+async function selectedUnit(f: Awaited<ReturnType<typeof fixture>>, binding = native, budget = 1024): Promise<HistoricalObserverUnit> {
+  const unit = await prepareInstalledHistoricalObserverUnit(binding, await unitRequest(f, binding, budget));
+  if (unit.kind === "cannot_fit" || unit.kind === "refused") assert.fail(JSON.stringify(unit));
+  return unit;
+}
+async function commitUnit(f: Awaited<ReturnType<typeof fixture>>, unit: HistoricalObserverUnit, batchId: string) {
+  // Clean-empty synthetic commits prove storage correspondence only, not worker execution.
+  return ok(unit.kind === "fragment"
+    ? await f.store.commitInstalledHistoricalObserverFragment({ ...f.historicalOwned, batchId, input: unit.input, records: [] })
+    : await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned, batchId, input: unit.input, dispositions: unit.dispositions, records: [] }));
+}
+
+test("installed source budget: exact whole prefixes, frozen exclusions, unknown dates and displayed notices through addon checkpoints", async () => {
+  const notice = messageEvent("old-2", "undated", "notice".repeat(400), 10);
+  notice.message = { role: "custom", customType: "openclaw.context-compaction", display: true, content: notice.message.content } as typeof notice.message;
+  const f = await fixture(false, false, [messageEvent("old", null, "excluded old", 1),
+    { type: "compaction", id: "summary", parentId: "old", summary: "excluded generated", timestamp: 10, firstKeptEntryId: "old", tokensBefore: 12 },
+    messageEvent("undated", "summary", "first".repeat(500)), notice]);
+  try {
+    const first = await selectedUnit(f); assert.equal(first.kind, "whole");
+    assert.equal(first.input.endOrdinal, "3"); assert.equal(first.sources.length, 1);
+    assert.equal(first.sources[0].source.timestamp.kind, "unknown");
+    assert.deepEqual(first.dispositions.map(d => d.disposition), [{ kind: "excluded", reason: "before_lookback" }, { kind: "excluded", reason: "generated_summary" }, { kind: "examined" }]);
+    const body = await native.prepareSourceFields({ sources: first.sources.map(s => s.fields), maxOutputBytes: 4096 });
+    assert.equal(body.status, "ok"); if (body.status !== "ok") assert.fail(); assert.ok(Math.ceil(body.bodyBytes / 4) <= 1024); assert.ok(!body.body.includes("excluded"));
+    const before = readFileSync(f.databasePath); assert.deepEqual(await selectedUnit(f), first); assert.deepEqual(readFileSync(f.databasePath), before);
+    await commitUnit(f, first, "whole-prefix");
+    const second = await selectedUnit(f, loadNativeBinding(addon)); assert.equal(second.kind, "whole");
+    assert.equal(second.input.startOrdinal, "3"); assert.equal(second.sources.length, 1); assert.ok(second.sources[0].fields.capturedJson.includes("openclaw.context-compaction"));
+    await commitUnit(f, second, "notice");
+    assert.deepEqual(ok(await f.store.readInstalledHistoricalDispositions({ ...f.described!, startOrdinal: "0", limit: 16 })), [...first.dispositions, ...second.dispositions]);
+    assert.equal(ok(await f.store.readInstalledHistoricalObserverProgress(f.described!)).revision, "2");
+  } finally { f.clean(); }
+});
+
+test("installed source budget: exclusions then saved quoting/Unicode fragments, reopen, exact coverage and immutable failure progress", async t => {
+  const interior = '雪🌿\\\"\\\\\\n\\u0061\\uD83D\\uDE00'.repeat(250);
+  // The stored raw lexemes, not decoded model text, are the coverage oracle.
+  const g = await fixture(false, false, [messageEvent("old", null, "excluded old", 1), messageEvent("large", "old", interior, 10), messageEvent("old-2", "large", "tail", 10)]);
+  try {
+    const excluded = await selectedUnit(g); assert.equal(excluded.kind, "exclusions_only");
+    assert.equal(excluded.input.endOrdinal, "1"); assert.deepEqual(excluded.sources, []);
+    await commitUnit(g, excluded, "excluded-prefix");
+    const first = await selectedUnit(g); assert.equal(first.kind, "fragment"); if (first.kind !== "fragment") assert.fail();
+    assert.equal(first.input.plan.manifest.format, "om-historical-fragment-plan-v2");
+    assert.equal(first.input.plan.manifest.fragmentationProfile, "installed-source-envelope-v1");
+    assert.equal(first.input.plan.manifest.bodyLimit, "4096"); assert.ok(first.input.plan.fragments.length >= 2);
+    const original = first.input.entry.rawJson, oracle = JSON.stringify(JSON.parse(original).message.content).slice(1, -1);
+    const before = readFileSync(g.databasePath); assert.deepEqual(await selectedUnit(g), first); assert.deepEqual(readFileSync(g.databasePath), before);
+    const impossibleRequest = await unitRequest(g, native, 1);
+    assert.deepEqual(await prepareInstalledHistoricalObserverUnit(native, impossibleRequest), { kind: "cannot_fit" });
+    assert.deepEqual(readFileSync(g.databasePath), before);
+    await commitUnit(g, first, "fragment-0");
+    const reopened = loadNativeBinding(addon), resume = await unitRequest(g, reopened), saved = resume.savedPlan!;
+    assert.equal(resume.progress.cursor.stage, "observer"); assert.deepEqual(saved, first.input.plan);
+    const checkpoint = readFileSync(g.databasePath);
+    const child = spawnSync(process.execPath, ["--conditions=development", "--input-type=module", "-e", `
+      import assert from 'node:assert/strict';
+      import { loadNativeBinding } from ${JSON.stringify(fileURLToPath(new URL("../../../core/src/bridge.ts", import.meta.url)))};
+      import { prepareInstalledHistoricalObserverUnit } from ${JSON.stringify(fileURLToPath(new URL("./historical-observer-unit.ts", import.meta.url)))};
+      const binding = loadNativeBinding(${JSON.stringify(addon)}), store = binding.runtimeStore;
+      const d = ${JSON.stringify(g.described)};
+      const ok = r => { assert.equal(r.status, 'ok'); return r.result; };
+      const progress = ok(await store.readInstalledHistoricalObserverProgress(d));
+      const { expected, ...read } = d;
+      const savedPlan = ok(await store.readHistoricalFragmentPlan({ ...read, ordinal: progress.cursor.nextOrdinal }));
+      const headers = ok(await store.readHistoricalSourceHeaders({ ...read, startOrdinal: progress.cursor.nextOrdinal, limit: 1, maxBytes: 2097152 }));
+      const bodies = ok(await store.readHistoricalEntriesBound({ ...read, headers: headers.headers, maxBytes: 2097152 }));
+      const unit = await prepareInstalledHistoricalObserverUnit(binding, { input: { descriptor: d.descriptor, expectedStageRevision: progress.revision, startOrdinal: progress.cursor.nextOrdinal, endOrdinal: bodies.nextOrdinal, entries: bodies.entries, limit: 1, maxBytes: 2097152 }, progress, savedPlan, cutoffUnixMillis: ${JSON.stringify(setup.lookbackCutoffMs)}, batchMaxTokens: 1024, bound: ${JSON.stringify(resume.bound)} });
+      assert.equal(unit.kind, 'fragment');
+      console.log(JSON.stringify({ index: unit.input.fragmentIndex, digest: unit.input.plan.manifestDigest, sourceId: unit.sources[0].source.entryId }));
+    `], { encoding: "utf8", timeout: 15000 });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { index: "1", digest: saved.manifestDigest, sourceId: saved.fragments[1].fragmentId });
+    assert.deepEqual(await prepareInstalledHistoricalObserverUnit(reopened, { ...resume, batchMaxTokens: 1 }), { kind: "cannot_fit" });
+    for (const change of [(p: any) => { p.manifest.bodyLimit = "4092"; }, (p: any) => { p.manifest.fragmentationProfile = "unknown"; }, (p: any) => { p.manifest.coverageParts[0].fieldIndex = "1"; }, (p: any) => { p.fragments[0].bodyDigest = "0".repeat(64); }]) {
+      const tampered = structuredClone(saved); change(tampered);
+      assert.deepEqual(await prepareInstalledHistoricalObserverUnit(reopened, { ...resume, savedPlan: tampered }), { kind: "refused" });
+      assert.equal((await reopened.runtimeStore.commitInstalledHistoricalObserverFragment({ ...g.historicalOwned, batchId: "tampered", input: { ...first.input, expectedStageRevision: "2", plan: tampered, fragmentIndex: "1" }, records: [] })).status, "error");
+    }
+    assert.deepEqual(readFileSync(g.databasePath), checkpoint);
+    assert.deepEqual(ok(await reopened.runtimeStore.readInstalledHistoricalObserverProgress(g.described!)), resume.progress);
+    const next = await selectedUnit(g, reopened, 2048); assert.equal(next.kind, "fragment"); if (next.kind !== "fragment") assert.fail();
+    assert.equal(next.input.fragmentIndex, "1"); assert.deepEqual(next.input.plan, saved, "larger current budget never repartitions a saved plan");
+    let joined = "", count = 0;
+    const bodyBytes: number[] = [];
+    for (let i = 0; i < saved.fragments.length; i++) {
+      const unit: HistoricalObserverUnit = i === 0 ? first : await selectedUnit(g, reopened);
+      if (unit.kind !== "fragment") assert.fail(); assert.equal(unit.input.fragmentIndex, String(i)); assert.deepEqual(unit.input.plan, saved);
+      assert.equal(unit.sources[0].source.entryId, saved.fragments[i].fragmentId);
+      const prepared = await reopened.prepareSourceFields({ sources: unit.sources.map(s => s.fields), maxOutputBytes: 4096 });
+      assert.equal(prepared.status, "ok"); if (prepared.status !== "ok") assert.fail(); assert.ok(Math.ceil(prepared.bodyBytes / 4) <= 1024); bodyBytes.push(prepared.bodyBytes);
+      const fields = JSON.parse(JSON.parse(prepared.body).sources[0].fields[0].valueJson).fields;
+      for (const field of fields) if (JSON.stringify(field.path) === JSON.stringify(["message", "content"])) {
+        if (field.kind === "json_string_slice") { assert.equal(field.start, Buffer.byteLength(joined)); joined += field.sliceJson.slice(1, -1); }
+        else joined += field.valueJson.slice(1, -1);
+        count++;
+      }
+      if (i > 0) await commitUnit(g, unit, `fragment-${i}`);
+      const dispositions = ok(await reopened.runtimeStore.readInstalledHistoricalDispositions({ ...g.described!, startOrdinal: "0", limit: 16 }));
+      assert.equal(dispositions.some(d => d.ordinal === "1"), i === saved.fragments.length - 1);
+    }
+    assert.ok(count >= 2); assert.equal(joined, oracle);
+    t.diagnostic(`persisted fragments=${saved.fragments.length}; canonical bodyBytes=${bodyBytes.join(",")}; content raw lexeme bytes=${Buffer.byteLength(joined)}; fresh-process next index=1`);
+    const tail = await selectedUnit(g, reopened); assert.equal(tail.kind, "whole"); assert.equal(tail.input.startOrdinal, "2");
+    await commitUnit(g, tail, "tail");
+  } finally { g.clean(); }
+});
+
+for (const wholePrefix of [false, true]) test(`installed source budget: ${wholePrefix ? "whole checkpoint then fragment" : "fragment at ordinal zero"} resumes the exact saved next unit`, async () => {
+  const events = [messageEvent("large", wholePrefix ? "whole" : null, "雪\\\"\\\\".repeat(2000)), messageEvent("old-2", "large", "tail")];
+  if (wholePrefix) events.unshift(messageEvent("whole", null, "whole prefix"));
+  const f = await fixture(false, false, events);
+  try {
+    if (wholePrefix) {
+      const first = await selectedUnit(f); assert.equal(first.kind, "whole"); assert.equal(first.input.endOrdinal, "1");
+      await commitUnit(f, first, "whole");
+    }
+    const first = await selectedUnit(f); assert.equal(first.kind, "fragment");
+    await commitUnit(f, first, "fragment-first");
+    const next = await selectedUnit(f, loadNativeBinding(addon)); assert.equal(next.kind, "fragment");
+    assert.equal(next.input.fragmentIndex, "1"); assert.deepEqual(next.input.plan, first.input.plan);
+    assert.equal(next.input.entry.ordinal, wholePrefix ? "1" : "0");
+    assert.equal(next.input.expectedStageRevision, wholePrefix ? "2" : "1");
+    assert.notEqual(next.sources[0].source.entryId, first.sources[0].source.entryId);
+    await commitUnit(f, next, "fragment-next");
+  } finally { f.clean(); }
+});
+
+test("installed source budget: unresolved next evidence never gets a disposition or skips to a later event", async () => {
+  const f = await fixture(false, false, [messageEvent("first", null, "verified prefix"),
+    { ...messageEvent("unsupported", "first", "unresolved", 1), unknownMetadata: true }, messageEvent("old-2", "unsupported", "must not skip")]);
+  try {
+    const first = await selectedUnit(f); assert.equal(first.kind, "whole"); assert.equal(first.input.endOrdinal, "1");
+    assert.deepEqual(first.dispositions, [{ ordinal: "0", disposition: { kind: "examined" } }]);
+    await commitUnit(f, first, "verified-prefix");
+    const bytes = readFileSync(f.databasePath);
+    assert.deepEqual(await prepareInstalledHistoricalObserverUnit(native, await unitRequest(f)), { kind: "refused" });
+    assert.deepEqual(readFileSync(f.databasePath), bytes);
+    assert.equal(ok(await f.store.readInstalledHistoricalObserverProgress(f.described!)).revision, "1");
+    assert.deepEqual(ok(await f.store.readInstalledHistoricalDispositions({ ...f.described!, startOrdinal: "0", limit: 16 })), first.dispositions);
   } finally { f.clean(); }
 });

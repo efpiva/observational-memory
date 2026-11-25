@@ -103,6 +103,41 @@ pub fn prepare_source_fields(
                 .collect(),
         });
     }
+    let body = write_envelope(output, max_output_bytes)?;
+    Ok(PreparedFields {
+        body_bytes: body.len(),
+        body,
+        excluded: sources
+            .iter()
+            .map(|s| ExcludedPaths {
+                source_id: s.source_id.clone(),
+                paths: s.excluded_paths.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// The exact final fragment field representation, including ID, wrapper and escaping.
+/// Sizing templates must have the same escaped length as the eventual source ID.
+pub(crate) fn fit_fragment_source_envelope(
+    source_id: &str,
+    body: &str,
+    limit: usize,
+) -> Result<(), JsonError> {
+    let path = [PathPart::Key("fragment".into())];
+    write_envelope(
+        vec![Source {
+            source_id,
+            fields: vec![Field {
+                path: &path,
+                value_json: body,
+            }],
+        }],
+        limit,
+    )
+    .map(|_| ())
+}
+fn write_envelope(output: Vec<Source<'_>>, max_output_bytes: usize) -> Result<String, JsonError> {
     let mut writer = BoundedWriter {
         bytes: Vec::new(),
         limit: max_output_bytes,
@@ -115,19 +150,7 @@ pub fn prepare_source_fields(
         },
     )
     .map_err(|_| JsonError::CannotFit)?;
-    let body_bytes = writer.bytes.len();
-    let body = String::from_utf8(writer.bytes).map_err(|_| JsonError::InvalidJson)?;
-    Ok(PreparedFields {
-        body,
-        body_bytes,
-        excluded: sources
-            .iter()
-            .map(|s| ExcludedPaths {
-                source_id: s.source_id.clone(),
-                paths: s.excluded_paths.clone(),
-            })
-            .collect(),
-    })
+    String::from_utf8(writer.bytes).map_err(|_| JsonError::InvalidJson)
 }
 
 /// Shared structural validation only; selection assertions grant no authority.

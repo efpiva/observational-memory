@@ -152,13 +152,20 @@ function historicalRecord(v: unknown, d: HistoricalDescriptor, c: HistoricalCut)
   if (String(Buffer.byteLength(payload)) !== h.encodedBytes || payloadDigest !== h.payloadDigest) invalid();
   return Object.freeze({ header: h, record });
 }
-export function historicalObserverInput(v: unknown, s: RuntimeScope): HistoricalObserverInput {
+/** Bounded source page plus saved revision, also valid during a partial event.
+ * This is not a whole-event commit input until its cursor invariant is checked. */
+export function historicalObserverPage(v: unknown, s: RuntimeScope): HistoricalObserverInput {
   const i = plainData(v, ["descriptor", "expectedStageRevision", "startOrdinal", "endOrdinal", "entries", "limit", "maxBytes"]), descriptor = historicalDescriptor(i.descriptor, s);
   const startOrdinal = ordinal(i.startOrdinal), endOrdinal = ordinal(i.endOrdinal), expectedStageRevision = rev(i.expectedStageRevision), limit = bounded(i.limit, 16), maxBytes = bounded(i.maxBytes, PAGE);
   const es = entries(i.entries, descriptor, startOrdinal, limit, maxBytes);
-  if (!es.length || endOrdinal !== (BigInt(startOrdinal) + BigInt(es.length)).toString() || !le(endOrdinal, descriptor.expectedEventCount) || (expectedStageRevision === "0") !== (startOrdinal === "0")) invalid();
+  if (!es.length || endOrdinal !== (BigInt(startOrdinal) + BigInt(es.length)).toString() || !le(endOrdinal, descriptor.expectedEventCount)) invalid();
   const r = Object.freeze({ descriptor, expectedStageRevision, startOrdinal, endOrdinal, entries: es, limit, maxBytes });
   if (bytes({ descriptor: coreDescriptor(descriptor), expected_stage_revision: numeric(expectedStageRevision), start_ordinal: numeric(startOrdinal), end_ordinal: numeric(endOrdinal), entries: es.map(coreEntry), limit, max_bytes: maxBytes }) > 8 * 1024 * 1024) invalid(); return r;
+}
+export function historicalObserverInput(v: unknown, s: RuntimeScope): HistoricalObserverInput {
+  const input = historicalObserverPage(v, s);
+  if ((input.expectedStageRevision === "0") !== (input.startOrdinal === "0")) invalid();
+  return input;
 }
 export function historicalReflectorInput(v: unknown, s: RuntimeScope): HistoricalReflectorInput {
   const i = plainData(v, ["descriptor", "expectedStageRevision", "after", "upperObserverRevision", "limit", "maxBytes", "observations"]), descriptor = historicalDescriptor(i.descriptor, s), expectedStageRevision = rev(i.expectedStageRevision), after = i.after === null ? null : coordinate(i.after), upperObserverRevision = rev(i.upperObserverRevision), limit = bounded(i.limit, 64), maxBytes = bounded(i.maxBytes, PAGE);

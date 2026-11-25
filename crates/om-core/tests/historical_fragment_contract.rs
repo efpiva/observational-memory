@@ -113,6 +113,20 @@ fn small_whole_values_keep_opaque_spelling_order_and_content_free_metadata() {
     let p = plan(&d, &e, &s, &[]);
     assert_eq!(p, plan(&d, &e, &s, &[]));
     assert_eq!(p.fragments.len(), 1);
+    // Golden values captured from the pre-change actual addon.
+    assert_eq!(
+        p.manifest_digest,
+        "dea83034742c4750528f8cf2eec063cf506de296a45566d7de803aaa680388a9"
+    );
+    assert_eq!(
+        p.fragments[0].fragment_id,
+        "historical-fragment:591f0c318fd54d4ee1bf50c7aca5fbec30a8a3de61c0775de4a3d46708c66c2a"
+    );
+    assert_eq!(
+        p.fragments[0].body_digest,
+        "777b8f9c196421e49a05877b85ce20778f18b80be6e97dcf23c7370d7327abf8"
+    );
+    assert_eq!(p.fragments[0].body_bytes, 766);
     assert_eq!(
         p.manifest.coverage_parts,
         vec![
@@ -251,6 +265,74 @@ fn megabyte_raw_string_reassembles_losslessly_with_repeated_context_not_extra_co
         }
     }
     assert_eq!(last_end, interior.len());
+}
+
+#[test]
+fn installed_profile_charges_the_canonical_final_envelope_and_binds_its_ceiling() {
+    let interior = "é🦀\\\"\\\\\\n\\u0061\\uD83D\\uDE00".repeat(350);
+    let raw = format!(r#"{{"role":"tool","text":"{interior}"}}"#);
+    let (d, e, s) = fixture(&raw, &["role", "text"], &[]);
+    let contexts = vec![path("role")];
+    let p = plan_installed_historical_fragments(&d, &e, &s, PROFILE, &contexts, 4096).unwrap();
+    assert_eq!(p.manifest.format, "om-historical-fragment-plan-v2");
+    assert_eq!(
+        p.manifest.fragmentation_profile,
+        "installed-source-envelope-v1"
+    );
+    assert_eq!(p.manifest.body_limit, 4096);
+    assert!(p.fragments.len() >= 2);
+    let mut joined = String::new();
+    for (i, f) in p.fragments.iter().enumerate() {
+        let b = rendered(&d, &e, &s, &contexts, &p, i);
+        let final_fields = SourceFields {
+            source_id: f.fragment_id.clone(),
+            captured_json: format!("{{\"fragment\":{}}}", b.body),
+            object_paths: vec![vec![]],
+            value_paths: vec![path("fragment")],
+            excluded_paths: vec![],
+        };
+        let prepared =
+            om_core::source_prepare::prepare_source_fields(&[final_fields], 4096).unwrap();
+        assert!(prepared.body_bytes.div_ceil(4) <= 1024);
+        let v: serde_json::Value = serde_json::from_str(&b.body).unwrap();
+        for field in v["fields"].as_array().unwrap() {
+            if field["path"] == serde_json::json!(["text"]) {
+                let slice = field["sliceJson"].as_str().unwrap();
+                assert_eq!(field["start"], joined.len());
+                joined.push_str(&slice[1..slice.len() - 1]);
+            }
+        }
+    }
+    assert_eq!(joined, interior);
+    let larger = plan_installed_historical_fragments(&d, &e, &s, PROFILE, &contexts, 8192).unwrap();
+    assert_ne!(p.manifest_digest, larger.manifest_digest);
+    assert_ne!(p.fragments[0].fragment_id, larger.fragments[0].fragment_id);
+    for limit in [0, 1, 65537] {
+        assert!(
+            plan_installed_historical_fragments(&d, &e, &s, PROFILE, &contexts, limit).is_err()
+        );
+    }
+    // Rehashing an altered ceiling is not enough: rendering must rederive ranges.
+    let mut altered = p.clone();
+    altered.manifest.body_limit = 2048;
+    altered.manifest_digest = hash(
+        b"om-historical-fragment-manifest-v1\0",
+        serde_json::to_string(&altered.manifest).unwrap().as_bytes(),
+    );
+    for (i, fragment) in altered.fragments.iter_mut().enumerate() {
+        fragment.fragment_id = format!(
+            "historical-fragment:{}",
+            hash(
+                b"om-historical-fragment-id-v1\0",
+                serde_json::to_string(&(&altered.manifest_digest, i))
+                    .unwrap()
+                    .as_bytes()
+            )
+        );
+    }
+    assert!(render_historical_fragment(&d, &e, &s, PROFILE, &contexts, &altered, 0).is_err());
+    altered.manifest.fragmentation_profile = "unknown".into();
+    assert!(render_historical_fragment(&d, &e, &s, PROFILE, &contexts, &altered, 0).is_err());
 }
 
 #[test]

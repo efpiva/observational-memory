@@ -49,6 +49,7 @@ pub struct HistoricalFragmentManifest {
     pub format: String,
     pub selection_profile: String,
     pub fragmentation_profile: String,
+    /// V1: inner fragment bytes. V2 installed profile: final source-envelope bytes.
     pub body_limit: usize,
     /// Caller validation context only. Does not prove actual sealed DB authority.
     pub descriptor: HistoricalImportDescriptor,
@@ -188,7 +189,7 @@ fn context_fields<'a>(
         })
         .collect()
 }
-fn body(
+fn inner_body(
     event: &HistoricalEntry,
     selection: &SourceFields,
     raw: &[&str],
@@ -232,6 +233,48 @@ fn body(
     )
 }
 
+/// Explicit profile handling preserves all legacy manifest bytes and hash domains.
+pub(super) fn envelope_limit(m: &HistoricalFragmentManifest) -> Result<Option<usize>> {
+    match (
+        m.format.as_str(),
+        m.fragmentation_profile.as_str(),
+        m.body_limit,
+    ) {
+        (
+            "om-historical-fragment-plan-v1",
+            "raw-json-string-v1",
+            MAX_HISTORICAL_FRAGMENT_BODY_BYTES,
+        ) => Ok(None),
+        ("om-historical-fragment-plan-v2", "installed-source-envelope-v1", n)
+            if n > 0 && n <= MAX_HISTORICAL_FRAGMENT_BODY_BYTES =>
+        {
+            Ok(Some(n))
+        }
+        _ => Err(StoreError::ReadBindingMismatch),
+    }
+}
+fn body(
+    event: &HistoricalEntry,
+    selection: &SourceFields,
+    raw: &[&str],
+    contexts: &[usize],
+    parts: &[HistoricalCoveragePart],
+    index: usize,
+    envelope_limit: Option<usize>,
+) -> Result<String> {
+    let rendered = inner_body(event, selection, raw, contexts, parts, index)?;
+    if let Some(limit) = envelope_limit {
+        // Fixed-length hexadecimal sizing template, never a returned citation.
+        crate::source_prepare::fit_fragment_source_envelope(
+            &format!("historical-fragment:{}", "0".repeat(64)),
+            &rendered,
+            limit,
+        )
+        .map_err(json_error)?;
+    }
+    Ok(rendered)
+}
+
 /// Descriptor validation is not evidence of DB seal or source-policy authority.
 /// Exact supplied selections, including ordered inspection paths, bind identity.
 pub fn plan_historical_fragments(
@@ -240,6 +283,47 @@ pub fn plan_historical_fragments(
     selection: &SourceFields,
     selection_profile: &str,
     context_paths: &[Vec<PathPart>],
+) -> Result<HistoricalFragmentPlan> {
+    plan_with_profile(
+        descriptor,
+        event,
+        selection,
+        selection_profile,
+        context_paths,
+        None,
+    )
+}
+
+/// Installed profile binds the final source-fields ceiling into durable plan identity.
+pub fn plan_installed_historical_fragments(
+    descriptor: &HistoricalImportDescriptor,
+    event: &HistoricalEntry,
+    selection: &SourceFields,
+    selection_profile: &str,
+    context_paths: &[Vec<PathPart>],
+    source_envelope_max_bytes: usize,
+) -> Result<HistoricalFragmentPlan> {
+    if source_envelope_max_bytes == 0
+        || source_envelope_max_bytes > MAX_HISTORICAL_FRAGMENT_BODY_BYTES
+    {
+        return Err(too_large());
+    }
+    plan_with_profile(
+        descriptor,
+        event,
+        selection,
+        selection_profile,
+        context_paths,
+        Some(source_envelope_max_bytes),
+    )
+}
+fn plan_with_profile(
+    descriptor: &HistoricalImportDescriptor,
+    event: &HistoricalEntry,
+    selection: &SourceFields,
+    selection_profile: &str,
+    context_paths: &[Vec<PathPart>],
+    envelope_limit: Option<usize>,
 ) -> Result<HistoricalFragmentPlan> {
     validate_descriptor(descriptor, &descriptor.scope)?;
     // Reuse validators without cloning the protected event body.
@@ -285,10 +369,20 @@ pub fn plan_historical_fragments(
         MAX_CONTEXT_BYTES,
     )?;
     let mut manifest = HistoricalFragmentManifest {
-        format: "om-historical-fragment-plan-v1".into(),
+        format: if envelope_limit.is_some() {
+            "om-historical-fragment-plan-v2"
+        } else {
+            "om-historical-fragment-plan-v1"
+        }
+        .into(),
         selection_profile: selection_profile.into(),
-        fragmentation_profile: "raw-json-string-v1".into(),
-        body_limit: MAX_HISTORICAL_FRAGMENT_BODY_BYTES,
+        fragmentation_profile: if envelope_limit.is_some() {
+            "installed-source-envelope-v1"
+        } else {
+            "raw-json-string-v1"
+        }
+        .into(),
+        body_limit: envelope_limit.unwrap_or(MAX_HISTORICAL_FRAGMENT_BODY_BYTES),
         descriptor: descriptor.clone(),
         parent: HistoricalSourceHeader {
             ordinal: event.ordinal,
@@ -328,6 +422,7 @@ pub fn plan_historical_fragments(
             &contexts,
             &candidate,
             fragments.len(),
+            envelope_limit,
         )
         .is_ok()
         {
@@ -343,6 +438,7 @@ pub fn plan_historical_fragments(
             &contexts,
             std::slice::from_ref(&whole),
             next_index,
+            envelope_limit,
         )
         .is_ok()
         {
@@ -370,7 +466,8 @@ pub fn plan_historical_fragments(
         while at + 1 < boundaries.len() {
             // No substring larger than the body limit can fit. Binary search
             // bounded lexeme candidates, never serialize a growing MiB prefix.
-            let end_limit = boundaries[at].saturating_add(MAX_HISTORICAL_FRAGMENT_BODY_BYTES);
+            let end_limit = boundaries[at]
+                .saturating_add(envelope_limit.unwrap_or(MAX_HISTORICAL_FRAGMENT_BODY_BYTES));
             let mut lo = at + 1;
             let mut hi = boundaries.partition_point(|&offset| offset <= end_limit);
             let mut best = None;
@@ -386,6 +483,7 @@ pub fn plan_historical_fragments(
                     &contexts,
                     &candidate,
                     fragments.len(),
+                    envelope_limit,
                 )
                 .is_ok()
                 {
@@ -501,6 +599,7 @@ fn flush(
         contexts,
         &manifest.coverage_parts[*start..],
         fragments.len(),
+        envelope_limit(manifest)?,
     )?;
     fragments.push(HistoricalFragmentCorrespondence {
         fragment_id: String::new(),
@@ -526,12 +625,13 @@ pub fn render_historical_fragment(
     claimed: &HistoricalFragmentPlan,
     fragment_index: usize,
 ) -> Result<HistoricalRenderedFragment> {
-    let verified = plan_historical_fragments(
+    let verified = plan_with_profile(
         descriptor,
         event,
         selection,
         selection_profile,
         context_paths,
+        envelope_limit(&claimed.manifest)?,
     )?;
     if verified != *claimed {
         return Err(StoreError::ReadBindingMismatch);
@@ -549,7 +649,16 @@ pub fn render_historical_fragment(
         &verified.manifest.context_field_indices,
         &verified.manifest.coverage_parts[range.start..range.end],
         fragment_index,
+        envelope_limit(&verified.manifest)?,
     )?;
+    if let Some(limit) = envelope_limit(&verified.manifest)? {
+        crate::source_prepare::fit_fragment_source_envelope(
+            &verified.fragments[fragment_index].fragment_id,
+            &rendered,
+            limit,
+        )
+        .map_err(json_error)?;
+    }
     let body_digest = digest(b"om-historical-fragment-body-v1\0", rendered.as_bytes());
     let correspondence = &verified.fragments[fragment_index];
     if rendered.len() != correspondence.body_bytes || body_digest != correspondence.body_digest {

@@ -1,12 +1,10 @@
 import type { NativeBinding } from "@efpiva/observational-memory/bridge";
 import type { CandidateSource } from "@efpiva/observational-memory/stage-candidate";
 import type { HistoricalFragmentInput, HistoricalFragmentPlan } from "@efpiva/observational-memory/historical-fragment";
-import { historicalFragmentInput } from "@efpiva/observational-memory/historical-fragment-wire";
-import type { SourceFields } from "@efpiva/observational-memory/source-prepare";
-import { selectHistoricalEntryFields, HISTORICAL_SELECTION_PROFILE } from "./source-prepare.ts";
+import { prepareHistoricalObserverUnit } from "./historical-observer-unit.ts";
 import { createHash } from "node:crypto";
 import { plainData } from "@efpiva/observational-memory/admission-wire";
-import { historicalDescriptor, historicalObserverInput, historicalReflectorInput } from "@efpiva/observational-memory/historical-source-input";
+import { historicalDescriptor, historicalObserverInput, historicalObserverPage, historicalReflectorInput } from "@efpiva/observational-memory/historical-source-input";
 import { captureRuntimeRequest, validateRuntimeReply } from "@efpiva/observational-memory/runtime-store-wire";
 import type { HistoricalDescriptor, HistoricalEntryPage, HistoricalHeaderPage, HistoricalImportStatus, HistoricalObserverInput, HistoricalRecord, HistoricalReflectorInput, HistoricalSourceHeaderPage, HistoricalStageProgress, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { InputManifest, PolicyBoundary, PolicyScope } from "@efpiva/observational-memory/policy/types";
@@ -106,68 +104,24 @@ export function createHistoricalScopeAccess(value: HistoricalDescriptor, deps: H
       const manifest = deps.manifest([...container, ...eventManifest(page)]);
       const bodyArgs = { ...request, headers: page.headers, maxBytes: BYTES };
       const bodies = await guard("historical_source", manifest, () => read<HistoricalEntryPage>("read_historical_entries_bound", bodyArgs, () => deps.store.readHistoricalEntriesBound(bodyArgs)));
-      const selected: SourceFields[] = [];
-      let paths = 0, oversized = false;
-      for (const entry of bodies.entries) {
-        const selection = await selectHistoricalEntryFields(binding, { scope: deps.scope, descriptor, entry });
-        if (selection.status !== "selected_fields" || selection.sources.length !== 1) return refuse();
-        const fields = selection.sources[0];
-        const added = fields.objectPaths.length + fields.valuePaths.length + fields.excludedPaths.length;
-        if (paths + added > 512) {
-          if (!selected.length) return refuse();
-          break;
-        }
-        if (!fragment) {
-          const fit = await binding.prepareSourceFields({ sources: [...selected, fields], maxOutputBytes: 65536 });
-          if (fit.status !== "ok") {
-            if (fit.code !== "CANNOT_FIT") return refuse();
-            if (selected.length) break;
-            oversized = true;
-            selected.push(fields); // First supported entry needs a persisted fragment plan.
-            break;
-          }
-        }
-        selected.push(fields); paths += added;
-      }
-      if (!selected.length) return refuse();
-      if (!fragment && !oversized) {
-          const entries = bodies.entries.slice(0, selected.length);
-          const input = historicalObserverInput({ descriptor, expectedStageRevision: progress.revision, startOrdinal,
-            endOrdinal: (BigInt(startOrdinal) + BigInt(entries.length)).toString(), entries, limit: entries.length, maxBytes: BYTES }, deps.scope);
-          const sources = Object.freeze(entries.map((e, i) => Object.freeze({ fields: selected[i], source: e.source, scope: deps.bound, classification: nc })));
-          const inventory = deps.manifest(sources.map(s => ({ kind: "source", id: s.source.entryId, scope: s.scope, contentDigest: s.source.contentDigest, classification: nc })));
-          await deps.current(); deps.live();
-          prepared = Object.freeze({ inventory, integrity: deps.manifest([...container, ...inventory]) });
-          return Object.freeze({ kind: "whole" as const, input, sources });
-      }
-      const entry = bodies.entries[0], selection = selected[0];
-      const anchors = [["type"], ["id"], ["parentId"], ["timestamp"], ["customType"], ["message", "role"], ["message", "timestamp"], ["message", "toolCallId"], ["message", "toolName"]];
-      let plan: HistoricalFragmentPlan;
-      let contextPaths = selection.valuePaths.filter(p => anchors.some(a => same(a, p)));
+      let plan: HistoricalFragmentPlan | null = null;
       if (fragment) {
         const planArgs = { ...request, ordinal: startOrdinal };
-        const stored = await guard("historical_source", container, () => read<HistoricalFragmentPlan | null>("read_historical_fragment_plan", planArgs, () => deps.store.readHistoricalFragmentPlan(planArgs)));
-        if (!stored || stored.manifestDigest !== fragment.manifestDigest || BigInt(fragment.nextFragment) >= BigInt(stored.fragments.length)) return refuse();
-        plan = stored;
-        contextPaths = plan.manifest.contextFieldIndices.map(i => plan.manifest.fields[Number(i)].path);
-      } else {
-        const planned = await binding.planHistoricalFragments({ scope: deps.scope, descriptor, entry, selection, selectionProfile: HISTORICAL_SELECTION_PROFILE, contextPaths });
-        if (planned.status !== "ok") return refuse();
-        plan = planned.result;
+        plan = await guard("historical_source", container, () => read<HistoricalFragmentPlan | null>("read_historical_fragment_plan", planArgs, () => deps.store.readHistoricalFragmentPlan(planArgs)));
+        if (!plan || plan.manifestDigest !== fragment.manifestDigest) return refuse();
       }
-      const fragmentIndex = fragment?.nextFragment ?? "0";
-      const rendered = await binding.renderHistoricalFragment({ scope: deps.scope, descriptor, entry, selection, selectionProfile: HISTORICAL_SELECTION_PROFILE, contextPaths, plan, fragmentIndex });
-      if (rendered.status !== "ok") return refuse();
-      const reference = Object.freeze({ entryId: plan.fragments[Number(fragmentIndex)].fragmentId, contentDigest: rendered.result.bodyDigest,
-        timestamp: entry.source.timestamp, parentEntryId: null, sequence: null });
-      const fields: SourceFields = Object.freeze({ sourceId: reference.entryId, capturedJson: '{"fragment":' + rendered.result.body + '}',
-        objectPaths: Object.freeze([Object.freeze([])]), valuePaths: Object.freeze([Object.freeze(["fragment"])]), excludedPaths: Object.freeze([]) });
-      const sources = Object.freeze([Object.freeze({ fields, source: reference, scope: deps.bound, classification: nc })]);
-      const inventory = deps.manifest([{ kind: "source", id: reference.entryId, scope: deps.bound, contentDigest: reference.contentDigest, classification: nc }]);
-      const input = historicalFragmentInput({ descriptor, expectedStageRevision: progress.revision, entry, plan, fragmentIndex }, deps.scope);
+      const pageInput = historicalObserverPage({ descriptor, expectedStageRevision: progress.revision, startOrdinal,
+        endOrdinal: bodies.nextOrdinal, entries: bodies.entries, limit: page.headers.length, maxBytes: BYTES }, deps.scope);
+      const unit = await prepareHistoricalObserverUnit(binding, { input: pageInput, bound: deps.bound,
+        resume: fragment && plan ? { plan, index: fragment.nextFragment } : null });
+      if (unit.kind !== "whole" && unit.kind !== "fragment") return refuse();
+      const { sources } = unit;
+      const inventory = deps.manifest(sources.map(s => ({ kind: "source", id: s.source.entryId, scope: s.scope, contentDigest: s.source.contentDigest, classification: nc })));
       await deps.current(); deps.live();
-      prepared = Object.freeze({ inventory, integrity: deps.manifest([...container, ...eventManifest({ ...page, headers: page.headers.slice(0, 1) })]) });
-      return Object.freeze({ kind: "fragment" as const, input, sources });
+      prepared = Object.freeze({ inventory, integrity: unit.kind === "whole" ? deps.manifest([...container, ...inventory])
+        : deps.manifest([...container, ...eventManifest({ ...page, headers: page.headers.slice(0, 1) })]) });
+      return unit.kind === "fragment" ? Object.freeze({ kind: "fragment" as const, input: unit.input, sources })
+        : Object.freeze({ kind: "whole" as const, input: unit.input, sources });
     }),
     prepareReflector: () => deps.supervise(async () => {
       prepared = null;

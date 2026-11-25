@@ -223,6 +223,8 @@ enum Request {
         selection: PrepareSource,
         selection_profile: String,
         context_paths: Bounded<Path, 32>,
+        #[serde(default)]
+        source_envelope_max_bytes: Option<Decimal>,
     },
     #[serde(rename_all = "camelCase")]
     RenderHistoricalFragment {
@@ -258,6 +260,7 @@ pub(crate) fn execute(input: &str) -> Result<String> {
             selection,
             selection_profile,
             context_paths,
+            source_envelope_max_bytes,
         } => {
             if wire_version != 1 {
                 return Err("INCOMPATIBLE_WIRE");
@@ -266,13 +269,25 @@ pub(crate) fn execute(input: &str) -> Result<String> {
             let descriptor = descriptor.core(&scope)?;
             let entry = entry.core()?;
             revision(Decimal(entry.ordinal))?;
-            let p = plan_historical_fragments(
-                &descriptor,
-                &entry,
-                &selection.into_core(),
-                &selection_profile,
-                &context_paths.0.into_iter().map(|p| p.0).collect::<Vec<_>>(),
-            )
+            let selection = selection.into_core();
+            let contexts = context_paths.0.into_iter().map(|p| p.0).collect::<Vec<_>>();
+            let p = match source_envelope_max_bytes {
+                Some(n) => plan_installed_historical_fragments(
+                    &descriptor,
+                    &entry,
+                    &selection,
+                    &selection_profile,
+                    &contexts,
+                    count(n, MAX_HISTORICAL_FRAGMENT_BODY_BYTES)?,
+                ),
+                None => plan_historical_fragments(
+                    &descriptor,
+                    &entry,
+                    &selection,
+                    &selection_profile,
+                    &contexts,
+                ),
+            }
             .map_err(stage_code)?;
             ("plan_historical_fragments", scope, plan(&p))
         }

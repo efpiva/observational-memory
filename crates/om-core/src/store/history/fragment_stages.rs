@@ -38,10 +38,8 @@ fn path_valid(path: &[PathPart]) -> bool {
 fn metadata(plan: &HistoricalFragmentPlan, d: &HistoricalImportDescriptor) -> Result<String> {
     let m = &plan.manifest;
     if m.descriptor != *d
-        || m.format != "om-historical-fragment-plan-v1"
+        || fragments::envelope_limit(m).is_err()
         || m.selection_profile != HISTORICAL_FRAGMENT_SELECTION_PROFILE
-        || m.fragmentation_profile != "raw-json-string-v1"
-        || m.body_limit != MAX_HISTORICAL_FRAGMENT_BODY_BYTES
         || m.parent.ordinal >= d.expected_event_count
         || m.parent.origin != ORIGIN
         || m.parent.encoded_bytes > MAX_HISTORICAL_PAGE_BYTES

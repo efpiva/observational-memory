@@ -41,6 +41,8 @@ test("historical entry/prepared correspondence preserves opaque bytes, digest do
     (i: any) => { delete i.entries[0].native.parentEntryId; },
     (i: any) => { delete i.entries[0].source.sequence; },
     (i: any) => { i.endOrdinal = "0"; },
+    // Partial-event source pages are not valid whole-event commit/preparation inputs.
+    (i: any) => { i.expectedStageRevision = "1"; },
     (i: any) => { i.limit = 17; },
     (i: any) => { i.maxBytes = 1; },
   ]) { const i = structuredClone(observer); mutate(i); assert.throws(() => parse("prepare_historical_observer", requested, i)); }

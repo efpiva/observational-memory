@@ -23,15 +23,15 @@ export type HistoricalCoveragePart = { readonly kind: "whole_json"; readonly fie
   | { readonly kind: "json_string_slice"; readonly fieldIndex: string; readonly start: string; readonly end: string; readonly total: string; readonly sliceDigest: string };
 export interface HistoricalFragmentRange { readonly start: string; readonly end: string }
 export interface HistoricalFragmentManifest {
-  readonly format: "om-historical-fragment-plan-v1"; readonly selectionProfile: typeof HISTORICAL_FRAGMENT_PROFILE;
-  readonly fragmentationProfile: "raw-json-string-v1"; readonly bodyLimit: "65536";
+  readonly format: "om-historical-fragment-plan-v1" | "om-historical-fragment-plan-v2"; readonly selectionProfile: typeof HISTORICAL_FRAGMENT_PROFILE;
+  readonly fragmentationProfile: "raw-json-string-v1" | "installed-source-envelope-v1"; readonly bodyLimit: string;
   readonly descriptor: HistoricalDescriptor; readonly parent: HistoricalSourceHeader;
   readonly objectPaths: readonly JsonPath[]; readonly fields: readonly HistoricalFragmentField[]; readonly excludedPaths: readonly JsonPath[];
   readonly contextFieldIndices: readonly string[]; readonly coverageParts: readonly HistoricalCoveragePart[]; readonly fragmentRanges: readonly HistoricalFragmentRange[];
 }
 export interface HistoricalFragmentPlan { readonly manifest: HistoricalFragmentManifest; readonly manifestDigest: string; readonly fragments: readonly { readonly fragmentId: string; readonly bodyDigest: string; readonly bodyBytes: string }[] }
-export interface PlanHistoricalFragmentsRequest { readonly scope: RuntimeScope; readonly descriptor: HistoricalDescriptor; readonly entry: HistoricalEntry; readonly selection: SourceFields; readonly selectionProfile: typeof HISTORICAL_FRAGMENT_PROFILE; readonly contextPaths: readonly JsonPath[] }
-export interface RenderHistoricalFragmentRequest extends PlanHistoricalFragmentsRequest { readonly plan: HistoricalFragmentPlan; readonly fragmentIndex: string }
+export interface PlanHistoricalFragmentsRequest { readonly scope: RuntimeScope; readonly descriptor: HistoricalDescriptor; readonly entry: HistoricalEntry; readonly selection: SourceFields; readonly selectionProfile: typeof HISTORICAL_FRAGMENT_PROFILE; readonly contextPaths: readonly JsonPath[]; readonly sourceEnvelopeMaxBytes?: string }
+export interface RenderHistoricalFragmentRequest extends Omit<PlanHistoricalFragmentsRequest, "sourceEnvelopeMaxBytes"> { readonly plan: HistoricalFragmentPlan; readonly fragmentIndex: string }
 export interface HistoricalFragmentInput { readonly descriptor: HistoricalDescriptor; readonly expectedStageRevision: string; readonly entry: HistoricalEntry; readonly plan: HistoricalFragmentPlan; readonly fragmentIndex: string }
 export interface HistoricalRenderedFragment { readonly body: string; readonly bodyBytes: string; readonly bodyDigest: string }
 export type FragmentOperation = "plan_historical_fragments" | "render_historical_fragment";
@@ -50,7 +50,10 @@ export function coreFragmentManifest(m: HistoricalFragmentManifest) {
 /** Source-free stored reads validate metadata identity, not absent raw bodies. */
 export function historicalFragmentPlan(v: unknown, s: RuntimeScope): HistoricalFragmentPlan {
   const p = plainData(v, ["manifest", "manifestDigest", "fragments"]), m = plainData(p.manifest, ["format", "selectionProfile", "fragmentationProfile", "bodyLimit", "descriptor", "parent", "objectPaths", "fields", "excludedPaths", "contextFieldIndices", "coverageParts", "fragmentRanges"]);
-  if (m.format !== "om-historical-fragment-plan-v1" || m.selectionProfile !== HISTORICAL_FRAGMENT_PROFILE || m.fragmentationProfile !== "raw-json-string-v1" || m.bodyLimit !== "65536") invalid();
+  if (m.selectionProfile !== HISTORICAL_FRAGMENT_PROFILE) invalid();
+  const bodyLimit = n(m.bodyLimit, BODY, true);
+  if (!(m.format === "om-historical-fragment-plan-v1" && m.fragmentationProfile === "raw-json-string-v1" && bodyLimit === "65536")
+    && !(m.format === "om-historical-fragment-plan-v2" && m.fragmentationProfile === "installed-source-envelope-v1")) invalid();
   const descriptor = historicalDescriptor(m.descriptor, s), parent = sourceHeader(m.parent, descriptor), objectPaths = freezePaths(m.objectPaths), excludedPaths = freezePaths(m.excludedPaths);
   if (BigInt(parent.encodedBytes) + 1n > BigInt(descriptor.expectedEncodedBytes)) invalid();
   const fields = Object.freeze(array(m.fields, 512).map(v => { const f = plainData(v, ["path", "rawValueBytes", "fieldDigest"]); return Object.freeze({ path: freezePaths([f.path])[0], rawValueBytes: n(f.rawValueBytes, RAW, true), fieldDigest: digest(f.fieldDigest) }); }));
@@ -83,7 +86,7 @@ export function historicalFragmentPlan(v: unknown, s: RuntimeScope): HistoricalF
   let end = "0";
   const fragmentRanges = Object.freeze(array(m.fragmentRanges, 1024).map(v => { const r = plainData(v, ["start", "end"]), start = n(r.start, coverageParts.length), next = n(r.end, coverageParts.length, true); if (start !== end || BigInt(start) >= BigInt(next)) invalid(); end = next; return Object.freeze({ start, end: next }); }));
   if (!fragmentRanges.length || end !== String(coverageParts.length)) invalid();
-  const manifest: HistoricalFragmentManifest = Object.freeze({ format: m.format, selectionProfile: m.selectionProfile, fragmentationProfile: m.fragmentationProfile, bodyLimit: m.bodyLimit, descriptor, parent, objectPaths, fields, excludedPaths, contextFieldIndices, coverageParts, fragmentRanges });
+  const manifest: HistoricalFragmentManifest = Object.freeze({ format: m.format, selectionProfile: m.selectionProfile, fragmentationProfile: m.fragmentationProfile as HistoricalFragmentManifest["fragmentationProfile"], bodyLimit, descriptor, parent, objectPaths, fields, excludedPaths, contextFieldIndices, coverageParts, fragmentRanges });
   const payload = coreJson(coreFragmentManifest(manifest)); if (Buffer.byteLength(payload) > RAW) invalid();
   const manifestDigest = digest(p.manifestDigest); if (manifestDigest !== hash("om-historical-fragment-manifest-v1\0", payload)) invalid();
   const fragments = Object.freeze(array(p.fragments, 1024).map((v, index) => { const f = plainData(v, ["fragmentId", "bodyDigest", "bodyBytes"]), expected = `historical-fragment:${hash("om-historical-fragment-id-v1\0", JSON.stringify([manifestDigest, index]))}`; if (f.fragmentId !== expected) invalid(); return Object.freeze({ fragmentId: expected, bodyDigest: digest(f.bodyDigest), bodyBytes: n(f.bodyBytes, BODY, true) }); }));
@@ -100,11 +103,12 @@ export function historicalFragmentInput(v: unknown, s: RuntimeScope): Historical
   return Object.freeze({ descriptor, expectedStageRevision, entry: e, plan, fragmentIndex });
 }
 export function captureFragmentRequest(operation: FragmentOperation, v: unknown): CapturedFragmentRequest {
-  const r = plainData(v, ["scope", "descriptor", "entry", "selection", "selectionProfile", "contextPaths", ...(operation === "render_historical_fragment" ? ["plan", "fragmentIndex"] : [])]);
+  const r = plainData(v, ["scope", "descriptor", "entry", "selection", "selectionProfile", "contextPaths", ...(operation === "render_historical_fragment" ? ["plan", "fragmentIndex"] : ["sourceEnvelopeMaxBytes"])], operation === "plan_historical_fragments" ? ["sourceEnvelopeMaxBytes"] : []);
   const scope = Object.freeze(parseScope(r.scope)), descriptor = historicalDescriptor(r.descriptor, scope), e = entry(r.entry, descriptor), selected = captureSourceFields([r.selection])[0];
   const selection: SourceFields = Object.freeze({ ...selected, objectPaths: freezePaths(selected.objectPaths), valuePaths: freezePaths(selected.valuePaths), excludedPaths: freezePaths(selected.excludedPaths) }), contextPaths = freezePaths(r.contextPaths);
   if (r.selectionProfile !== HISTORICAL_FRAGMENT_PROFILE || selection.sourceId !== e.source.entryId || selection.capturedJson !== e.rawJson || contextPaths.length > 32 || new Set(contextPaths.map(p => JSON.stringify(p))).size !== contextPaths.length || contextPaths.some(p => !selection.valuePaths.some(v => same(v, p)))) invalid();
-  const base: PlanHistoricalFragmentsRequest = Object.freeze({ scope, descriptor, entry: e, selection, selectionProfile: r.selectionProfile, contextPaths });
+  const base: PlanHistoricalFragmentsRequest = Object.freeze({ scope, descriptor, entry: e, selection, selectionProfile: r.selectionProfile, contextPaths,
+    ...(operation === "plan_historical_fragments" && Object.hasOwn(r, "sourceEnvelopeMaxBytes") ? { sourceEnvelopeMaxBytes: n(r.sourceEnvelopeMaxBytes, BODY, true) } : {}) });
   let input: PlanHistoricalFragmentsRequest | RenderHistoricalFragmentRequest = base;
   if (operation === "render_historical_fragment") {
     const plan = historicalFragmentPlan(r.plan, scope), fragmentIndex = n(r.fragmentIndex, plan.fragments.length - 1); bindSelection(plan, base);
@@ -141,6 +145,10 @@ export function renderedFragment(v: unknown, input: RenderHistoricalFragmentRequ
 function checkValue(v: unknown, f: HistoricalFragmentField): void { const raw = text(v, RAW, false); JSON.parse(raw); if (String(Buffer.byteLength(raw)) !== f.rawValueBytes || hash("om-historical-fragment-field-v1\0", raw) !== f.fieldDigest) invalid(); }
 export function validateFragmentResult(v: unknown, c: CapturedFragmentRequest): HistoricalFragmentPlan | HistoricalRenderedFragment {
   if (c.operation === "render_historical_fragment") return renderedFragment(v, c.input as RenderHistoricalFragmentRequest);
-  const plan = historicalFragmentPlan(v, c.input.scope); bindSelection(plan, c.input); return plan;
+  const plan = historicalFragmentPlan(v, c.input.scope); bindSelection(plan, c.input);
+  const ceiling = (c.input as PlanHistoricalFragmentsRequest).sourceEnvelopeMaxBytes;
+  if (ceiling === undefined ? plan.manifest.format !== "om-historical-fragment-plan-v1"
+    : plan.manifest.format !== "om-historical-fragment-plan-v2" || plan.manifest.bodyLimit !== ceiling) invalid();
+  return plan;
 }
 export function validateFragmentScope(v: unknown, s: RuntimeScope): RuntimeScope { const r = Object.freeze(parseScope(v)); for (const key of scopeKeys) if (r[key] !== s[key]) invalid(); return r; }
