@@ -266,6 +266,7 @@ export function createPolicyBoundary(
     const reflectorDisclosure = object(trustedHost).installedReflectorDisclosureVersion === 1 && object(policyInstance).installedReflectorDisclosureVersion === 1;
     const maintenanceDisclosure = object(trustedHost).installedMaintenanceDisclosureVersion === 1 && object(policyInstance).installedMaintenanceDisclosureVersion === 1;
     const maintenanceDelivery = object(trustedHost).installedMaintenanceToolDeliveryVersion === 1 && object(policyInstance).installedMaintenanceToolDeliveryVersion === 1;
+    const maintenanceSearch = object(trustedHost).installedMaintenanceSearchDeliveryVersion === 1 && object(policyInstance).installedMaintenanceSearchDeliveryVersion === 1;
     let invalidated = false;
     let disposed = false;
     const unsubscribe = host.subscribeInvalidation(bound, () => { invalidated = true; });
@@ -329,6 +330,7 @@ export function createPolicyBoundary(
       guard<T>(request: GuardRequest, effect: (binding: AccessBinding) => T | Promise<T>) {
         return run(async () => {
           const captured = guardRequest(request, bound);
+          if (captured.action === "installed_maintenance_tool_delivery" && captured.delivery.tool === "search_memory" && !maintenanceSearch) return refuse("denied", "policy_denied");
           if (captured.action === "installed_maintenance_tool_delivery" && !maintenanceDelivery) return refuse("denied", "policy_denied");
           if (captured.action === "installed_maintenance_disclosure" && !maintenanceDisclosure) return refuse("denied", "policy_denied");
           if (captured.action === "installed_reflector_disclosure" && !reflectorDisclosure) return refuse("denied", "policy_denied");

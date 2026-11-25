@@ -46,7 +46,7 @@ import { verifySessionInstalledExtraction } from "./session-installed-extraction
 import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
 import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
 import { prepareSessionInstalledObserver } from "./installed-observer-execution.ts";
-import { runSessionInstalledReflectorPublication, runSessionInstalledObserverPublication } from "../workers.ts";
+import { prepareSessionInstalledMaintenance, runSessionInstalledReflectorPublication, runSessionInstalledObserverPublication } from "../workers.ts";
 import type { createNativeStageWorkers, InstalledObserverPublicationResult, InstalledReflectorPublicationResult } from "../workers.ts";
 import { prepareSessionHistoricalObserver } from "./session-history-observer.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
@@ -121,6 +121,8 @@ export interface SessionAccess {
   publishInstalledObserver?(scope: RuntimeScope): Promise<InstalledObserverPublicationResult>;
   /** Background-only common Reflector. One exact owner page and atomic publication. */
   publishInstalledReflector?(scope: RuntimeScope): Promise<InstalledReflectorPublicationResult>;
+  /** Fixed background-only one-shot worker ticket; no candidate/grant parameter. */
+  prepareInstalledMaintenanceExecution?(scope: RuntimeScope, kind: "observation" | "reflection"): ReturnType<typeof prepareSessionInstalledMaintenance>;
   /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
   prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
   /** Trusted background-only complete owner accounting. No maintenance or disclosure grant. */
@@ -158,6 +160,9 @@ export interface SessionAccessOptions {
   /** Internal matched native pair and fixed worker owner. No public registration. */
   loadInstalledReflectorCandidate?(): Promise<Pick<NativeBinding, "prepareInstalledReflectorCandidate">>;
   installedReflectorWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledReflector">;
+  /** Fixed construction-time maintenance worker and checked pair, never tool inputs. */
+  installedMaintenanceWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledMaintenance">;
+  loadInstalledMaintenanceCandidate?(): Promise<Pick<NativeBinding,"prepareInstalledMaintenanceCandidate">>;
   /** Actor-only live native authority. Background stages intentionally omit it. */
   assertActorInvocationCurrent?: () => void;
   /** Projection-only live callback authority. Mutually exclusive with actor mode. */
@@ -191,6 +196,7 @@ export async function createSessionAccess(activation: SessionActivation, options
   const active = Object.freeze({ agentId: id(raw.agentId), sessionKey: id(raw.sessionKey), sessionId: id(raw.sessionId),
     ...(raw.storePath === undefined ? {} : { storePath: text(raw.storePath, 4096) }) });
   const { host } = options;
+  const maintenanceWorker = options.installedMaintenanceWorkers;
   const installedWorker = options.installedObserverWorkers && Object.freeze({ runInstalledObserver: options.installedObserverWorkers.runInstalledObserver.bind(options.installedObserverWorkers) });
   const reflectorWorker = options.installedReflectorWorkers && Object.freeze({ runInstalledReflector: options.installedReflectorWorkers.runInstalledReflector.bind(options.installedReflectorWorkers) });
   const controller = new AbortController(), invalidators = new Set<() => void>(), boundaries = new Set<PolicyBoundary>();
@@ -949,6 +955,14 @@ export async function createSessionAccess(activation: SessionActivation, options
           const scope = historyScope(value);
           return supervise(() => prepareSessionAcceptedDelivery({ scope, identity, store, revision: env.revision,
             live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemoryRendering && options.loadInstalledMaintenanceCandidate && maintenanceWorker ? {
+        prepareInstalledMaintenanceExecution(value:RuntimeScope,recordKind:"observation"|"reflection") {
+          const scope=historyScope(value);
+          return supervise(()=>prepareSessionInstalledMaintenance({scope,identity,store,revision:env.revision,config:options.config,host,signal:controller.signal,
+            environment:options.environment,supervise,recordKind,live(){live();env.configured();},current:historyCurrent,subscribe:historySubscribe,
+            loadRendering:options.loadOwnerMemoryRendering!,loadCandidate:options.loadInstalledMaintenanceCandidate!,embeddingDependencies:options.embeddingDependencies}, maintenanceWorker));
         },
       } : {}),
       ...(!foregroundCurrent && options.loadOwnerMemoryRendering ? {

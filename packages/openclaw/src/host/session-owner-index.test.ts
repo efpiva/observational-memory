@@ -7,14 +7,24 @@ import { parseOmConfig } from "../config.ts";
 import { actualStore, addonPath, captureFixture, gate, target } from "./capture-test-fixture.ts";
 import { config, syntheticAuth } from "./embedding-test-fixture.ts";
 import { createSessionAccess } from "./session-access.ts";
-import type { SessionAccess } from "./session-access.ts";
+import type { SessionAccessOptions, SessionAccess } from "./session-access.ts";
 import { createSessionOwnerIndex } from "./session-owner-index.ts";
 import type { OwnerIndexPageRequest } from "./session-owner-index.ts";
 import type { EmbeddingDependencies } from "./embeddings.ts";
 import { INDEX_BYTES } from "./indexing.ts";
 import { prepareSessionOwnerMaintenance } from "./session-owner-maintenance.ts";
 import { createInstalledMaintenanceSearch } from "../installed-maintenance-search-tool.ts";
-import { inputHash } from "../worker-input.ts";
+import { canonical, inputHash } from "../worker-input.ts";
+import { checkedSearchResult } from "../installed-maintenance-search-evidence.ts";
+import { maintenanceDisclosureRequest } from "../policy/installed-maintenance-binding.ts";
+import { deliveryCommitment, deliveryHash } from "../policy/maintenance-tool-delivery-binding.ts";
+import { createPolicyBoundary } from "../policy/boundary.ts";
+import { standalonePolicyFactory } from "../policy/standalone.ts";
+import { responsesToolId } from "../responses-content.ts";
+import type { InstalledMaintenanceToolDeliveryRequest, PolicyHost } from "@efpiva/observational-memory/policy/types";
+import { createNativeStageWorkers } from "../workers.ts";
+import { driveMaintenance } from "../maintenance-worker-test-fixture.ts";
+import type { Context } from "../maintenance-worker-test-fixture.ts";
 
 const native = loadNativeBinding(addonPath), pageRequest = { after: null, upperRevision: null };
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status,"ok",JSON.stringify(r)); if (r.status !== "ok") assert.fail(); return r.result; }
@@ -33,11 +43,11 @@ async function fixture(count = 2, restricted = false, remove = false, texts: Rec
   const consumer = f.consumer(); assert.equal((await consumer.commitTurn(turn)).status,"committed"); await consumer.dispose();
   const events = [{type:"message",id:"history",parentId:null,message:{role:"user",content:"synthetic retained history"}},
     {type:"message",id:"user-entry",parentId:"history",message:turn.messages[0]}, {type:"message",id:"terminal",parentId:"user-entry",message:turn.messages[1]}];
-  async function attachment(runtime = store) {
+  async function attachment(runtime = store, overrides: Partial<SessionAccessOptions> = {}) {
     const parsed = parseOmConfig(f.cfg.plugins.entries["observational-memory"].config); if (parsed.status !== "enabled") assert.fail();
     const a = await createSessionAccess({agentId:"main",sessionKey:"agent:main:main",sessionId:"old"}, {
       host:f.host,config:parsed.config,environment:target,loadSdk:async()=>f.sdk,loadStore:async()=>runtime,
-      loadHistoryIntakeModule:async()=>({loadTranscriptEvents:async()=>events}),loadHistoricalObserverPreparation:async()=>native });
+      loadHistoryIntakeModule:async()=>({loadTranscriptEvents:async()=>events}),loadHistoricalObserverPreparation:async()=>native,...overrides });
     if (a.status !== "attached") assert.fail(); bindings.push(a.binding);
     const access = a.binding, scope = (await access.discoverScopes())[0]; return {access,scope,config:parsed.config};
   }
@@ -58,7 +68,7 @@ async function fixture(count = 2, restricted = false, remove = false, texts: Rec
     const snapshot = ok(await store.readOwnerActiveMemorySnapshot({...scoped,owner:expected.owner,window:expected.activeWindow,upperRevision:null}));
     const bodies = await Promise.all(snapshot.active.map(async p=>ok(await store.readOwnerRecordBound({...scoped,header:p.header,upperRevision:snapshot.cut,maxBytes:INDEX_BYTES}))!));
     const removed = snapshot.active.find(p=>p.header.id===removedId)!;
-    const attempt = ok(await store.beginOwnerMaintenance({...scoped,snapshot,kind:"observation",attemptId:"inactive-seed",identity:{pressure:"1",target:"1",renderer:"om-owner-memory-jsonl-v1",estimator:"utf8-ceil-div4-v1",policy:"synthetic",operatorRetry:null}}));
+    const attempt = ok(await store.beginOwnerMaintenance({...scoped,snapshot,kind:removed.header.kind,attemptId:"inactive-seed",identity:{pressure:"1",target:"1",renderer:"om-owner-memory-jsonl-v1",estimator:"utf8-ceil-div4-v1",policy:"synthetic",operatorRetry:null}}));
     const proposal = {attempt,snapshot,batchId:"inactive-seed",fullyRead:[{record:removed,state:"active" as const,event:null}],additions:[],changes:[{recordId:removed.header.id,action:{action:"remove" as const,reason:"low_value" as const,rationale:"synthetic setup",replacements:[]}}]};
     const comparison = await native.compareOwnerMaintenance({snapshot,bodies,proposal,supportBodies:[bodies.find(b=>b.header.id===removed.header.id)!],targetTokens:"1"});
     if (comparison.status !== "owner_compared") assert.fail(JSON.stringify(comparison));
@@ -74,8 +84,8 @@ async function fixture(count = 2, restricted = false, remove = false, texts: Rec
     const body = String(init!.body); requests.push({url:String(url),body});
     const b = JSON.parse(body); return new Response(JSON.stringify({model:b.model,data:b.input.map((_:unknown,index:number)=>({index,embedding:[1,0]})).reverse()}));
   }};
-  async function attach(runtime = store, deps = dependencies) {
-    const a = await attachment(runtime), cfg = JSON.stringify(f.cfg), {access,scope} = a;
+  async function attach(runtime = store, deps = dependencies, overrides: Partial<SessionAccessOptions> = {}) {
+    const a = await attachment(runtime, {embeddingDependencies:deps,...overrides}), cfg = JSON.stringify(f.cfg), {access,scope} = a;
     const input: Parameters<typeof createSessionOwnerIndex>[0] = {scope,identity:access.identity,store:runtime,revision:"synthetic",config:a.config,host:f.host,signal:access.signal,
       live() { if (access.signal.aborted || JSON.stringify(f.cfg)!==cfg) throw Error("synthetic stale attachment"); },
       async current() { await access.verifyInstalledExtraction!(scope); const {stateRoot,agentId,nativeStoreId} = access.identity; return {storePath:f.legacyStore,placement:{stateRoot,agentId,nativeStoreId}}; },
@@ -105,6 +115,121 @@ function watch(f: Awaited<ReturnType<typeof fixture>>) {
     async rankOwnerVectors(r) {counts.rank++;assert.equal(typeof r.upperRevision,"string");return f.store.rankOwnerVectors(r);},
   }; return {store,counts,cuts};
 }
+
+async function installedWorker(kind:"observation"|"reflection",scenario:(c:Context)=>Promise<unknown>,wrap:(store:RuntimeStore)=>RuntimeStore=store=>store,embeddings=true){
+  const targetId=kind==="observation"?"historical":"reflection", f=await fixture(2,false,true,{},targetId);
+  f.f.cfg.plugins.entries["observational-memory"].hooks={allowConversationAccess:true};
+  if(!embeddings)delete f.f.cfg.plugins.entries["observational-memory"].config.embeddings;
+  const parsed=parseOmConfig(f.f.cfg.plugins.entries["observational-memory"].config);if(parsed.status!=="enabled")assert.fail();
+  const route={provider:"synthetic",model:"synthetic"};let calls=0;
+  const runner=createNativeStageWorkers({config:parsed.config,binding:native,signal:f.f.host.signal,environment:target,
+    host:{profileApi:f.f.api,currentConfig:()=>f.f.cfg,resolveAgentWorkspaceDir:()=>f.f.root,resolveDefaultModelForAgent:()=>route,
+      async runEmbeddedAgent(p){calls++;return driveMaintenance(p,runner,scenario,route);}}});
+  const a=await f.attach(wrap(f.store),f.dependencies,{installedMaintenanceWorkers:runner,loadOwnerMemoryRendering:async()=>native,loadInstalledMaintenanceCandidate:async()=>native});
+  if(embeddings)available(await a.index.indexPage(pageRequest));
+  return {f,a,runner,targetId,calls:()=>calls,
+    async ticket(){const r=await a.access.prepareInstalledMaintenanceExecution!(a.scope,kind);if(r.kind!=="prepared")assert.fail();return r.prepared;},
+    async close(){await runner.dispose();await f.close();}};
+}
+
+for(const kind of ["observation","reflection"] as const)test(`installed worker ${kind}: search, full read, validation and record share exact paired accounting without publication`,async()=>{
+  let saved:Context|undefined,phase="before dispatch";
+  const f=await installedWorker(kind,async c=>{
+    saved=c;phase="search";assert.equal(c.p.terminalReplyExpectation,"optional");
+    assert.equal(c.runner.toolFactory({...c.p,runId:"foreign"}),null);
+    const result=await c.call("search_memory",{query:"query",state:"inactive"});assert.equal(result.status,"ok");assert.equal(result.hits.length,1);const id=result.hits[0].id;
+    phase="preflight";assert.equal(result.hits[0].citable,false);
+    assert.equal((await c.call(`validate_${kind}_maintenance`,{ids:[id]})).status,"error");
+    phase="read";const read=await c.call("read_memory",{ids:[id]});assert.equal(read.status,"ok");assert.ok(read.page.nodes.some((n:any)=>n.kind==="record"&&n.id===id));
+    assert.equal((await c.call(`validate_${kind}_maintenance`,{ids:[id]})).status,"ok");
+    assert.equal((await c.call(`record_${kind}_maintenance`,{outcome:"complete",additions:[],changes:[{recordId:id,action:{action:"restore",rationale:"synthetic exact full read"}}]})).status,"complete");
+    phase="stop";c.turn([]);return c.finish();
+  });
+  try{
+    const before=await readFile(f.f.scoped.databasePath), ticket=await f.ticket();
+    const result=await f.runner.runInstalledMaintenance(ticket);assert.equal(result.status,"finished",`${phase} ${JSON.stringify(result)}`);if(result.status!=="finished")assert.fail();
+    assert.equal(result.result.stage,"installed_maintenance");assert.equal(result.result.binding.recordKind,kind);assert.equal(result.result.changes[0].target.id,f.targetId);
+    assert.equal(result.fullReads.length,1);assert.equal(result.fullReads[0].body.header.kind,kind);assert.equal(result.fullReads[0].body.header.id,f.targetId);
+    assert.equal(result.preparedInput.profile,"openclaw-2026.11.5-installed-maintenance-input-v1");assert.equal(result.accounting.calls,6);assert.equal(result.accounting.toolCalls,5);assert.equal(result.responses.calls,6);
+    assert.equal(result.accounting.observations.filter(o=>o.kind==="tool-return").length,5);assert.equal(result.accounting.observations.filter(o=>o.kind==="tool-observation").length,5);
+    assert.deepEqual(result.delivery.deliveries.map(r=>r.tool),["search_memory","read_memory"]);assert.ok(result.delivery.evidence.some(e=>e.kind==="owner_excerpt"&&e.citable===false));assert.ok(result.delivery.evidence.some(e=>e.kind==="terminal_source"));
+    assert.equal(result.delivery.invocationId,result.preparedInput.runId);assert.equal((await f.runner.runInstalledMaintenance(ticket)).status,"error");
+    assert.equal((await f.runner.runInstalledMaintenance({} as any)).status,"error");
+    await assert.rejects(saved!.tools[0].execute("call_late",{query:"query"}));assert.deepEqual(await readFile(f.f.scoped.databasePath),before);
+  }finally{await f.close();}
+});
+
+test("installed worker refuses missing pairing, wrong route/terminal, incomplete submission and stale consent",async()=>{
+  for(const mode of ["pairing","route","terminal","incomplete","stale"] as const){
+    let stale=()=>{};
+    const f=await installedWorker("observation",async c=>{
+      if(mode==="pairing"){await c.call("search_memory",{query:"query"},{observe:false});c.turn([]);return c.finish();}
+      await c.call("record_observation_maintenance",mode==="incomplete"?{outcome:"incomplete"}:{outcome:"complete",additions:[],changes:[]});c.turn([]);
+      const report=c.finish();if(mode==="route")report.meta.agentMeta.terminalReceipt.effective={provider:"foreign",model:"foreign"};
+      if(mode==="terminal")report.meta.completion.finishReason="length";if(mode==="stale")stale();return report;
+    });
+    try{stale=()=>{f.f.f.cfg.plugins.entries["observational-memory"].hooks.allowConversationAccess=false;};
+      const ticket=await f.ticket(), before=await readFile(f.f.scoped.databasePath), result=await f.runner.runInstalledMaintenance(ticket);
+      assert.equal(result.status,"error",mode);assert.equal(f.calls(),1);assert.deepEqual(await readFile(f.f.scoped.databasePath),before);
+    }finally{await f.close();}
+  }
+});
+
+test("installed worker reauthorizes each delivered source owner independently before feedback and draft return",async()=>{
+  let revoke=false,checks=0;
+  const f=await installedWorker("observation",async c=>{await c.call("read_memory",{ids:["historical"]});revoke=true;
+    await c.call("record_observation_maintenance",{outcome:"complete",additions:[],changes:[]});c.turn([]);return c.finish();},store=>({...store,async readMemoryOwnerBinding(r){const reply=await store.readMemoryOwnerBinding(r);
+      if(revoke&&r.scope.nativeGeneration===null&&reply.status==="ok"){checks++;return {...reply,result:{...reply.result,activeWindow:"2"}};}return reply;}}));
+  try{const before=await readFile(f.f.scoped.databasePath),result=await f.runner.runInstalledMaintenance(await f.ticket());assert.equal(result.status,"error");assert.ok(checks>0);assert.deepEqual(await readFile(f.f.scoped.databasePath),before);}finally{await f.close();}
+});
+
+test("installed worker accounts and guards an explicitly unavailable search without embedding traffic",async()=>{
+  const f=await installedWorker("observation",async c=>{const result=await c.call("search_memory",{query:"query"});assert.deepEqual(result,{status:"unavailable",code:"disabled",cut:result.cut});
+    await c.call("record_observation_maintenance",{outcome:"complete",additions:[],changes:[]});c.turn([]);return c.finish();},store=>store,false);
+  try{const before=await readFile(f.f.scoped.databasePath),result=await f.runner.runInstalledMaintenance(await f.ticket());assert.equal(result.status,"finished",JSON.stringify(result));if(result.status!=="finished")assert.fail();
+    assert.equal(result.accounting.toolCalls,2);assert.equal(result.delivery.deliveries[0].tool,"search_memory");assert.deepEqual(result.delivery.evidence,[]);assert.equal(f.f.requests.length,0);assert.deepEqual(await readFile(f.f.scoped.databasePath),before);
+  }finally{await f.close();}
+});
+
+test("installed worker tickets bind one fixed consumer and reject a non-Responses route before dispatch",async()=>{
+  const f=await installedWorker("observation",async c=>{await c.call("record_observation_maintenance",{outcome:"complete",additions:[],changes:[]});c.turn([]);return c.finish();});
+  const foreign=createNativeStageWorkers({config:f.a.config,binding:native,signal:f.f.f.host.signal,environment:target,host:{profileApi:f.f.f.api,currentConfig:()=>f.f.f.cfg,resolveAgentWorkspaceDir:()=>f.f.f.root,resolveDefaultModelForAgent:()=>({provider:"synthetic",model:"synthetic"}),runEmbeddedAgent:async()=>assert.fail("wrong fixed consumer dispatched")}});
+  try{const ticket=await f.ticket();assert.equal((await foreign.runInstalledMaintenance(ticket)).status,"error");assert.equal(f.calls(),0);
+    assert.equal((await f.runner.runInstalledMaintenance(ticket)).status,"finished");
+    f.f.f.cfg.models={providers:{synthetic:{api:"openai-completions"}}};await assert.rejects(f.ticket());assert.equal(f.calls(),1);
+  }finally{await foreign.dispose();await f.close();}
+});
+
+test("installed worker settlement closes late tool admission and joins its already-issued native read",async()=>{
+  const entered=gate(),release=gate();let hold=false,bodies=0,leaked=false;
+  const f=await installedWorker("observation",async c=>{void c.call("read_memory",{ids:["historical"]}).then(()=>{leaked=true;},()=>{});await entered.promise;return c.finish();},store=>({...store,async readOwnerRecordBound(r){const result=await store.readOwnerRecordBound(r);if(hold){bodies++;entered.release();await release.promise;}return result;}}));
+  try{const ticket=await f.ticket(), before=await readFile(f.f.scoped.databasePath);hold=true;
+    let completed=false;const pending=f.runner.runInstalledMaintenance(ticket).then(r=>{completed=true;return r;});await entered.promise;await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(completed,false);
+    release.release();assert.equal((await pending).status,"error");assert.equal(bodies,1);assert.equal(leaked,false);assert.deepEqual(await readFile(f.f.scoped.databasePath),before);
+  }finally{release.release();await f.close();}
+});
+
+test("installed search delivery checks ordered actual excerpts and requires distinct bilateral search capability",async()=>{
+  const f=await fixture();
+  try{
+    const a=await f.attach();available(await a.index.indexPage(pageRequest));const p=await prepared(a), producer=await createInstalledMaintenanceSearch({maintenance:p,index:a.index,config:a.config,live:a.input.live});
+    const product=await producer.search({query:"query"}), identity=p.pressure.identity, checked=checkedSearchResult(product,identity,8);assert.ok(checked.evidence.length>1);
+    for(const mode of ["snippet","order","owner","citable"] as const){const changed:any=structuredClone(product);
+      if(mode==="snippet")changed.value.hits[0].snippet="substituted";if(mode==="order")changed.value.hits.reverse();
+      if(mode==="owner")changed.inventory[0].identity.owner.sessionId="foreign";if(mode==="citable")changed.value.hits[0].citable=true;
+      changed.resultBytes=Buffer.byteLength(JSON.stringify(changed.value));changed.resultDigest=inputHash(JSON.stringify(changed.value));assert.throws(()=>checkedSearchResult(changed,identity,8));
+    }
+    const scope={...a.scope,nativeGeneration:a.scope.nativeGeneration??undefined},initial=maintenanceDisclosureRequest(p.candidate,scope,{agentId:"om-worker",provider:"synthetic",model:"synthetic"});
+    const delivery:InstalledMaintenanceToolDeliveryRequest["delivery"]={version:1,initial,invocationId:"synthetic",callId:"call_synthetic|fc_synthetic",projectedCallId:responsesToolId("call_synthetic|fc_synthetic"),tool:"search_memory",argumentsDigest:deliveryHash("arguments",{query:"query"}),outputBytes:product.resultBytes,outputDigest:product.resultDigest,evidence:checked.evidence,evidenceDigest:deliveryHash("evidence",checked.evidence),part:"owner",selected:null};
+    const request:InstalledMaintenanceToolDeliveryRequest={action:"installed_maintenance_tool_delivery",delivery,manifest:[{kind:"read",id:"om-installed-maintenance-tool-delivery-v1",scope,contentDigest:deliveryCommitment(delivery),classification:{kind:"not_configured"}}]};
+    const host:PolicyHost={apiVersion:3,installedMaintenanceDisclosureVersion:1,installedMaintenanceToolDeliveryVersion:1,installedMaintenanceSearchDeliveryVersion:1,
+      resolvePolicyContext:()=>({scope,policyRevision:"test",classificationMode:"not_configured",trustedCaller:"observational-memory"}),authorizeAccess:b=>({status:canonical(b.request)===canonical(request)?"allowed":"denied"}),attachExposure:()=>({status:"denied"}),resolveStorage:()=>({status:"denied"}),subscribeInvalidation:()=>()=>{}};
+    const {installedMaintenanceSearchDeliveryVersion:_search,...oldPolicy}=standalonePolicyFactory.create();let effects=0;
+    for(const [h,policy,allowed] of [[host,standalonePolicyFactory,true],[{...host,installedMaintenanceSearchDeliveryVersion:undefined},standalonePolicyFactory,false],[host,{apiVersion:3 as const,create:()=>oldPolicy},false]] as const){
+      const made=createPolicyBoundary(scope,h,policy);if(made.status!=="allowed")assert.fail();try{const result=await made.value.guard(request,()=>{effects++;});assert.equal(result.status==="allowed",allowed);}finally{made.value.dispose();}}
+    assert.equal(effects,1);p.dispose();
+  }finally{await f.close();}
+});
 
 test("owner index: mixed history/live and inactive records index, reopen and rank at one honest cut; existing vectors use a later explicit metadata cut",async()=>{
   const f = await fixture(20,false,true);

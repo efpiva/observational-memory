@@ -29,21 +29,23 @@ export function captureMaintenanceToolDelivery(value: unknown, manifest: InputMa
     manifest: Object.freeze([Object.freeze({ kind: "read" as const, id: "om-installed-maintenance-inventory-v1", scope: initialScope,
       contentDigest: disclosure.inventoryDigest, classification: Object.freeze({ kind: "not_configured" as const }) })]), disclosure });
   const bound = policyScope(recorderScope(scope, false));
-  if (d.version !== 1 || d.tool !== "read_memory" || (d.part !== "owner" && d.part !== "source")) invalid();
+  if (d.version !== 1 || (d.tool !== "read_memory" && d.tool !== "search_memory") || (d.part !== "owner" && d.part !== "source")) invalid();
   const invocationId = id(d.invocationId), callId = text(d.callId, 1024), projectedCallId = text(d.projectedCallId, 1024);
   if (responsesToolId(callId) !== projectedCallId) invalid();
   const seen = new Set<string>();
   const evidence = Object.freeze(array(d.evidence, POLICY_LIMITS.manifestItems).map(v => {
-    const o = plainData(v, ["kind", "key", "owner", "window", "cut", "id", "recordKind", "integrityDigest", "payloadDigest", "membershipDigest", "scope", "sourceId", "sourceDigest", "originDigest", "containerDigest", "manifestDigest", "nodeDigest", "nodeBytes", "classification"], ["classification", "owner", "window", "cut", "id", "recordKind", "integrityDigest", "payloadDigest", "membershipDigest", "scope", "sourceId", "sourceDigest", "originDigest", "containerDigest", "manifestDigest"]);
+    const o = plainData(v, ["kind", "key", "owner", "window", "cut", "id", "recordKind", "integrityDigest", "payloadDigest", "membershipDigest", "scope", "sourceId", "sourceDigest", "originDigest", "containerDigest", "manifestDigest", "nodeDigest", "nodeBytes", "classification", "citable"], ["citable", "classification", "owner", "window", "cut", "id", "recordKind", "integrityDigest", "payloadDigest", "membershipDigest", "scope", "sourceId", "sourceDigest", "originDigest", "containerDigest", "manifestDigest"]);
     let item: MaintenanceDeliveryEvidence;
-    if (o.kind === "owner_record") {
-      plainData(o, ["kind", "key", "owner", "window", "cut", "id", "recordKind", "integrityDigest", "payloadDigest", "membershipDigest", "classification", "nodeDigest", "nodeBytes"]);
+    if (o.kind === "owner_record" || o.kind === "owner_excerpt") {
+      const excerpt = o.kind === "owner_excerpt";
+      plainData(o, ["kind", "key", "owner", "window", "cut", "id", "recordKind", "integrityDigest", "payloadDigest", "membershipDigest", "classification", "nodeDigest", "nodeBytes", ...(excerpt ? ["citable"] : [])]);
+      if (excerpt && o.citable !== false) invalid();
       if (classification(o.classification).kind !== "not_configured") return invalid();
       if (!same(memoryOwner(o.owner, disclosure.identity.owner), disclosure.identity.owner) || o.window !== disclosure.identity.window || o.cut !== disclosure.identity.cut
         || (o.recordKind !== "observation" && o.recordKind !== "reflection") || typeof o.payloadDigest !== "string" || !/^om-record-payload-v1-sha256:[a-f0-9]{64}$/.test(o.payloadDigest)) invalid();
-      item = Object.freeze({ kind: "owner_record", key: digest(o.key), owner: disclosure.identity.owner, window: disclosure.identity.window, cut: disclosure.identity.cut,
+      item = Object.freeze({ kind: o.kind, ...(excerpt ? { citable: false as const } : {}), key: digest(o.key), owner: disclosure.identity.owner, window: disclosure.identity.window, cut: disclosure.identity.cut,
         id: id(o.id), recordKind: o.recordKind as "observation" | "reflection", integrityDigest: digest(o.integrityDigest), payloadDigest: o.payloadDigest as string,
-        membershipDigest: digest(o.membershipDigest), classification: Object.freeze({ kind: "not_configured" }), nodeDigest: digest(o.nodeDigest), nodeBytes: bytes(o.nodeBytes) });
+        membershipDigest: digest(o.membershipDigest), classification: Object.freeze({ kind: "not_configured" }), nodeDigest: digest(o.nodeDigest), nodeBytes: bytes(o.nodeBytes) }) as MaintenanceDeliveryEvidence;
     } else {
       plainData(o, ["kind", "key", "scope", "sourceId", "sourceDigest", "originDigest", "containerDigest", "manifestDigest", "nodeDigest", "nodeBytes"]);
       if (o.kind !== "terminal_source") invalid();
@@ -55,7 +57,7 @@ export function captureMaintenanceToolDelivery(value: unknown, manifest: InputMa
     if (seen.has(key) || evidenceKey(unsigned) !== key) invalid(); seen.add(key); return item;
   }));
   if (Buffer.byteLength(JSON.stringify(evidence)) > POLICY_LIMITS.manifestBytes || d.evidenceDigest !== deliveryHash("evidence", evidence)) invalid();
-  const result: Delivery = Object.freeze({ version: 1, initial, invocationId, callId, projectedCallId, tool: "read_memory", argumentsDigest: digest(d.argumentsDigest),
+  const result: Delivery = Object.freeze({ version: 1, initial, invocationId, callId, projectedCallId, tool: d.tool as "read_memory" | "search_memory", argumentsDigest: digest(d.argumentsDigest),
     outputBytes: bytes(d.outputBytes), outputDigest: digest(d.outputDigest), evidence, evidenceDigest: digest(d.evidenceDigest), part: d.part as "owner" | "source", selected: d.selected === null ? null : digest(d.selected) });
   const items = array(manifest, POLICY_LIMITS.manifestItems);
   if (result.part === "owner") {

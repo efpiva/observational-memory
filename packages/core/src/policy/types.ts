@@ -147,6 +147,12 @@ export interface InstalledMaintenanceDisclosureRequest {
 }
 /** Content-free cumulative commitments. Owner evidence has no source generation. */
 export type MaintenanceDeliveryEvidence = {
+  readonly kind: "owner_excerpt"; readonly key: string; readonly owner: MemoryOwner;
+  readonly window: string; readonly cut: string; readonly id: string; readonly recordKind: "observation" | "reflection";
+  readonly integrityDigest: string; readonly payloadDigest: string; readonly membershipDigest: string;
+  readonly classification: { readonly kind: "not_configured" }; readonly citable: false;
+  readonly nodeDigest: string; readonly nodeBytes: number;
+} | {
   readonly kind: "owner_record"; readonly key: string; readonly owner: MemoryOwner;
   readonly window: string; readonly cut: string; readonly id: string; readonly recordKind: "observation" | "reflection";
   readonly integrityDigest: string; readonly payloadDigest: string; readonly membershipDigest: string;
@@ -163,7 +169,7 @@ export interface InstalledMaintenanceToolDeliveryRequest {
   readonly manifest: InputManifest;
   readonly delivery: {
     readonly version: 1; readonly initial: InstalledMaintenanceDisclosureRequest;
-    readonly invocationId: string; readonly callId: string; readonly projectedCallId: string; readonly tool: "read_memory";
+    readonly invocationId: string; readonly callId: string; readonly projectedCallId: string; readonly tool: "read_memory" | "search_memory";
     readonly argumentsDigest: string; readonly outputBytes: number; readonly outputDigest: string;
     readonly evidence: readonly MaintenanceDeliveryEvidence[]; readonly evidenceDigest: string;
     readonly part: "owner" | "source"; readonly selected: string | null;
@@ -226,6 +232,7 @@ export interface PolicyHost {
   readonly installedReflectorDisclosureVersion?: 1;
   readonly installedMaintenanceDisclosureVersion?: 1;
   readonly installedMaintenanceToolDeliveryVersion?: 1;
+  readonly installedMaintenanceSearchDeliveryVersion?: 1;
   resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
@@ -238,6 +245,7 @@ export interface Policy {
   readonly installedReflectorDisclosureVersion?: 1;
   readonly installedMaintenanceDisclosureVersion?: 1;
   readonly installedMaintenanceToolDeliveryVersion?: 1;
+  readonly installedMaintenanceSearchDeliveryVersion?: 1;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
   authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;

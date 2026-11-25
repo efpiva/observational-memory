@@ -17,6 +17,8 @@ import { RECALL_LIMITS, recallExpansionLimit } from "./recall-reader.ts";
 import { prepareStageArguments } from "./workers-schema.ts";
 import { inputHash } from "./worker-input.ts";
 import { responsesToolId } from "./responses-content.ts";
+import { checkedSearchResult } from "./installed-maintenance-search-evidence.ts";
+import type { createInstalledMaintenanceSearch } from "./installed-maintenance-search-tool.ts";
 import type { createMaintenanceInputLedger } from "./maintenance-worker-input.ts";
 
 type Prepared = Extract<Awaited<ReturnType<typeof prepareSessionOwnerMaintenance>>, { status: "prepared" }>;
@@ -24,7 +26,7 @@ type EvidenceNode = OwnerMemoryNode | OwnerTerminalNode;
 type Path = { root: string; slots: number[]; kind: "record" | "source"; id: string };
 type Traversal = { roots: readonly string[]; pending: Path[]; visited: Set<string>; complete: boolean };
 type OutputNode = { id: string; kind: "record" | "source"; status: string; [key: string]: unknown };
-type Receipt = { callId: string; argumentsDigest: string; outputBytes: number; outputDigest: string; keys: readonly string[] };
+type Receipt = { tool: "read_memory" | "search_memory"; callId: string; argumentsDigest: string; outputBytes: number; outputDigest: string; keys: readonly string[] };
 type Delivery = InstalledMaintenanceToolDeliveryRequest["delivery"];
 const refuse = (): never => { throw Error("OM_MAINTENANCE_READ_REFUSED"); };
 const same = (a: unknown, b: unknown) => deliveryHash("compare", a) === deliveryHash("compare", b);
@@ -32,7 +34,8 @@ const same = (a: unknown, b: unknown) => deliveryHash("compare", a) === delivery
 type ReadToolInput = {
   prepared: Prepared; scope: Readonly<RuntimeScope>; worker: { agentId: string; provider: string; model: string };
   invocationId: string; ledger: Pick<ReturnType<typeof createMaintenanceInputLedger>, "claim" | "fits" | "deliver">;
-  host: PolicyHost; policyFactory?: PolicyFactory; current(): void;
+  host: PolicyHost; policyFactory?: PolicyFactory; current(): void; admit?(): void;
+  search?: Awaited<ReturnType<typeof createInstalledMaintenanceSearch>>;
 };
 /** A checked initial grant is deliberately renewed here; it cannot authorize a
  * dynamic result. The host must independently support exact tool delivery. */
@@ -50,12 +53,14 @@ async function prepareReadTool(input: ReadToolInput) {
   let activeSignal: AbortSignal | undefined;
   const cursors = new Map<string, Traversal>(), evidence = new Map<string, MaintenanceDeliveryEvidence>();
   const sourceManifests = new Map<string, InputManifest>(), receipts: Receipt[] = [];
+  const supports = new Map<string,OwnerFullReadInput>();
   const registered = new Set(prepared.candidate.recorderRequest.references.map(r => r.id));
   function close() {
-    closed = true; cursors.clear(); evidence.clear(); sourceManifests.clear(); receipts.length = 0;
+    closed = true; cursors.clear(); evidence.clear(); sourceManifests.clear(); supports.clear(); receipts.length = 0;
     try { prepared.dispose(); } catch { /* No retry or native exception disclosure. */ }
   }
-  function current() { input.current(); if (closed || activeSignal?.aborted) return refuse(); }
+  function current() { input.current(); if (executing) input.admit?.(); if (closed || activeSignal?.aborted) return refuse(); }
+  function admit() { current(); input.admit?.(); }
   async function renew() {
     current(); await prepared.renew(); current();
     if (!same(maintenanceDisclosureRequest(prepared.candidate, scope, worker), initial)) return refuse();
@@ -67,6 +72,7 @@ async function prepareReadTool(input: ReadToolInput) {
     const host: PolicyHost = {
       apiVersion: 3, installedMaintenanceDisclosureVersion: input.host.installedMaintenanceDisclosureVersion,
       installedMaintenanceToolDeliveryVersion: input.host.installedMaintenanceToolDeliveryVersion,
+      installedMaintenanceSearchDeliveryVersion: input.host.installedMaintenanceSearchDeliveryVersion,
       resolvePolicyContext(s) { current(); return input.host.resolvePolicyContext(s); },
       authorizeAccess(binding) { current(); return same(binding.request, request) && same(binding.context.scope, bound)
         ? input.host.authorizeAccess(binding) : { status: "denied" }; },
@@ -86,7 +92,7 @@ async function prepareReadTool(input: ReadToolInput) {
   }
   function request(receipt: Receipt, part: "owner" | "source", selected: string | null = null): InstalledMaintenanceToolDeliveryRequest {
     const items = receipt.keys.map(k => evidence.get(k) ?? refuse());
-    const delivery: Delivery = immutable({ version: 1, initial, invocationId, callId: receipt.callId, projectedCallId: responsesToolId(receipt.callId), tool: "read_memory",
+    const delivery: Delivery = immutable({ version: 1, initial, invocationId, callId: receipt.callId, projectedCallId: responsesToolId(receipt.callId), tool: receipt.tool,
       argumentsDigest: receipt.argumentsDigest, outputBytes: receipt.outputBytes, outputDigest: receipt.outputDigest,
       evidence: items, evidenceDigest: deliveryHash("evidence", items), part, selected });
     const manifest: InputManifest = part === "source" ? sourceManifests.get(selected!) ?? refuse() : immutable([{ kind: "read", id: "om-installed-maintenance-tool-delivery-v1", scope,
@@ -103,7 +109,7 @@ async function prepareReadTool(input: ReadToolInput) {
     return guard(scope, request(receipt, "owner"), () => source(0));
   }
   function remember(e: MaintenanceDeliveryEvidence, manifest?: InputManifest) {
-    const prior = [...evidence.values()].find(p => p.kind === e.kind && (p.kind === "owner_record" && e.kind === "owner_record" ? p.id === e.id
+    const prior = [...evidence.values()].find(p => p.kind === e.kind && ("id" in p && "id" in e ? p.id === e.id
       : p.kind === "terminal_source" && e.kind === "terminal_source" && p.sourceId === e.sourceId && same(p.scope, e.scope) && p.originDigest === e.originDigest && p.manifestDigest === e.manifestDigest));
     if (prior && !same(prior, e)) return refuse();
     evidence.set(e.key, immutable(e));
@@ -153,13 +159,37 @@ async function prepareReadTool(input: ReadToolInput) {
     dispose: close,
     /** Clean-terminal renewal is content-free and does not claim consumption. */
     async renew() { try { await guard(scope, initial, async () => undefined); for (const receipt of receipts) await authorize(receipt, async () => undefined); current(); } catch { close(); return refuse(); } },
+    fullReads() { current(); return Object.freeze([...supports.values()]); },
+    async feedback(callId: string, name: string, result: unknown) {
+      try { admit(); await guard(scope, initial, async()=>undefined); for(const receipt of receipts) await authorize(receipt,async()=>undefined);
+        admit(); const encoded=JSON.stringify(result); ledger.deliver(callId,name,encoded); admit();
+        return immutable({content:[{type:"text" as const,text:encoded}],details:result});
+      } catch { close(); return refuse(); }
+    },
+    async executeSearch(callId: string, value: unknown, signal?: AbortSignal) {
+      try {
+        admit(); if(executing || signal?.aborted || input.host.installedMaintenanceSearchDeliveryVersion!==1 || !input.search) return refuse();
+        executing=true; activeSignal=signal;
+        const descriptor=prepared.candidate.tools.find(t=>t.name==="search_memory") ?? refuse();
+        const args=immutable(prepareStageArguments(descriptor.inputSchema,value)); ledger.claim(callId,"search_memory",args);
+        await renew(); for(const prior of receipts)await authorize(prior,async()=>undefined); admit(); const product=await input.search.search(args); admit();
+        const checked=checkedSearchResult(product,identity,Math.min((args.limit as number|undefined)??8,prepared.searchLimits.maxResults,8));
+        if(!ledger.fits(checked.encoded))return refuse();
+        for(const e of checked.evidence)remember(e);
+        const receipt:Receipt=immutable({tool:"search_memory",callId,argumentsDigest:deliveryHash("arguments",args),outputBytes:Buffer.byteLength(checked.encoded),outputDigest:inputHash(checked.encoded),keys:[...evidence.keys()]});
+        capacity(receipt);
+        const result=await authorize(receipt,async()=>{await renew();admit();ledger.deliver(callId,"search_memory",checked.encoded);
+          return immutable({content:[{type:"text" as const,text:checked.encoded}],details:{status:"delivered" as const}});});
+        admit(); receipts.push(receipt);capacity();return result;
+      } catch {close();return refuse();} finally {executing=false;activeSignal=undefined;}
+    },
     receipt() { current(); return immutable({ version: 1, meaning: "authorized-return-not-provider-consumption", invocationId, candidateDigest: initial.disclosure.candidateDigest,
       evidence: [...evidence.values()], deliveries: receipts.map(r => ({ ...r, keys: [...r.keys] })) }); },
     async execute(callId: string, value: unknown, signal?: AbortSignal) {
       try {
-        current(); if (executing || signal?.aborted || input.host.installedMaintenanceToolDeliveryVersion !== 1) return refuse(); executing = true; activeSignal = signal;
+        admit(); if (executing || signal?.aborted || input.host.installedMaintenanceToolDeliveryVersion !== 1) return refuse(); executing = true; activeSignal = signal;
         const args = immutable(prepareStageArguments(descriptor.inputSchema, value));
-        ledger.claim(callId, "read_memory", args); await renew(); current();
+        ledger.claim(callId, "read_memory", args); await renew(); for(const prior of receipts)await authorize(prior,async()=>undefined); current();
         const roots = immutable([...(args.ids as string[])]), nextCursor = randomUUID();
         let traversal: Traversal | undefined, invalid: string | undefined;
         if (args.cursor !== undefined) {
@@ -207,15 +237,16 @@ async function prepareReadTool(input: ReadToolInput) {
           remember(fact(node, shown), node.kind === "terminal" ? node.integrityManifest : undefined);
           if (node.kind === "memory" && node.header.kind === initial.disclosure.recordKind && !registered.has(node.header.id)) full.push({ membership: node.membership, body: { header: node.header, record: node.record } });
         }
-        const receipt: Receipt = immutable({ callId, argumentsDigest: deliveryHash("arguments", args), outputBytes: Buffer.byteLength(encoded), outputDigest: inputHash(encoded), keys: [...evidence.keys()] });
+        if(Buffer.byteLength(JSON.stringify([...supports.values(),...full]))>8*1024*1024)return refuse();
+        const receipt: Receipt = immutable({ tool: "read_memory", callId, argumentsDigest: deliveryHash("arguments", args), outputBytes: Buffer.byteLength(encoded), outputDigest: inputHash(encoded), keys: [...evidence.keys()] });
         capacity(receipt);
         const result = await authorize(receipt, async () => {
-          await renew(); current(); ledger.deliver(callId, "read_memory", encoded);
+          await renew(); admit(); ledger.deliver(callId, "read_memory", encoded);
           if (full.length) { current(); const registered = await prepared.candidate.recorder.registerFullReads(full); current(); if (registered.status !== "ok") return refuse(); }
           await renew(); current();
           return immutable({ content: [{ type: "text" as const, text: encoded }], details: { status: "delivered" as const } });
         });
-        current(); for (const read of full) registered.add(read.body.header.id); receipts.push(receipt); capacity();
+        admit(); for (const read of full) { registered.add(read.body.header.id); supports.set(read.body.header.id,read); } receipts.push(receipt); capacity();
         return result;
       } catch { close(); return refuse(); }
       finally { executing = false; activeSignal = undefined; }

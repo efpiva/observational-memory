@@ -20,6 +20,7 @@ export const standalonePolicyFactory: PolicyFactory = Object.freeze({
       installedReflectorDisclosureVersion: 1 as const,
       installedMaintenanceDisclosureVersion: 1 as const,
       installedMaintenanceToolDeliveryVersion: 1 as const,
+      installedMaintenanceSearchDeliveryVersion: 1 as const,
       authorizeAccess({ context, request }) {
         if (request.action === "installed_maintenance_tool_delivery") {
           try {
