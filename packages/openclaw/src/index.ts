@@ -100,8 +100,12 @@ export function registerCapturePlugin(apiValue: unknown, dependencies: Registrat
     maintenance: createMaintenancePass({ binding, workers, config: parsed.config, diagnostic, telemetry }), diagnostic });
   const drive = dependencies.createDrive
     ? dependencies.createDrive(Object.freeze({ binding, workers, defaultDrive, diagnostic, telemetry })) : defaultDrive;
+  const historicalObserverPreparation = Object.freeze({ inspectJson: binding.inspectJson.bind(binding),
+    prepareSourceFields: binding.prepareSourceFields.bind(binding), planHistoricalFragments: binding.planHistoricalFragments.bind(binding),
+    renderHistoricalFragment: binding.renderHistoricalFragment.bind(binding) });
   const memory = new MemoryService({ host, config: parsed.config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore, loadMemoryView: async () => binding,
+    loadHistoricalObserverPreparation: async () => historicalObserverPreparation,
     createWorkCoordinator: binding.createWorkCoordinator.bind(binding), drive, diagnostic, telemetry });
   const recall = createActorRecall({ host, config: parsed.config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore });

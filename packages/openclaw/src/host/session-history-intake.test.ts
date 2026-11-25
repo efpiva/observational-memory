@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import type { RuntimeResult, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
-import { actualStore, captureFixture, gate, target } from "./capture-test-fixture.ts";
+import { actualStore, addonPath, captureFixture, gate, target } from "./capture-test-fixture.ts";
+import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import { createSessionAccess } from "./session-access.ts";
 import type { SessionAccess, SessionAccessOptions } from "./session-access.ts";
 import type { HistoryIntakeSdk } from "./history-intake.ts";
@@ -26,7 +27,8 @@ async function fixture(enabled = true, count = 20) {
   async function attach(runtime = store, overrides: Partial<SessionAccessOptions> = {}) {
     const result = await createSessionAccess({ agentId: "main", sessionKey: "agent:main:main", sessionId: "old" }, {
       host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => runtime,
-      loadHistoryIntakeModule: async specifier => { assert.equal(specifier, "openclaw/plugin-sdk/session-store-runtime"); state.loads++; return sdk; }, ...overrides,
+      loadHistoryIntakeModule: async specifier => { assert.equal(specifier, "openclaw/plugin-sdk/session-store-runtime"); state.loads++; return sdk; },
+      loadHistoricalObserverPreparation: async () => loadNativeBinding(addonPath), ...overrides,
     });
     if (result.status !== "attached") assert.fail();
     const access = result.binding, scopes = await access.discoverScopes();
@@ -34,6 +36,133 @@ async function fixture(enabled = true, count = 20) {
   }
   return { f, store, state, sdk, events, attach };
 }
+
+test("installed access prepares the stored cutoff/current soft target, resumes a confirmed whole checkpoint without native reload, and ends read-only", async () => {
+  const x = await fixture(true, 4); let access: SessionAccess | undefined;
+  try {
+    const initial = await x.attach(); access = initial.access;
+    assert.deepEqual(await access.prepareHistoricalObserver!(initial.scope), { kind: "no_binding" });
+    assert.throws(() => access!.prepareHistoricalObserver!({ ...initial.scope, sessionId: "foreign" }));
+    assert.throws(() => access!.prepareHistoricalObserver!({ ...initial.scope, nativeGeneration: "unissued" }));
+    const owned = { databasePath: access.identity.databasePath, scope: initial.scope,
+      expected: ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: initial.scope })) };
+    const boundary = ok(await x.store.readBackfillBoundary(owned)); assert.ok(boundary); assert.ok(boundary.setup.lookbackCutoffMs);
+    x.events[0].timestamp = Number(boundary.setup.lookbackCutoffMs) - 1;
+    Object.assign(x.events[1], { type: "compaction", summary: "invented generated", firstKeptEntryId: "old-0", tokensBefore: 12 });
+    delete (x.events[1] as { message?: unknown }).message;
+    // Unknown time is retained. The immutable setup cutoff must not be recomputed.
+    for (const event of x.events.slice(2, 4)) delete (event as { timestamp?: number }).timestamp;
+    const sealed = await access.intakeHistory!(initial.scope); assert.equal(sealed.status, "sealed"); if (sealed.status !== "sealed") assert.fail();
+    await access.dispose();
+    Object.assign(x.f.cfg.plugins.entries["observational-memory"].config, { observer: { batchMaxTokens: 1 }, backfill: { enabled: true, lookbackDays: 1 } });
+    const parsed = parseOmConfig(x.f.cfg.plugins.entries["observational-memory"].config); if (parsed.status !== "enabled") assert.fail();
+    let hydrated = 0;
+    const runtime: RuntimeStore = { ...x.store, async readHistoricalEntriesBound(r) {
+      hydrated += r.headers.length; assert.equal(r.headers.length, 4); return x.store.readHistoricalEntriesBound(r);
+    }, read: async () => assert.fail("accepted bodies are not preparation metadata"), acquire: async () => assert.fail("no acquisition"),
+    prepareHistoricalObserver: async () => assert.fail("no broad body preparation"), readSealedHistoricalEntries: async () => assert.fail("metadata first") };
+    const reopened = await x.attach(runtime, { config: parsed.config, loadHistoryIntakeModule: async () => assert.fail("no native transcript reload") }); access = reopened.access;
+    const before = await readFile(access.identity.databasePath), unit = await access.prepareHistoricalObserver!(reopened.scope);
+    assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
+    assert.equal(unit.input.startOrdinal, "0"); assert.equal(unit.input.endOrdinal, "3"); assert.equal(unit.input.entries.length, 3);
+    assert.deepEqual(unit.dispositions, [{ ordinal: "0", disposition: { kind: "excluded", reason: "before_lookback" } },
+      { ordinal: "1", disposition: { kind: "excluded", reason: "generated_summary" } }, { ordinal: "2", disposition: { kind: "examined" } }]);
+    assert.equal(unit.sources.length, 1); assert.deepEqual(unit.sources[0].source, unit.input.entries[2].source);
+    assert.equal(unit.sources[0].fields.capturedJson, unit.input.entries[2].rawJson); assert.equal(unit.sources[0].scope.nativeGeneration, undefined);
+    assert.equal(hydrated, 4, "authorize/hydrate the actual page, return only the selected unit");
+    assert.deepEqual(await readFile(access.identity.databasePath), before);
+    // Synthetic clean-empty checkpoint, not a model or publication grant.
+    const historicalOwned = { databasePath: access.identity.databasePath, scope: sealed.metadata.descriptor.scope, expected: owned.expected };
+    ok(await x.store.commitInstalledHistoricalObserver({ ...historicalOwned, batchId: "synthetic-whole", input: unit.input, dispositions: unit.dispositions, records: [] }));
+    await access.dispose();
+    const next = await x.attach(x.store, { config: parsed.config }); access = next.access;
+    const checkpoint = await readFile(access.identity.databasePath), tail = await access.prepareHistoricalObserver!(next.scope);
+    assert.equal(tail.kind, "whole"); if (tail.kind !== "whole") assert.fail();
+    assert.equal(tail.input.startOrdinal, "3"); assert.equal(tail.input.expectedStageRevision, "1"); assert.equal(tail.input.endOrdinal, "4");
+    assert.deepEqual(await readFile(access.identity.databasePath), checkpoint);
+    ok(await x.store.commitInstalledHistoricalObserver({ ...historicalOwned, batchId: "synthetic-tail", input: tail.input, dispositions: tail.dispositions, records: [] }));
+    const end = await readFile(access.identity.databasePath);
+    assert.deepEqual(await access.prepareHistoricalObserver!(next.scope), { kind: "end" });
+    assert.deepEqual(await readFile(access.identity.databasePath), end); assert.equal(x.state.reads, 1);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("installed access resumes an actual synthetic fragment checkpoint using one header and the saved plan", async () => {
+  const x = await fixture(true, 1); let access: SessionAccess | undefined;
+  try {
+    delete (x.events[0] as { timestamp?: number }).timestamp; x.events[0].message.content = "雪".repeat(50000);
+    const first = await x.attach(); access = first.access;
+    await access.intakeHistory!(first.scope);
+    const unit = await access.prepareHistoricalObserver!(first.scope); assert.equal(unit.kind, "fragment"); if (unit.kind !== "fragment") assert.fail();
+    const expected = ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: first.scope }));
+    ok(await x.store.commitInstalledHistoricalObserverFragment({ databasePath: access.identity.databasePath, scope: unit.input.descriptor.scope,
+      expected, batchId: "synthetic-fragment", input: unit.input, records: [] }));
+    await access.dispose();
+    let headers = 0, plans = 0;
+    const runtime: RuntimeStore = { ...x.store, async readHistoricalSourceHeaders(r) { headers++; assert.equal(r.limit, 1); assert.equal(r.startOrdinal, "0"); return x.store.readHistoricalSourceHeaders(r); },
+      async readHistoricalFragmentPlan(r) { plans++; assert.equal(r.ordinal, "0"); return x.store.readHistoricalFragmentPlan(r); } };
+    const next = await x.attach(runtime); access = next.access;
+    const before = await readFile(access.identity.databasePath), resumed = await access.prepareHistoricalObserver!(next.scope);
+    assert.equal(resumed.kind, "fragment"); if (resumed.kind !== "fragment") assert.fail();
+    assert.equal(resumed.input.fragmentIndex, "1"); assert.equal(resumed.input.expectedStageRevision, "1");
+    assert.deepEqual(resumed.input.plan, unit.input.plan); assert.deepEqual(resumed.input.entry, unit.input.entry);
+    assert.equal(headers, 1); assert.equal(plans, 1); assert.equal(x.state.reads, 1);
+    assert.deepEqual(await readFile(access.identity.databasePath), before);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("installed metadata-to-body replacement fences identity, owner/window, progress and configuration before hydration", async () => {
+  for (const reason of ["identity", "window", "progress", "config", "descriptor", "header"] as const) {
+    const x = await fixture(true, 1); let access: SessionAccess | undefined;
+    try {
+      delete (x.events[0] as { timestamp?: number }).timestamp;
+      const first = await x.attach(); access = first.access; await access.intakeHistory!(first.scope);
+      const unit = await access.prepareHistoricalObserver!(first.scope); assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
+      const expected = ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: first.scope }));
+      await access.dispose(); let bodies = 0;
+      const runtime: RuntimeStore = { ...x.store, async readHistoricalSourceHeaders(r) {
+        const reply = await x.store.readHistoricalSourceHeaders(r);
+        if (reason === "identity") x.f.setSession("replacement");
+        if (reason === "window") assert.equal((await x.store.resetLocator({ databasePath: r.databasePath, locator: access!.locator })).status, "ok");
+        if (reason === "progress") ok(await x.store.commitInstalledHistoricalObserver({ databasePath: r.databasePath, scope: r.scope, expected,
+          batchId: "concurrent-synthetic", input: unit.input, dispositions: unit.dispositions, records: [] }));
+        if (reason === "config") x.f.cfg.plugins.entries["observational-memory"].config.observer = { batchMaxTokens: 1 };
+        if (reason === "descriptor" && reply.status === "ok") return { ...reply, result: { ...reply.result, descriptor: { ...r.descriptor, importId: "foreign" } } };
+        if (reason === "header" && reply.status === "ok") return { ...reply, result: { ...reply.result, headers: reply.result.headers.map(h => ({ ...h, native: { ...h.native, entryId: "replaced" } })) } };
+        return reply;
+      }, async readHistoricalEntriesBound(r) { bodies++; assert.equal(reason, "header", "replacement must fence before issuing body read"); return x.store.readHistoricalEntriesBound(r); } };
+      const next = await x.attach(runtime); access = next.access;
+      await assert.rejects(access.prepareHistoricalObserver!(next.scope), /^Error: OM_/);
+      assert.equal(bodies, reason === "header" ? 1 : 0);
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("installed preparation joins issued reads on closure and withholds results after final pure preparation checks", async () => {
+  for (const phase of ["headers", "body", "pure", "pure_config", "pure_identity"] as const) {
+    const x = await fixture(true, 1), entered = gate(), release = gate(); let access: SessionAccess | undefined;
+    try {
+      delete (x.events[0] as { timestamp?: number }).timestamp;
+      const first = await x.attach(); access = first.access; await access.intakeHistory!(first.scope); await access.dispose();
+      const runtime: RuntimeStore = { ...x.store, async readHistoricalSourceHeaders(r) { const result = await x.store.readHistoricalSourceHeaders(r);
+        if (phase === "headers") { entered.release(); await release.promise; } return result; },
+      async readHistoricalEntriesBound(r) { const result = await x.store.readHistoricalEntriesBound(r);
+        if (phase === "body") { entered.release(); await release.promise; } return result; } };
+      const native = loadNativeBinding(addonPath);
+      const next = await x.attach(runtime, { loadHistoricalObserverPreparation: async () => ({ ...native, async prepareSourceFields(r) {
+        const result = await native.prepareSourceFields(r); if (phase === "pure" || phase === "pure_config" || phase === "pure_identity") { entered.release(); await release.promise; } return result;
+      } }) }); access = next.access;
+      const before = await readFile(access.identity.databasePath), pending = access.prepareHistoricalObserver!(next.scope), rejected = assert.rejects(pending);
+      await entered.promise; let settled = false;
+      if (phase === "pure_config") x.f.cfg.plugins.entries["observational-memory"].config.observer = { batchMaxTokens: 1 };
+      if (phase === "pure_identity") x.f.setSession("replacement");
+      const disposed = phase === "pure_config" || phase === "pure_identity" ? undefined : access.dispose().then(() => { settled = true; });
+      await Promise.resolve(); assert.equal(settled, false);
+      release.release(); await rejected; await disposed; assert.equal(settled, disposed !== undefined);
+      assert.deepEqual(await readFile(access.identity.databasePath), before); assert.equal(x.state.reads, 1);
+    } finally { release.release(); await access?.dispose(); await x.f.clean(); }
+  }
+});
 
 test("intake operation fan-out is bounded for one versus two append chunks", async t => {
   const measurements: { host: number; calls: Record<string, number> }[] = [];
@@ -84,6 +213,10 @@ test("accepted commit -> fresh background access seals only pre-activation histo
     const result = await access.intakeHistory!(later.scope); assert.equal(result.status, "sealed"); if (result.status !== "sealed") assert.fail();
     assert.equal(result.metadata.storedEventCount, "20"); assert.equal(result.metadata.descriptor.scope.nativeGeneration, null);
     assert.equal(x.state.reads, 1); assert.equal(x.state.loads, 1);
+    const excluded = await access.prepareHistoricalObserver!(later.scope);
+    assert.equal(excluded.kind, "exclusions_only"); if (excluded.kind !== "exclusions_only") assert.fail();
+    assert.equal(excluded.input.endOrdinal, "16"); assert.deepEqual(excluded.sources, []);
+    assert.ok(excluded.dispositions.every(d => d.disposition.kind === "excluded" && d.disposition.reason === "before_lookback"));
     const entries = ok(await x.store.readSealedHistoricalEntries({ databasePath: access.identity.databasePath, scope: result.metadata.descriptor.scope,
       descriptor: result.metadata.descriptor, startOrdinal: "0", limit: 16, maxBytes: 1024 * 1024 }));
     const tail = ok(await x.store.readSealedHistoricalEntries({ databasePath: access.identity.databasePath, scope: result.metadata.descriptor.scope,
@@ -119,6 +252,7 @@ test("background intake reconciles actual interrupted partial append after a val
     x.f.cfg.plugins.entries["observational-memory"].config.backfill.lookbackDays = 1;
     const parsed = parseOmConfig(x.f.cfg.plugins.entries["observational-memory"].config); if (parsed.status !== "enabled") assert.fail();
     const reopened = await x.attach(actualStore(), { config: parsed.config }); access = reopened.access;
+    assert.deepEqual(await access.prepareHistoricalObserver!(reopened.scope), { kind: "not_sealed" });
     const result = await access.intakeHistory!(reopened.scope); assert.equal(result.status, "sealed");
     if (result.status !== "sealed") assert.fail(); assert.equal(result.metadata.storedEventCount, "20"); assert.equal(x.state.reads, 2);
     const saved = ok(await x.store.readBackfillImport({ ...scoped, expected: owner })); assert.ok(saved);
@@ -188,7 +322,7 @@ test("enabling after a live-only capture returns no boundary, without inventing 
 
 test("off and foreground have no intake capability; stale identity, reset window and invalid provenance cannot read", async () => {
   const off = await fixture(false); let access: SessionAccess | undefined;
-  try { const bound = await off.attach(); access = bound.access; assert.equal(access.intakeHistory, undefined); assert.equal(off.state.reads, 0); }
+  try { const bound = await off.attach(); access = bound.access; assert.equal(access.intakeHistory, undefined); assert.equal(access.prepareHistoricalObserver, undefined); assert.equal(off.state.reads, 0); }
   finally { await access?.dispose(); await off.f.clean(); }
   for (const mode of ["actor", "projection", "identity", "reset", "retired", "boundary", "capture"] as const) {
     const x = await fixture(); access = undefined;
@@ -203,7 +337,7 @@ test("off and foreground have no intake capability; stale identity, reset window
         return reply;
       } };
       const bound = await x.attach(forged, mode === "actor" ? { assertActorInvocationCurrent() {} } : mode === "projection" ? { assertProjectionInvocationCurrent() {} } : {}); access = bound.access;
-      if (mode === "actor" || mode === "projection") assert.equal(access.intakeHistory, undefined);
+      if (mode === "actor" || mode === "projection") { assert.equal(access.intakeHistory, undefined); assert.equal(access.prepareHistoricalObserver, undefined); }
       else {
         if (mode === "identity") x.f.setSession("replacement");
         if (mode === "reset") assert.equal((await x.store.resetLocator({ databasePath: access.identity.databasePath, locator: access.locator })).status, "ok");

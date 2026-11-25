@@ -1,10 +1,7 @@
-import { createHash } from "node:crypto";
 import { scopeKeys } from "@efpiva/observational-memory/admission-wire";
-import type { GuardRequest, InputManifest, PolicyContext, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
 import { backfillBoundary, captureRuntimeRequest, memoryOwnerBinding, validateRuntimeReply } from "@efpiva/observational-memory/runtime-store-wire";
 import type { BackfillImportBinding, CaptureRead, NativeSessionLocator, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
-import { createPolicyBoundary } from "../policy/boundary.ts";
-import { PLUGIN_ID } from "./capture-data.ts";
+import { assertInstalledHistorySetup, createSessionHistoryPolicy, historyHash as hash } from "./session-history-policy.ts";
 import { HISTORY_INTAKE_LIMITS, ownHistoryCapturedTurn } from "./history-correspondence.ts";
 import { createInitialHistorySnapshotAcquisition, historyAcquisitionBinding } from "./history-intake.ts";
 import type { HistoryIntakeModuleLoader, NativeHistoryContainerBinding } from "./history-intake.ts";
@@ -15,7 +12,6 @@ import type { Placement, StorageIdentity } from "./storage-identity.ts";
 export type SessionHistoryIntakeResult = ConfirmedHistoricalIntake | { readonly status: "no_boundary" };
 const refuse = (): never => { throw Error("OM_HISTORY_INTAKE_UNAVAILABLE"); };
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
-const hash = (domain: string, value: unknown): string => createHash("sha256").update(`${domain}\0`).update(JSON.stringify(value)).digest("hex");
 
 /** Private composition only. No caller-selected path, descriptor, body or policy.
  * The attachment supervises this entire promise, including uncancellable native reads.
@@ -34,49 +30,13 @@ export async function intakeSessionHistory(input: SessionHistoryIntakeInput): Pr
 async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryIntakeResult> {
   const { scope, identity, store } = input;
   const databasePath = identity.databasePath, scoped = Object.freeze({ databasePath, scope });
-  const policyScope: PolicyScope = Object.freeze({ ...scope, nativeGeneration: scope.nativeGeneration ?? undefined });
-  const context: PolicyContext = Object.freeze({ scope: policyScope, policyRevision: input.revision,
-    classificationMode: "not_configured", trustedCaller: PLUGIN_ID });
+  const { guard, metadata } = createSessionHistoryPolicy(input);
   // Capture the configured logical spelling and physical association, then renew
   // them before every protected call. No physical-path substitution for the reader.
   const placement = await input.current(); input.live();
   async function current() {
     const now = await input.current(); input.live();
     if (!same(now, placement)) return refuse();
-  }
-  function manifest(domain: string, metadata: unknown): InputManifest {
-    return Object.freeze([Object.freeze({ kind: "read" as const, id: domain, scope: policyScope,
-      contentDigest: hash(domain, metadata), classification: Object.freeze({ kind: "not_configured" as const }) })]);
-  }
-  async function guard<T>(request: GuardRequest, effect: () => Promise<T>): Promise<T> {
-    input.live();
-    const host: PolicyHost = {
-      apiVersion: 3,
-      // These are invocation-local policy/context checks, not independent
-      // storage operations. Fresh host/durable proofs bracket the protected
-      // callback below; re-entering them here multiplies every metadata read.
-      resolvePolicyContext() { input.live(); return context; },
-      authorizeAccess(binding) {
-        input.live();
-        return { status: same(binding.context, context) && same(binding.request, request) ? "allowed" : "denied" };
-      },
-      attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }),
-      subscribeInvalidation(_scope, invalidate) { return input.subscribe(invalidate); },
-    };
-    const made = createPolicyBoundary(policyScope, host);
-    if (made.status !== "allowed") return refuse();
-    try {
-      const result = await made.value.guard(request, async () => {
-        input.live(); // Synchronous configuration/cancellation fence at issue.
-        return effect();
-      });
-      input.live();
-      if (result.status !== "allowed") return refuse();
-      return result.value;
-    } finally { made.value.dispose(); }
-  }
-  function metadata<T>(domain: string, args: unknown, effect: () => Promise<T>, action: "record_access" | "source_access" | "commit" = "record_access"): Promise<T> {
-    return guard({ action, manifest: manifest(domain, args) }, effect);
   }
   // RuntimeStore already validates native replies. Revalidate request correspondence
   // here as well, including metadata on the archived capture-generation handle.
@@ -100,9 +60,7 @@ async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryI
   const boundary = backfillBoundary(saved, scope, owner);
   // Saved configId is immutable provenance, not today's permission or a reason
   // to recompute lookback. current() independently verifies the current config.
-  if (boundary.setup.setupId !== "om-openclaw-initial-backfill-v1" || boundary.setup.profileId !== "openclaw-2026.11.5"
-    || !/^[a-f0-9]{64}$/.test(boundary.setup.configId) || boundary.setup.sourceFormat !== "openclaw-2026.11.5/retained-events-v1"
-    || boundary.target.owner.engineId !== PLUGIN_ID || boundary.target.owner.pluginId !== PLUGIN_ID) return refuse();
+  assertInstalledHistorySetup(boundary);
   // Reopen the saved first activation, not whichever generation was dispatched.
   const capturedScope = boundary.captureScope, capturedArgs = Object.freeze({ databasePath, scope: capturedScope });
   let historicalScope: Readonly<RuntimeScope> | undefined;
