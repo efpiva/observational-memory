@@ -52,6 +52,8 @@ import type { SessionHistoricalObserverResult } from "./session-history-observer
 import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
 import { prepareSessionOwnerOrientation } from "./session-owner-orientation.ts";
 import type { ProtectedOwnerOrientation } from "./session-owner-orientation.ts";
+import { readSessionOwnerPressure } from "./session-owner-pressure.ts";
+import type { OwnerMemoryPressure } from "./session-owner-pressure.ts";
 import { prepareSessionAcceptedDelivery } from "./session-accepted-delivery.ts";
 import { prepareSessionOwnerReflector } from "./session-owner-reflector.ts";
 import type { ProtectedOwnerReflector } from "./session-owner-reflector.ts";
@@ -118,6 +120,8 @@ export interface SessionAccess {
   publishInstalledReflector?(scope: RuntimeScope): Promise<InstalledReflectorPublicationResult>;
   /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
   prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
+  /** Trusted background-only complete owner accounting. No maintenance or disclosure grant. */
+  readOwnerMemoryPressure?(scope: RuntimeScope): Promise<OwnerMemoryPressure>;
   /** Service-only exact accepted source unit. No model, publication or advancement grant. */
   prepareInstalledAcceptedDelivery?(scope: RuntimeScope): ReturnType<typeof prepareSessionAcceptedDelivery>;
   /** Service-only frozen original observations. No model or progress-write grant. */
@@ -136,6 +140,8 @@ export interface SessionAccessOptions {
   loadMemoryView?(): Promise<Pick<NativeBinding, "renderCurrentMemory" | "selectMemoryOrientation">>;
   /** Trusted background pure owner selector. No registration-time I/O. */
   loadOwnerMemorySelection?(): Promise<Pick<NativeBinding, "selectOwnerMemoryOrientation">>;
+  /** Trusted background checked owner renderer. No public registration or foreground surface. */
+  loadOwnerMemoryRendering?(): Promise<Pick<NativeBinding, "renderOwnerCurrentMemory">>;
   /** Trusted foreground public-reader seam. Default imports only the public facade. */
   loadProjectionSdk?(): Promise<ProjectionSdk>;
   /** Trusted background public-reader seam. Never operator/model configuration. */
@@ -951,6 +957,14 @@ export async function createSessionAccess(activation: SessionActivation, options
           const scope = historyScope(value);
           return supervise(() => prepareSessionAcceptedDelivery({ scope, identity, store, revision: env.revision,
             live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemoryRendering ? {
+        readOwnerMemoryPressure(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => readSessionOwnerPressure({ scope, identity, store, revision: env.revision,
+            config: options.config, live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadRendering: options.loadOwnerMemoryRendering! }));
         },
       } : {}),
       ...(!foregroundCurrent && options.loadOwnerMemorySelection ? {

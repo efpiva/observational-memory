@@ -390,7 +390,7 @@ function priorRecord(id: string, text: string, derivation: MemoryRecord["derivat
   return { id, text, derivation, metadata: { sourceTime: { kind: "unknown" }, eventTime: { kind: "unknown" }, importance: "high",
     proposedClassification: classification, admittedClassification: classification, policyRevision: null, explanation: null } };
 }
-async function ownerSeed(x: Awaited<ReturnType<typeof fixture>>, history = false, labeled = false, texts = ["whole prior memory"]) {
+async function ownerSeed(x: Awaited<ReturnType<typeof fixture>>, history = false, labeled = false, texts = ["whole prior memory"], historyText = "whole historical prior") {
   const initial = await x.attach();
   const { access, scope } = initial, scoped = { databasePath: access.identity.databasePath, scope };
   try {
@@ -402,7 +402,7 @@ async function ownerSeed(x: Awaited<ReturnType<typeof fixture>>, history = false
       const unit = await access.prepareHistoricalObserver!(scope); assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
       historicalSources = unit.sources;
       ok(await x.store.commitInstalledHistoricalObserver({ ...owned, scope: unit.input.descriptor.scope, batchId: "seed-history", input: unit.input,
-        dispositions: unit.dispositions, records: [priorRecord("history-prior", "whole historical prior", { kind: "observation", sources: [unit.input.entries[0].source] })] }));
+        dispositions: unit.dispositions, records: [priorRecord("history-prior", historyText, { kind: "observation", sources: [unit.input.entries[0].source] })] }));
       const page = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
       ok(await x.store.commitOwnerReflector({ ...scoped, batchId: "seed-history-reflection", input: page,
         records: [priorRecord("history-reflection", "whole reflection", { kind: "reflection", observationIds: ["history-prior"] })] }));
@@ -633,6 +633,149 @@ test("owner orientation: complete-view cumulative budget stops hydration before 
     assert.ok(bodies > 1 && bodies < 20, `stopped after ${bodies} of 20`); assert.equal(selected, 0);
     assert.deepEqual(await readFile(scoped.databasePath), before);
   } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("owner pressure: complete actual-addon mixed memory exceeds bounded orientation, counts rendering overhead and only strictly exceeds the configured trigger", async () => {
+  const x = await fixture(true, 2, true); let access: SessionAccess | undefined;
+  try {
+    // The accepted batch fills orientation's existing 64 KiB text subset.
+    // Historical observation and reflection stay active but are not selected.
+    const liveTexts = ["a".repeat(32768), "b".repeat(32768)], historicalText = "c".repeat(60000);
+    const owned = await ownerSeed(x, true, false, liveTexts, historicalText);
+    let bodies = 0, snapshots = 0, renders = 0;
+    const runtime: RuntimeStore = { ...x.store,
+      async readOwnerActiveMemorySnapshot(r) { snapshots++; return x.store.readOwnerActiveMemorySnapshot(r); },
+      async readOwnerRecordBound(r) { bodies++; return x.store.readOwnerRecordBound(r); },
+      readSourceBound: async () => assert.fail("no accepted source hydration"),
+      readHistoricalEntriesBound: async () => assert.fail("no historical hydration"),
+      read: async () => assert.fail("no raw source hydration"),
+      prepareOwnerReflector: async () => assert.fail("no maintenance/stage dispatch"),
+      prepareInstalledObserver: async () => assert.fail("no stage dispatch"),
+    };
+    const a = await x.attach(runtime, { loadOwnerMemorySelection: async () => orientationNative,
+      loadOwnerMemoryRendering: async () => ({ async renderOwnerCurrentMemory(input) {
+        renders++; assert.equal(input.bodies.length, 4); assert.equal(input.snapshot.active.length, 4);
+        assert.deepEqual(new Set(input.snapshot.active.map(v => v.bounds.end.segment)), new Set(["history", "accepted"]));
+        assert.deepEqual(new Set(input.bodies.map(v => v.header.kind)), new Set(["observation", "reflection"]));
+        return orientationNative.renderOwnerCurrentMemory(input);
+      } }) }); access = a.access;
+    const before = await readFile(owned.databasePath), prior = await access.prepareOwnerOrientation!(a.scope);
+    assert.deepEqual(prior.selected.map(v => v.id), ["live-prior-0", "live-prior-1"]);
+    bodies = 0; snapshots = 0;
+    const measured = await access.readOwnerMemoryPressure!(a.scope);
+    assert.equal(snapshots, 1); assert.equal(bodies, 4); assert.equal(renders, 1);
+    assert.equal(measured.recordCount, 4); assert.deepEqual(measured.identity, prior.identity);
+    const textBytes = Buffer.byteLength(liveTexts.join("") + historicalText + "whole reflection");
+    assert.ok(measured.emittedBytes > textBytes, "renderer overhead, not raw text alone");
+    assert.equal(measured.estimatedTokens, Math.ceil(measured.emittedBytes / 4));
+    const orientationTokens = Math.ceil(prior.selected.reduce((n, v) => n + Buffer.byteLength(v.text), 0) / 4);
+    assert.equal(orientationTokens, 16384);
+    assert.ok(measured.estimatedTokens > 30000, "the large omitted historical record contributes to actual full pressure");
+    assert.ok(orientationTokens < measured.estimatedTokens - 1);
+    assert.deepEqual(Object.keys(measured).sort(), ["identity", "recordCount", "emittedBytes", "estimatedTokens", "rendererVersion", "estimatorVersion", "pressureTokens", "targetTokens", "underPressure"].sort());
+    assert.ok(Object.isFrozen(measured)); assert.ok(Object.isFrozen(measured.identity)); assert.ok(Object.isFrozen(measured.identity.owner));
+    assert.equal(measured.rendererVersion, "om-owner-memory-jsonl-v1"); assert.equal(measured.estimatorVersion, "utf8-ceil-div4-v1");
+    assert.throws(() => access!.readOwnerMemoryPressure!({ ...a.scope, nativeGeneration: "foreign" }));
+    assert.throws(() => access!.readOwnerMemoryPressure!({ ...a.scope, lineageId: "undiscovered" }));
+    await access.dispose();
+    for (const delta of [0, -1, 1]) {
+      const pressureTokens = measured.estimatedTokens + delta, targetTokens = 1;
+      x.f.cfg.plugins.entries["observational-memory"].config.memory = { pressureTokens, targetTokens };
+      const parsed = parseOmConfig(x.f.cfg.plugins.entries["observational-memory"].config); if (parsed.status !== "enabled") assert.fail();
+      const next = await x.attach(runtime, { config: parsed.config, loadOwnerMemoryRendering: async () => orientationNative }); access = next.access;
+      bodies = 0; snapshots = 0;
+      const result = await access.readOwnerMemoryPressure!(next.scope);
+      assert.equal(result.estimatedTokens, measured.estimatedTokens); assert.deepEqual(result.identity, measured.identity);
+      assert.equal(result.pressureTokens, pressureTokens); assert.equal(result.targetTokens, targetTokens);
+      assert.equal(result.underPressure, delta < 0); assert.ok(result.estimatedTokens > result.targetTokens);
+      assert.equal(bodies, 4); assert.equal(snapshots, 1);
+      await access.dispose();
+    }
+    assert.deepEqual(await readFile(owned.databasePath), before, "no writes, stage or cursor movement");
+    assert.equal(x.state.reads, 1, "only the synthetic setup fetched historical source");
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("owner pressure: actual-addon empty rendering never triggers, missing binding and foreground have no capability; protected labels refuse before hydration", async () => {
+  const x = await fixture(false, 2, true); let access: SessionAccess | undefined;
+  try {
+    x.f.cfg.plugins.entries["observational-memory"].config.memory = { pressureTokens: 1, targetTokens: 1 };
+    const parsed = parseOmConfig(x.f.cfg.plugins.entries["observational-memory"].config); if (parsed.status !== "enabled") assert.fail();
+    const a = await x.attach(x.store, { config: parsed.config, loadOwnerMemoryRendering: async () => orientationNative }); access = a.access;
+    const before = await readFile(access.identity.databasePath), empty = await access.readOwnerMemoryPressure!(a.scope);
+    assert.equal(empty.recordCount, 0); assert.ok(empty.estimatedTokens > 1, "even empty renderer has overhead"); assert.equal(empty.underPressure, false);
+    assert.deepEqual(await readFile(access.identity.databasePath), before); await access.dispose();
+    // Restore setup settings before using the existing seed fixture.
+    delete x.f.cfg.plugins.entries["observational-memory"].config.memory;
+    await ownerSeed(x, false, true);
+    let bodies = 0, renders = 0;
+    const runtime: RuntimeStore = { ...x.store, async readOwnerRecordBound(r) { bodies++; return x.store.readOwnerRecordBound(r); } };
+    for (const mode of ["absent", "actor", "projection", "service"] as const) {
+      const next = await x.attach(runtime, { ...(mode === "absent" ? {} : { loadOwnerMemoryRendering: async () => ({ async renderOwnerCurrentMemory(input) {
+        renders++; return orientationNative.renderOwnerCurrentMemory(input);
+      } }) }), ...(mode === "actor" ? { assertActorInvocationCurrent() {} } : mode === "projection" ? { assertProjectionInvocationCurrent() {} } : {}) }); access = next.access;
+      const baseline = await readFile(access.identity.databasePath);
+      if (mode === "service") await assert.rejects(access.readOwnerMemoryPressure!(next.scope));
+      else assert.equal(access.readOwnerMemoryPressure, undefined);
+      assert.deepEqual(await readFile(access.identity.databasePath), baseline); await access.dispose();
+    }
+    assert.equal(bodies, 0); assert.equal(renders, 0); assert.equal(x.state.reads, 0);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("owner pressure: missing, malformed, incomplete or native-refused views never become below-pressure results", async () => {
+  const x = await fixture(false, 2, true); let access: SessionAccess | undefined;
+  try {
+    const owned = await ownerSeed(x, false, false, ["first", "second"]);
+    for (const mode of ["missing", "body", "snapshot", "native", "partial", "identity"] as const) {
+      let renders = 0;
+      const next = await x.attach({ ...x.store,
+        async readOwnerActiveMemorySnapshot(r) {
+          const reply = await x.store.readOwnerActiveMemorySnapshot(r);
+          return mode === "snapshot" && reply.status === "ok" ? { ...reply, result: { ...reply.result, window: "2" } } : reply;
+        },
+        async readOwnerRecordBound(r) {
+          const reply = await x.store.readOwnerRecordBound(r);
+          if (reply.status !== "ok") return reply;
+          if (mode === "missing") return { ...reply, result: null };
+          if (mode === "body" && reply.result) return { ...reply, result: { ...reply.result, record: { ...reply.result.record, text: "corrupt" } } };
+          return reply;
+        },
+      }, { loadOwnerMemoryRendering: async () => ({ async renderOwnerCurrentMemory(input) {
+        renders++;
+        if (mode === "native") return { wireVersion: 1, status: "error", code: "CANNOT_FIT" };
+        if (mode === "partial") return orientationNative.renderOwnerCurrentMemory({ ...input, bodies: input.bodies.slice(1) });
+        const rendered = await orientationNative.renderOwnerCurrentMemory(input);
+        if (mode === "identity" && rendered.status === "owner_rendered") return { ...rendered, result: { ...rendered.result, identity: { ...rendered.result.identity, cut: "0" } } };
+        return rendered;
+      } }) }); access = next.access;
+      const before = await readFile(owned.databasePath);
+      await assert.rejects(access.readOwnerMemoryPressure!(next.scope));
+      assert.equal(renders, ["native", "partial", "identity"].includes(mode) ? 1 : 0);
+      assert.deepEqual(await readFile(owned.databasePath), before); await access.dispose();
+    }
+    assert.equal(x.state.reads, 0);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("owner pressure: renews authority after rendering and disposal joins the issued operation", async () => {
+  for (const mode of ["close", "reset", "identity", "config"] as const) {
+    const x = await fixture(false, 2, true); let access: SessionAccess | undefined;
+    try {
+      const owned = await ownerSeed(x), entered = gate(), release = gate();
+      const next = await x.attach(x.store, { loadOwnerMemoryRendering: async () => ({ async renderOwnerCurrentMemory(input) {
+        const result = await orientationNative.renderOwnerCurrentMemory(input); entered.release(); await release.promise; return result;
+      } }) }); access = next.access;
+      const pending = access.readOwnerMemoryPressure!(next.scope), rejected = assert.rejects(pending);
+      await entered.promise;
+      let disposed: Promise<void> | undefined, joined = false;
+      if (mode === "close") { disposed = access.dispose().then(() => { joined = true; }); await Promise.resolve(); assert.equal(joined, false); }
+      if (mode === "reset") assert.equal((await x.store.resetLocator({ databasePath: owned.databasePath, locator: access.locator })).status, "ok");
+      if (mode === "identity") x.f.setSession("replacement");
+      if (mode === "config") x.f.cfg.plugins.entries["observational-memory"].config.memory = { pressureTokens: 1, targetTokens: 1 };
+      release.release(); await rejected; await disposed;
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
 });
 
 const executionLoaders = {
