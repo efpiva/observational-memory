@@ -1,31 +1,36 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createMaintenanceInputLedger, MAINTENANCE_INPUT_LIMITS } from "./maintenance-worker-input.ts";
-import { observePreparedInput, inputHash } from "./worker-input.ts";
+import { candidateManifestHash, correlatePreparedInput, observePreparedInput, inputHash } from "./worker-input.ts";
 import type { PreparedInputReceipt } from "./worker-input.ts";
 import { createResponsesEvidence } from "./responses-evidence.ts";
+import type { OwnerMaintenanceCandidate } from "@efpiva/observational-memory/bridge";
+import { candidate as installedCandidate, preparedFixture } from "./installed-maintenance-test-fixture.ts";
 
-function fixture(budget = 32768,body = "initial body",options: { prefix?: string; order?: "initial-first" | "user-first" | "manual" } = {}) {
+function fixture(budget = 32768,body = "initial body",options: { prefix?: string; order?: "initial-first" | "user-first" | "manual"; candidate?: OwnerMaintenanceCandidate; legacy?: boolean } = {}) {
   const schema = { type: "object",properties: { query: { type: "string",minLength: 1,maxLength: 4096 } },required: ["query"],additionalProperties: false };
-  const candidate = { body,systemPrompt: "system",promptVersion: "synthetic",inputInventory: [],tools: ["search_memory","read_memory","validate_observation_maintenance","record_observation_maintenance"].map(name => ({ name,inputSchema: schema,description: "fixed" })) };
-  const event = { runId: "run",sessionId: "session",provider: "synthetic",model: "model",systemPrompt: "system",prompt: (options.prefix ?? "") + candidate.body,historyMessages: [],imagesCount: 0,tools: candidate.tools.map(t => ({ name: t.name,parameters: t.inputSchema })) };
-  const observed = observePreparedInput(event,candidate), ledger = createMaintenanceInputLedger({ ...candidate,maxTurns: 64 });
-  const user = (value = body) => ledger.message({ message: { role: "user",content: [{ type: "text",text: value }] } });
+  const candidate = options.candidate ?? { body,systemPrompt: "system",promptVersion: "synthetic",inputInventory: [],tools: ["search_memory","read_memory","validate_observation_maintenance","record_observation_maintenance"].map(name => ({ name,inputSchema: schema,description: "fixed" })) };
+  const installed = options.candidate && preparedFixture(options.candidate);
+  const event = { ...(installed?.event ?? { runId: "run",sessionId: "session",provider: "synthetic",model: "model",systemPrompt: "system",historyMessages: [],imagesCount: 0,tools: candidate.tools.map(t => ({ name: t.name,parameters: t.inputSchema })) }), prompt: (options.prefix ?? "") + candidate.body };
+  const observed = observePreparedInput(event,candidate), ledger = options.candidate && !options.legacy
+    ? createMaintenanceInputLedger({ candidate: options.candidate,maxTurns: 64 }) : createMaintenanceInputLedger({ ...candidate,maxTurns: 64 });
+  const user = (value = candidate.body) => ledger.message({ message: { role: "user",content: [{ type: "text",text: value }] } });
   const initial = () => ledger.initial(event,observed);
   if (options.order !== "manual") {
     if (options.order === "initial-first") { initial(); user(); }
     else { user(); initial(); }
   }
   let turns = 0;
-  const evidence = createResponsesEvidence({ agentId: "worker", runId: "run", sessionId: "session", sessionKey: "worker-key" }, { provider: "synthetic", model: "model" }, 64);
+  const identity = installed?.identity ?? { agentId: "worker", runId: "run", sessionId: "session", sessionKey: "worker-key" };
+  const route = { provider: event.provider, model: event.model }, evidence = createResponsesEvidence(identity, route, 64);
   function model(end: boolean,changes = {}) {
-    const event = { callId: `call-${turns}`,provider: "synthetic",model: "model",api: "openai-responses",contextTokenBudget: budget,...(end ? { outcome: "completed" } : {}),...changes };
+    const event = { callId: `call-${turns}`,...route,api: "openai-responses",contextTokenBudget: budget,...(end ? { outcome: "completed" } : {}),...changes };
     evidence.model(event,end); ledger.model(event,end);
   }
   function assistant(content: unknown[],usageChange = {}) {
     turns++; model(false); model(true);
     const stopReason = content.some((b: any) => b.type === "toolCall") ? "toolUse" : "stop";
-    ledger.message({ message: { role: "assistant",content,provider: "synthetic",model: "model",api: "openai-responses",stopReason,
+    ledger.message({ message: { role: "assistant",content,...route,api: "openai-responses",stopReason,
       diagnostics: [{ type: "openai_responses_terminal", timestamp: 1, details: { eventType: "response.completed", stopReason, endTurn: "absent" } }],
       usage: { input: 80,output: 20,cacheRead: 20,cacheWrite: 0,totalTokens: 120,usageReport: { state: "available" },contextUsage: { state: "available",promptTokens: 100,totalTokens: 120 },cacheTelemetry: { state: "unavailable" },...usageChange } } });
   }
@@ -36,12 +41,81 @@ function fixture(budget = 32768,body = "initial body",options: { prefix?: string
     ledger.message({ message: { role: "toolResult",toolCallId: id,toolName: "search_memory",content: [{ type: "text",text }],isError: false } });
   }
   function finish(changes: Partial<PreparedInputReceipt> = {}) {
-    const prepared: PreparedInputReceipt = { ...observed,version: 1,profile: "openclaw-2026.11.5-llm-input-v1",promptVersion: "synthetic",agentId: "worker",runId: "run",requestedSessionId: "session",effectiveSessionId: "effective",sessionKey: "worker-key",budget: { contextTokenBudget: budget,estimatedPromptTokens: 100 }, ...changes };
-    const native = { meta: { agentMeta: { assistantTurns: turns,usage: { input: turns*80,output: turns*20,cacheRead: turns*20,cacheWrite: 0,total: turns*120,usageReport: { state: "available" } } } } };
+    const native = { meta: { ...installed?.report.meta, agentMeta: { ...installed?.report.meta.agentMeta, assistantTurns: turns,usage: { input: turns*80,output: turns*20,cacheRead: turns*20,cacheWrite: 0,total: turns*120,usageReport: { state: "available" } } } } };
+    const prepared: PreparedInputReceipt = { ...(installed ? correlatePreparedInput(observed,native,candidate,installed.identity)
+      : { ...observed,version: 1,profile: "openclaw-2026.11.5-llm-input-v1",promptVersion: "synthetic",agentId: "worker",runId: "run",requestedSessionId: "session",effectiveSessionId: "effective",sessionKey: "worker-key",budget: { contextTokenBudget: budget,estimatedPromptTokens: 100 } }), ...changes };
     return ledger.finish(native,prepared,evidence.finish(native,prepared,turns));
   }
-  return { ledger,assistant,call,finish,model,user,initial };
+  return { ledger,assistant,call,finish,model,user,initial,event,observed };
 }
+
+for (const kind of ["observation", "reflection"] as const) {
+  test(`installed ${kind} accounting: the same ledger accepts paired multi-turn evidence and charges repeated results`, async () => {
+    const { c } = await installedCandidate(kind);
+    try {
+      const f = fixture(32768,"",{ candidate: c, prefix, order: kind === "observation" ? "initial-first" : "user-first" }), result = JSON.stringify({ syntheticAccountingOnly: "same opaque result é雪" });
+      // Pairing accounts for these invented bytes. It does not authorize them.
+      f.call("call_first|fc_first",result); f.call("call_second|fc_second",result);
+      f.assistant([{ type: "text",text: "terminal" }]);
+      const receipt = f.finish();
+      assert.equal(receipt.calls,3); assert.equal(receipt.toolCalls,2);
+      assert.equal(receipt.toolResultBytes,2*Buffer.byteLength(result));
+      assert.equal(receipt.observations.filter(o => o.kind === "tool-return").length,2);
+      assert.equal(receipt.observations.filter(o => o.kind === "tool-observation").length,2);
+      assert.equal(receipt.usage.total,360); assert.equal(receipt.usage.cacheRead,60);
+      assert.ok(c.body.includes("9007199254740993")); assert.equal(JSON.stringify(receipt).includes(result),false);
+      const legacy = fixture(32768,"",{ candidate: c, legacy: true }); legacy.assistant([{ type: "text",text: "terminal" }]);
+      assert.throws(() => legacy.finish(),/OM_UNSUPPORTED_INPUT/,"legacy construction never adopts the receipt's installed profile");
+    } finally { c.recorder.abandon(); }
+  });
+  test(`installed ${kind} accounting: fixed candidate binding rejects swapped input, profile, prompt and unobserved results`, async () => {
+    const { c } = await installedCandidate(kind);
+    try {
+      const binding = c.recorderRequest.binding;
+      for (const swapped of [
+        { ...c,inputInventory: [...c.inputInventory].reverse() },
+        { ...c,recorderRequest: { ...c.recorderRequest,binding: { ...binding,identity: { ...binding.identity,owner: { ...binding.identity.owner,sessionId: "foreign" } } } } },
+      ]) {
+        const f = fixture(32768,"",{ candidate: c,order: "manual" });
+        assert.throws(() => f.ledger.initial(f.event,{ ...f.observed,manifestHash: candidateManifestHash(swapped) }),/OM_UNSUPPORTED_INPUT/);
+      }
+      for (const patch of [{ bodyHash: "0".repeat(64) },{ bodyChars: c.body.length+1 }]) {
+        const f = fixture(32768,"",{ candidate: c,order: "manual" });
+        assert.throws(() => f.ledger.initial(f.event,{ ...f.observed,...patch }),/OM_UNSUPPORTED_INPUT/);
+      }
+      for (const patch of [{ profile: "openclaw-2026.11.5-llm-input-v1" as const },{ profile: "openclaw-2026.11.5-installed-reflector-input-v1" as const },
+        { promptVersion: "other" },{ manifestHash: "0".repeat(64) },{ bodyHash: "0".repeat(64) },{ bodyChars: c.body.length+1 },{ observationHash: "0".repeat(64) }]) {
+        const f = fixture(32768,"",{ candidate: c }); f.assistant([{ type: "text",text: "terminal" }]);
+        assert.throws(() => f.finish(patch),/OM_UNSUPPORTED_INPUT/);
+      }
+      const changed = fixture(32768,"",{ candidate: c,order: "manual" }); changed.initial();
+      assert.throws(() => changed.user(c.body+" "),/OM_UNSUPPORTED_INPUT/);
+      assert.throws(() => changed.ledger.initial({ ...changed.event,prompt: c.body+" " },changed.observed),/OM_UNSUPPORTED_INPUT/);
+      const missing = fixture(32768,"",{ candidate: c }), id = "call_unobserved|fc_unobserved", args = { query: "query" };
+      missing.assistant([{ type: "toolCall",id,name: "search_memory",arguments: args }]);
+      missing.ledger.claim(id,"search_memory",args); missing.ledger.deliver(id,"search_memory","synthetic accounted result");
+      assert.throws(() => missing.finish(),/OM_UNSUPPORTED_INPUT/);
+      assert.throws(() => missing.ledger.message({ message: { role: "toolResult",toolCallId: id,toolName: "search_memory",content: [{ type: "text",text: "substitution" }] } }),/OM_UNSUPPORTED_INPUT/);
+      assert.throws(() => missing.model(false),/OM_UNSUPPORTED_INPUT/,"an unobserved result cannot start another turn");
+    } finally { c.recorder.abandon(); }
+  });
+}
+
+test("installed accounting captures candidate expectations before callbacks, without retaining its recorder holder", async () => {
+  const { c } = await installedCandidate("observation");
+  try {
+    const mutable = { ...c,tools: structuredClone(c.tools),inputInventory: [...structuredClone(c.inputInventory)],recorderRequest: structuredClone(c.recorderRequest) };
+    const f = fixture(32768,"",{ candidate: mutable,order: "manual" });
+    (mutable as any).body = "redirected"; (mutable as any).promptVersion = "redirected";
+    (mutable.tools[0] as any).name = "redirected"; mutable.inputInventory.reverse();
+    (mutable.recorderRequest.binding.identity.owner as any).sessionId = "redirected";
+    f.initial(); f.user(c.body); f.call("call_captured|fc_captured","synthetic accounted result");
+    f.assistant([{ type: "text",text: "terminal" }]);
+    Object.assign(mutable,c); // Shared report correlation still uses the original candidate.
+    assert.equal(f.finish().calls,2);
+  } finally { c.recorder.abandon(); }
+});
+
 test("legacy ledger rejects installed maintenance profiles and substituted observed manifests", () => {
   for (const changes of [{ profile: "openclaw-2026.11.5-installed-maintenance-input-v1" as const }, { manifestHash: "0".repeat(64) }, { observationHash: "0".repeat(64) }]) {
     const f = fixture(); f.assistant([{ type: "text", text: "terminal" }]);
