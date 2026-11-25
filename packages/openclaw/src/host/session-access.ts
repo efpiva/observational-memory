@@ -47,6 +47,8 @@ import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
 import { prepareSessionHistoricalObserver } from "./session-history-observer.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
 import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
+import { prepareSessionOwnerOrientation } from "./session-owner-orientation.ts";
+import type { ProtectedOwnerOrientation } from "./session-owner-orientation.ts";
 
 /** Complete protected evidence at one captured cut, not freshness or model delivery. */
 export interface ProtectedMemoryAccounting {
@@ -102,6 +104,8 @@ export interface SessionAccess {
   intakeHistory?(scope: RuntimeScope): Promise<SessionHistoryIntakeResult>;
   /** Trusted source preparation only. No model, publication or advancement grant. */
   prepareHistoricalObserver?(scope: RuntimeScope): Promise<SessionHistoricalObserverResult>;
+  /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
+  prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
   /** Foreground-only metadata grant. No body read, stage or store capability. */
   forInspectionScope(scope: RuntimeScope): SessionInspectionAccess;
   /** Present only on callback-owned projection attachments. Ordinary forScope refuses there. */
@@ -114,6 +118,8 @@ export interface SessionAccessOptions {
   environment?: HostEnvironment; policy?: CapturePolicySelection;
   /** Optional trusted pure-native operations. Absence disables accounting. */
   loadMemoryView?(): Promise<Pick<NativeBinding, "renderCurrentMemory" | "selectMemoryOrientation">>;
+  /** Trusted background pure owner selector. No registration-time I/O. */
+  loadOwnerMemorySelection?(): Promise<Pick<NativeBinding, "selectOwnerMemoryOrientation">>;
   /** Trusted foreground public-reader seam. Default imports only the public facade. */
   loadProjectionSdk?(): Promise<ProjectionSdk>;
   /** Trusted background public-reader seam. Never operator/model configuration. */
@@ -915,6 +921,14 @@ export async function createSessionAccess(activation: SessionActivation, options
     function historySubscribe(invalidate: () => void) { invalidators.add(invalidate); return () => { invalidators.delete(invalidate); }; }
     const binding: SessionAccess = Object.freeze({ locator, identity, signal: controller.signal,
       discoverScopes: () => supervise(discoverScopes),
+      ...(!foregroundCurrent && options.loadOwnerMemorySelection ? {
+        prepareOwnerOrientation(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionOwnerOrientation({ scope, identity, store, revision: env.revision,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadSelection: options.loadOwnerMemorySelection! }));
+        },
+      } : {}),
       ...(!foregroundCurrent && options.config.backfill.enabled ? {
         intakeHistory(value: RuntimeScope) {
           const scope = historyScope(value);

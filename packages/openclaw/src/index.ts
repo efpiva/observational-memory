@@ -106,6 +106,7 @@ export function registerCapturePlugin(apiValue: unknown, dependencies: Registrat
   const memory = new MemoryService({ host, config: parsed.config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore, loadMemoryView: async () => binding,
     loadHistoricalObserverPreparation: async () => historicalObserverPreparation,
+    loadOwnerMemorySelection: async () => ({ selectOwnerMemoryOrientation: binding.selectOwnerMemoryOrientation.bind(binding) }),
     createWorkCoordinator: binding.createWorkCoordinator.bind(binding), drive, diagnostic, telemetry });
   const recall = createActorRecall({ host, config: parsed.config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore });

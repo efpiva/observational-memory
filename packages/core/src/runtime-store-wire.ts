@@ -26,7 +26,8 @@ import type { WindowMemoryRequest, WindowMemory, StageOperation, StageProgressRe
 import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, text } from "./admission-wire.ts";
 import type { AdmissionDescriptor } from "./admission-wire.ts";
 
-export { backfillBoundary, memoryOwnerBinding } from "./installed-intake-wire.ts";
+export { backfillBoundary, memoryOwner, memoryOwnerBinding } from "./installed-intake-wire.ts";
+export { ownerHeader } from "./installed-stage-wire.ts";
 /** Current outer runtime-store envelope, independent of operation-specific formats. */
 export const RUNTIME_STORE_WIRE_VERSION = 3 as const;
 /** Persistence identity only, not host policy authority. All nine fields required. */

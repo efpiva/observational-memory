@@ -19,17 +19,23 @@ export type SelectOwnerMemoryOrientationResult = { readonly wireVersion: 1; read
 const WIRE = 12 * 1024 * 1024, CORE = 8 * 1024 * 1024;
 const CODES = ["INVALID_REQUEST", "INCOMPATIBLE_WIRE", "CANNOT_FIT", "NATIVE_FAILURE"] as const;
 const size = (v: unknown) => Buffer.byteLength(historicalCoreJson(v));
+/** Incremental complete-view accounting, shared with protected hydration. */
+export function ownerMemoryInputBudget(snapshot: OwnerActiveMemorySnapshot): (body: BoundOwnerRecord) => void {
+  let used = size({ snapshot: coreOwnerSnapshot(snapshot), bodies: [] }), n = 0;
+  fit(used);
+  return body => { used += size({ header: coreOwnerHeader(body.header), record: coreRecord(body.record) }) + Number(n++ > 0); fit(used); };
+}
 function capture(input: unknown, operation: "owner_render" | "owner_orientation") {
   const r = plainData(input, operation === "owner_render" ? ["snapshot", "bodies"] : ["snapshot", "bodies", "maxRecords", "maxTextBytes"]), snapshot = ownerSnapshot(r.snapshot);
   const headers = new Map(snapshot.active.map(p => [p.header.id,p])), supplied = array(r.bodies,4096), seen = new Set<string>();
   if (supplied.length !== headers.size) invalid();
-  let used = size({ snapshot: coreOwnerSnapshot(snapshot), bodies: [] }), n = 0; fit(used);
+  const charge = ownerMemoryInputBudget(snapshot);
   const bodies = Object.freeze(supplied.map(v => {
     const b = plainData(v,["header","record"]), h = plainData(b.header,["owner","birthWindow","createdAtMs","id","kind","createdRevision","appendOrdinal","admittedClassification","payloadDigest","lineage","integrityDigest"]), p = headers.get(id(h.id));
     if (!p || seen.has(p.header.id)) invalid();
     const result = captureOwnerBody(v,p.header), kind = result.record.derivation.kind;
     if ((p.origin === "observer" && kind !== "observation") || (p.origin === "reflector" && kind !== "reflection") || (p.origin === "maintenance" && kind !== "consolidated_observation" && kind !== "consolidated_reflection")) invalid();
-    used += size({ header: coreOwnerHeader(result.header), record: coreRecord(result.record) }) + Number(n++ > 0); fit(used); seen.add(p.header.id); return result;
+    charge(result); seen.add(p.header.id); return result;
   }));
   const limits = operation === "owner_orientation" ? { maxRecords: limit(r.maxRecords,64), maxTextBytes: limit(r.maxTextBytes,65536) } : {};
   const json = JSON.stringify({ wireVersion: 1, operation, snapshot, bodies, ...limits }); fit(Buffer.byteLength(json),WIRE);

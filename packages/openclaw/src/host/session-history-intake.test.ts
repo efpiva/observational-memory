@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import type { RuntimeResult, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
+import type { MemoryRecord, RuntimeResult, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import { actualStore, addonPath, captureFixture, gate, target } from "./capture-test-fixture.ts";
 import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import { createSessionAccess } from "./session-access.ts";
 import type { SessionAccess, SessionAccessOptions } from "./session-access.ts";
 import type { HistoryIntakeSdk } from "./history-intake.ts";
+import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
 import { parseOmConfig } from "../config.ts";
+import { createPolicyBoundary } from "../policy/boundary.ts";
+import type { GuardRequest, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
 
 function ok<T>(reply: RuntimeResult<T>): T { assert.equal(reply.status, "ok", JSON.stringify(reply)); if (reply.status !== "ok") assert.fail(); return reply.result; }
-async function fixture(enabled = true, count = 20) {
+async function fixture(enabled = true, count = 20, installedLive = false) {
   const f = await captureFixture({ enabled, lookbackDays: 0.25 }), store = actualStore();
   const baseTurn = f.turn(), turn = { ...baseTurn, admission: { ...baseTurn.admission, effectiveParentId: `old-${count - 1}`, rawSeq: count, activeMessagePosition: count } };
   turn.terminal.rawSeq = count + 1; turn.terminal.activeMessagePosition = count + 1;
@@ -18,7 +21,14 @@ async function fixture(enabled = true, count = 20) {
     timestamp: i, message: { role: "user", content: `invented old ${i}` } })),
   { type: "message", id: "user-entry", parentId: `old-${count - 1}`, timestamp: count + 10, message: turn.messages[0] },
   { type: "message", id: "terminal", parentId: "user-entry", timestamp: count + 11, message: turn.messages[1] }];
-  const consumer = f.consumer(store); assert.deepEqual(await consumer.commitTurn(turn), { status: "committed" }); await consumer.dispose();
+  // Synthetic owner fixtures explicitly use real installed-live storage, which
+  // ordinary product capture does not yet activate when backfill is off.
+  const captureStore: RuntimeStore = !enabled && installedLive ? { ...store, async capture(r) {
+    const expected = ok(await store.readMemoryOwnerBinding({ databasePath: r.databasePath, scope: r.scope }));
+    return store.captureTurnInstalledLive({ ...r, expected, setup: { setupId: "synthetic-live", profileId: "synthetic",
+      configId: "synthetic", sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: null } });
+  } } : store;
+  const consumer = f.consumer(captureStore); assert.deepEqual(await consumer.commitTurn(turn), { status: "committed" }); await consumer.dispose();
   const state = { loads: 0, reads: 0 };
   const sdk: HistoryIntakeSdk = { async loadTranscriptEvents(request) {
     assert.equal(this, sdk); assert.deepEqual(request, { agentId: "main", sessionKey: "agent:main:main", sessionId: "old", storePath: f.legacyStore });
@@ -348,4 +358,188 @@ test("off and foreground have no intake capability; stale identity, reset window
       assert.equal(x.state.reads, 0); assert.equal(x.state.loads, 0);
     } finally { await access?.dispose(); await x.f.clean(); }
   }
+});
+
+const orientationNative = loadNativeBinding(addonPath), ownerBytes = 2 * 1024 * 1024;
+function priorRecord(id: string, text: string, derivation: MemoryRecord["derivation"], labeled = false): MemoryRecord {
+  const classification = labeled ? { kind: "uncertain" as const, catalogId: null, labelIds: [], basis: null, explanation: "synthetic unknown" } : { kind: "not_configured" as const };
+  return { id, text, derivation, metadata: { sourceTime: { kind: "unknown" }, eventTime: { kind: "unknown" }, importance: "high",
+    proposedClassification: classification, admittedClassification: classification, policyRevision: null, explanation: null } };
+}
+async function ownerSeed(x: Awaited<ReturnType<typeof fixture>>, history = false, labeled = false, texts = ["whole prior memory"]) {
+  const initial = await x.attach();
+  const { access, scope } = initial, scoped = { databasePath: access.identity.databasePath, scope };
+  try {
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    if (history) {
+      for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+      await access.intakeHistory!(scope);
+      const unit = await access.prepareHistoricalObserver!(scope); assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
+      ok(await x.store.commitInstalledHistoricalObserver({ ...owned, scope: unit.input.descriptor.scope, batchId: "seed-history", input: unit.input,
+        dispositions: unit.dispositions, records: [priorRecord("history-prior", "whole historical prior", { kind: "observation", sources: [unit.input.entries[0].source] })] }));
+      const page = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
+      ok(await x.store.commitOwnerReflector({ ...scoped, batchId: "seed-history-reflection", input: page,
+        records: [priorRecord("history-reflection", "whole reflection", { kind: "reflection", observationIds: ["history-prior"] })] }));
+    }
+    const prep = ok(await x.store.prepareInstalledObserver({ ...owned, maxBytes: ownerBytes }));
+    assert.equal(prep.status, "ready"); if (prep.status !== "ready") assert.fail();
+    ok(await x.store.commitInstalledObserver({ ...owned, batchId: "seed-live", input: prep.input,
+      records: texts.map((text, i) => priorRecord(`live-prior-${i}`, text, { kind: "observation", sources: [prep.input.messages[0].binding.source] }, labeled)) }));
+    return { ...scoped, expected };
+  } finally { await access.dispose(); }
+}
+
+test("owner orientation: real shared historical and accepted prior memory is whole, ordered, protected and read-only; live-only works with backfill off", async () => {
+  for (const history of [true, false]) {
+    const x = await fixture(history, 2, true); let access: SessionAccess | undefined;
+    try {
+      const empty = await x.attach(x.store, { loadOwnerMemorySelection: async () => orientationNative }); access = empty.access;
+      const baseline = await readFile(access.identity.databasePath);
+      assert.deepEqual((await access.prepareOwnerOrientation!(empty.scope)).selected, []);
+      assert.deepEqual(await readFile(access.identity.databasePath), baseline);
+      await access.dispose();
+      const owned = await ownerSeed(x, history, false, ["accepted whole", "second accepted whole"]);
+      let bodyReads = 0, snapshots = 0;
+      const runtime: RuntimeStore = { ...x.store,
+        async readOwnerActiveMemorySnapshot(r) { snapshots++; return x.store.readOwnerActiveMemorySnapshot(r); },
+        async readOwnerRecordBound(r) { bodyReads++; assert.equal(r.scope.nativeGeneration, owned.scope.nativeGeneration); return x.store.readOwnerRecordBound(r); },
+        readSourceBound: async () => assert.fail("no accepted source hydration"), readHistoricalEntriesBound: async () => assert.fail("no historical hydration"),
+        readRecordBound: async () => assert.fail("not a generation-specific body grant"), read: async () => assert.fail("no terminal payload"),
+      };
+      const a = await x.attach(runtime, { loadOwnerMemorySelection: async () => ({ async selectOwnerMemoryOrientation(r) {
+        assert.equal(r.maxRecords, 64); assert.equal(r.maxTextBytes, 65536);
+        assert.equal(r.bodies.length, r.snapshot.active.length);
+        return orientationNative.selectOwnerMemoryOrientation(r);
+      } }) }); access = a.access;
+      const before = await readFile(owned.databasePath), prior = await access.prepareOwnerOrientation!(a.scope);
+      assert.deepEqual(prior.selected.map(p => p.id), history ? ["history-prior", "live-prior-0", "live-prior-1", "history-reflection"] : ["live-prior-0", "live-prior-1"]);
+      assert.deepEqual(prior.selected.map(p => p.text), history ? ["whole historical prior", "accepted whole", "second accepted whole", "whole reflection"] : ["accepted whole", "second accepted whole"]);
+      assert.equal(prior.identity.window, owned.expected.activeWindow); assert.deepEqual(prior.identity.owner, owned.expected.owner);
+      assert.ok(!("scope" in prior.identity)); assert.ok(prior.selected.every(p => !("lineage" in p) && !("record" in p) && p.classification.kind === "not_configured"));
+      assert.equal(snapshots, 1); assert.equal(bodyReads, history ? 4 : 2);
+      assert.deepEqual(await readFile(owned.databasePath), before);
+      assert.throws(() => access!.prepareOwnerOrientation!({ ...a.scope, nativeGeneration: "foreign" }));
+      assert.throws(() => access!.prepareOwnerOrientation!({ ...a.scope, lineageId: "foreign" }));
+      if (!history) assert.equal(x.state.reads, 0);
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("owner orientation: unsupported admission denies before body I/O; no selector means no capability and foreground never receives it", async () => {
+  const x = await fixture(false, 20, true); let access: SessionAccess | undefined;
+  try {
+    await ownerSeed(x, false, true);
+    let bodies = 0;
+    const runtime: RuntimeStore = { ...x.store, async readOwnerRecordBound(r) { bodies++; return x.store.readOwnerRecordBound(r); } };
+    for (const mode of ["absent", "actor", "projection", "service"] as const) {
+      const a = await x.attach(runtime, { ...(mode === "absent" ? {} : { loadOwnerMemorySelection: async () => orientationNative }),
+        ...(mode === "actor" ? { assertActorInvocationCurrent() {} } : mode === "projection" ? { assertProjectionInvocationCurrent() {} } : {}) }); access = a.access;
+      if (mode === "service") await assert.rejects(access.prepareOwnerOrientation!(a.scope));
+      else assert.equal(access.prepareOwnerOrientation, undefined);
+      await access.dispose();
+    }
+    assert.equal(bodies, 0);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("owner orientation: closed, reset, stale identity and malformed body withhold all output; disposal joins the issued read", async () => {
+  for (const phase of ["close", "reset", "identity", "config", "body", "missing", "snapshot"] as const) {
+    const x = await fixture(false, 20, true); let access: SessionAccess | undefined;
+    try {
+      const owned = await ownerSeed(x, false, false, ["first", "second"]), entered = gate(), release = gate(); let bodies = 0, selected = 0;
+      const a = await x.attach({ ...x.store,
+        async readOwnerActiveMemorySnapshot(r) { const result = await x.store.readOwnerActiveMemorySnapshot(r);
+          return phase === "snapshot" && result.status === "ok" ? { ...result, result: { ...result.result, window: "2" } } : result; },
+        async readOwnerRecordBound(r) {
+          bodies++; const result = await x.store.readOwnerRecordBound(r);
+          if (phase === "body" && result.status === "ok" && result.result) return { ...result, result: { ...result.result, record: { ...result.result.record, text: "corrupt" } } };
+          if (phase === "missing" && result.status === "ok") return { ...result, result: null };
+          if (["close", "reset", "identity"].includes(phase)) { entered.release(); await release.promise; }
+          return result;
+        },
+      }, { loadOwnerMemorySelection: async () => ({ async selectOwnerMemoryOrientation(r) {
+        selected++; const result = await orientationNative.selectOwnerMemoryOrientation(r);
+        if (phase === "config") x.f.cfg.plugins.entries["observational-memory"].config.observer = { batchMaxTokens: 1 };
+        return result;
+      } }) }); access = a.access;
+      const before = await readFile(owned.databasePath), pending = access.prepareOwnerOrientation!(a.scope), rejected = assert.rejects(pending);
+      if (["close", "reset", "identity"].includes(phase)) {
+        await entered.promise;
+        let disposed: Promise<void> | undefined, joined = false;
+        if (phase === "close") { disposed = access.dispose().then(() => { joined = true; }); await Promise.resolve(); assert.equal(joined, false); }
+        if (phase === "reset") assert.equal((await x.store.resetLocator({ databasePath: owned.databasePath, locator: access.locator })).status, "ok");
+        if (phase === "identity") x.f.setSession("replacement");
+        release.release(); await disposed;
+      }
+      await rejected;
+      assert.equal(bodies, phase === "snapshot" ? 0 : phase === "config" ? 2 : 1);
+      assert.equal(selected, phase === "config" ? 1 : 0);
+      if (phase !== "reset") assert.deepEqual(await readFile(owned.databasePath), before);
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+// Exercise the exact operation independently of the service host's matching grant.
+test("owner-record policy binding validates all owner dimensions and integrity, exact invoker context, and both authorities before effect", async () => {
+  const x = await fixture(false, 20, true); let access: SessionAccess | undefined;
+  try {
+    const owned = await ownerSeed(x), a = await x.attach(); access = a.access;
+    const snapshot = ok(await x.store.readOwnerActiveMemorySnapshot({ databasePath: owned.databasePath, scope: a.scope, owner: owned.expected.owner, window: owned.expected.activeWindow, upperRevision: null }));
+    const request = { action: "owner_record_read" as const, manifest: [], ownerRecord: { owner: snapshot.owner, window: snapshot.window, cut: snapshot.cut, header: snapshot.active[0].header } };
+    const scope: PolicyScope = { ...a.scope, nativeGeneration: a.scope.nativeGeneration ?? undefined };
+    let allow = true, effects = 0;
+    const host: PolicyHost = { apiVersion: 3,
+      resolvePolicyContext: () => ({ scope, policyRevision: "synthetic", classificationMode: "not_configured", trustedCaller: "observational-memory" }),
+      authorizeAccess: () => ({ status: allow ? "allowed" : "denied" }), attachExposure: () => ({ status: "denied" }),
+      resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+    const made = createPolicyBoundary(scope, host); assert.equal(made.status, "allowed"); if (made.status !== "allowed") assert.fail();
+    try {
+      assert.equal((await made.value.guard(request, () => { effects++; })).status, "allowed");
+      allow = false; assert.equal((await made.value.guard(request, () => { effects++; })).status, "denied"); allow = true;
+      for (const key of Object.keys(snapshot.owner)) {
+        const bad = structuredClone(request); (bad.ownerRecord.owner as unknown as Record<string, string>)[key] = "foreign";
+        assert.equal((await made.value.guard(bad, () => { effects++; })).status, "invalid", key);
+      }
+      for (const mutate of [
+        (r: any) => { r.ownerRecord.header.integrityDigest = "0".repeat(64); },
+        (r: any) => { r.ownerRecord.header.payloadDigest = "om-record-payload-v1-sha256:" + "0".repeat(64); },
+        (r: any) => { r.ownerRecord.cut = "0"; },
+        (r: any) => { r.ownerRecord.window = "0"; },
+        (r: any) => { r.ownerRecord.owner.nativeGeneration = "fiction"; },
+        (r: any) => { r.proposed = { kind: "not_configured" }; },
+        (r: any) => { r.ownerRecord.extra = true; },
+        (r: any) => { r.manifest = [{ kind: "observation", id: "foreign", scope: { ...scope, nativeGeneration: "other" }, contentDigest: "x", classification: { kind: "not_configured" } }]; },
+      ]) {
+        const bad = structuredClone(request); mutate(bad);
+        assert.equal((await made.value.guard(bad as GuardRequest, () => { effects++; })).status, "invalid");
+      }
+      (scope as { nativeGeneration?: string }).nativeGeneration = "changed";
+      assert.equal((await made.value.guard(request, () => { effects++; })).status, "stale");
+      assert.equal(effects, 1);
+    } finally { made.value.dispose(); }
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("owner orientation: complete-view cumulative budget stops hydration before the tail and never selects a partial view", async () => {
+  const x = await fixture(true, 20); let access: SessionAccess | undefined;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    const a = await x.attach(); access = a.access; await access.intakeHistory!(a.scope);
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope }, expected = ok(await x.store.readMemoryOwnerBinding(scoped));
+    for (let i = 0; i < 20; i++) {
+      const unit: SessionHistoricalObserverResult = await access.prepareHistoricalObserver!(a.scope); assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
+      // Each commit/body fits its own canonical bound; the complete view does not.
+      const input = { ...unit.input, entries: [unit.input.entries[0]], endOrdinal: String(i + 1), limit: 1 };
+      const record = priorRecord(`large-${i}`, "small selected text", { kind: "observation", sources: [input.entries[0].source] });
+      ok(await x.store.commitInstalledHistoricalObserver({ ...scoped, scope: input.descriptor.scope, expected, batchId: `large-${i}`, input,
+        dispositions: [{ ordinal: String(i), disposition: { kind: "examined" } }], records: [{ ...record, metadata: { ...record.metadata, explanation: "x".repeat(480000) } }] }));
+    }
+    await access.dispose(); let bodies = 0, selected = 0;
+    const next = await x.attach({ ...x.store, async readOwnerRecordBound(r) { bodies++; return x.store.readOwnerRecordBound(r); } },
+      { loadOwnerMemorySelection: async () => ({ async selectOwnerMemoryOrientation(r) { selected++; return orientationNative.selectOwnerMemoryOrientation(r); } }) }); access = next.access;
+    const before = await readFile(scoped.databasePath);
+    await assert.rejects(access.prepareOwnerOrientation!(next.scope));
+    assert.ok(bodies > 1 && bodies < 20, `stopped after ${bodies} of 20`); assert.equal(selected, 0);
+    assert.deepEqual(await readFile(scoped.databasePath), before);
+  } finally { await access?.dispose(); await x.f.clean(); }
 });

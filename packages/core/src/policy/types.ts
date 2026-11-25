@@ -1,3 +1,4 @@
+import type { MemoryOwner, OwnerRecordHeader } from "../runtime-store.ts";
 /** Internal v3 contract. No SDK, native bridge or production labeling authority. */
 export const POLICY_API_VERSION = 3;
 export const POLICY_LIMITS = Object.freeze({
@@ -55,7 +56,7 @@ export interface ManifestItem {
 export type InputManifest = readonly ManifestItem[];
 export type GuardAction =
   | "source_access" | "record_access" | "search_rank" | "model_request"
-  | "embedding_request" | "native_history_container_read" | "commit";
+  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "commit";
 export interface EmbeddingProfileBinding {
   readonly protocol: "openai-compatible";
   readonly provider: string;
@@ -90,8 +91,19 @@ export interface NativeHistoryContainerGuardRequest {
   readonly manifest: InputManifest;
   readonly container: { readonly bindingDigest: string };
 }
-export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | {
-  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read">;
+/** Exact owner body permission, independent of the invoker's source generation. */
+export interface OwnerRecordReadGuardRequest {
+  readonly action: "owner_record_read";
+  readonly manifest: InputManifest;
+  readonly ownerRecord: {
+    readonly owner: MemoryOwner;
+    readonly window: string;
+    readonly cut: string;
+    readonly header: OwnerRecordHeader;
+  };
+}
+export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read">;
   readonly manifest: InputManifest;
   readonly proposed?: Classification;
 };

@@ -13,8 +13,12 @@ export const standalonePolicyFactory: PolicyFactory = Object.freeze({
     return Object.freeze<Policy>({
       apiVersion: 3 as const,
       authorizeAccess({ context, request }) {
-        // This is a separate container operation, not a source/exposure grant.
-        // Exact session, destination and operation correspondence remain host-owned.
+        // A body grant for this exact owner header, never source/model authority.
+        if (request.action === "owner_record_read") return decision(
+          context.classificationMode === "not_configured" && context.trustedCaller === "observational-memory"
+          && request.manifest.length === 0 && request.ownerRecord.header.admittedClassification.kind === "not_configured"
+          && Object.entries(request.ownerRecord.owner).every(([key, value]) => context.scope[key as keyof typeof context.scope] === value));
+        // Separate container operation; exact correspondence remains host-owned.
         if (request.action === "native_history_container_read") return decision(
           context.classificationMode === "not_configured" && context.trustedCaller === "observational-memory"
           && request.manifest.length === 0 && /^[a-f0-9]{64}$/.test(request.container.bindingDigest));

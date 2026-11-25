@@ -82,6 +82,11 @@
       "types": "./dist/maintenance-candidate.d.ts",
       "default": "./dist/maintenance-candidate.js"
     },
+    "./owner-memory-view": {
+      "development": "./src/owner-memory-view.ts",
+      "types": "./dist/owner-memory-view.d.ts",
+      "default": "./dist/owner-memory-view.js"
+    },
     "./memory-view": {
       "development": "./src/memory-view.ts",
       "types": "./dist/memory-view.d.ts",

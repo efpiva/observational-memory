@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
-import { plainData } from "@efpiva/observational-memory/admission-wire";
+import { counter, plainData } from "@efpiva/observational-memory/admission-wire";
+import { memoryOwner, ownerHeader } from "@efpiva/observational-memory/runtime-store-wire";
 import { captureEmbeddingBinding } from "./embedding-binding.ts";
 import { standalonePolicyFactory } from "./standalone.ts";
 import { POLICY_API_VERSION, POLICY_LIMITS } from "@efpiva/observational-memory/policy/types";
@@ -113,6 +114,18 @@ function exposureRequest(value: unknown, expected: PolicyScope): ExposureRequest
 function guardRequest(value: unknown, expected: PolicyScope): GuardRequest {
   const r = object(value);
   switch (r.action) {
+    case "owner_record_read": {
+      try {
+        const n = plainData(value, ["action", "manifest", "ownerRecord"]);
+        const item = plainData(n.ownerRecord, ["owner", "window", "cut", "header"]);
+        const inventory = manifest(n.manifest, expected), owner = memoryOwner(item.owner, expected);
+        const window = counter(item.window, "9223372036854775807", true), cut = counter(item.cut, "9223372036854775807");
+        const header = ownerHeader(item.header, owner);
+        if (inventory.length || BigInt(header.birthWindow) > BigInt(window) || BigInt(header.createdRevision) > BigInt(cut)) return invalid();
+        return Object.freeze({ action: "owner_record_read", manifest: inventory,
+          ownerRecord: Object.freeze({ owner, window, cut, header }) });
+      } catch { return invalid(); }
+    }
     case "native_history_container_read": {
       try {
         const n = plainData(value, ["action", "manifest", "container"]);
