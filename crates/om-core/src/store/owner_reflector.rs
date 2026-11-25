@@ -400,6 +400,73 @@ pub(super) fn history_drained(
     )?;
     Ok(out.headers.is_empty() && out.frontier == OwnerReflectorFrontier::EndOfCut)
 }
+/// Saved source-examination frontiers only. Graph/journal growth and maintenance
+/// results are deliberately absent from automatic rearming.
+pub(super) fn maintenance_frontier(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    binding: &MemoryOwnerBinding,
+    locator: &str,
+    graph_revision: u64,
+) -> Result<String> {
+    let history = if let Some(link) = backfill::owner_link(c, scope, key, binding)? {
+        let d = link.storage.descriptor;
+        let (p, _) = history::stages::checked_observer(
+            c,
+            &scope_key(&d.scope)?,
+            &d,
+            &d.scope,
+            Some(binding),
+        )?;
+        Some((d, p.revision, p.cursor))
+    } else {
+        None
+    };
+    let observer = progress::read_progress(c, key, 0, Stage::Observer)?;
+    let reflector = read_progress(c, locator, binding.active_window, graph_revision)?;
+    encode(&(
+        history,
+        observer.revision,
+        observer.cursor,
+        reflector.revision,
+        reflector.after,
+    ))
+}
+
+/// First examination is an exact immutable row, not a cursor comparison. Reuse
+/// the source-specific completed-eligibility validator, including fragment barriers.
+pub(super) fn maintenance_examination(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    binding: &MemoryOwnerBinding,
+    graph: &str,
+    graph_revision: u64,
+    h: &OwnerRecordHeader,
+) -> Result<u64> {
+    let locator = NativeSessionLocator::from_scope(scope).key()?;
+    let p = read_progress(c, &locator, h.birth_window, graph_revision)?;
+    let first: Option<u64> = c.query_row("SELECT first_reflector_revision FROM owner_reflector_examinations WHERE locator=?1 AND window=?2 AND graph_scope=?3 AND id=?4 AND created_revision=?5 AND append_ordinal=?6", params![locator,h.birth_window.get() as i64,graph,h.id,h.created_revision as i64,h.append_ordinal as i64], |r|r.get(0)).optional()?;
+    let first = first
+        .filter(|n| *n > 0 && *n <= p.revision)
+        .ok_or_else(|| invalid(ValidationError::UnexaminedObservation))?;
+    let cut = source_cut(c, scope, key, binding)?;
+    if eligible(
+        c,
+        graph,
+        h,
+        cut.as_ref(),
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+    )?
+    .is_none()
+    {
+        return Err(invalid(ValidationError::UnexaminedObservation));
+    }
+    Ok(first)
+}
+
 impl MemoryStore {
     pub fn read_owner_reflector_progress(
         &self,

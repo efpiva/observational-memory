@@ -1,6 +1,7 @@
 //! Real installed stage publications plus explicitly seeded membership READER tests.
 use super::*;
 use crate::{membership::*, memory_render::*};
+mod persistence;
 mod pressure;
 
 fn snapshot(f: &Fixture, window: MemoryWindowId, cut: Option<u64>) -> OwnerActiveMemorySnapshot {

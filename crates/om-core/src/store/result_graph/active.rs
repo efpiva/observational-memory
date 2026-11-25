@@ -49,7 +49,7 @@ pub struct OwnerActiveMemorySnapshot {
     pub view_version: u64,
     pub active: Vec<PositionedOwnerRecord>,
 }
-/// Persisted descriptor for the future guarded writer. Not a publication API.
+/// Persisted structural attempt descriptor. Not worker or policy authority.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerMaintenanceAttempt {
@@ -265,7 +265,7 @@ fn check_window(c: &Connection, locator: &str, window: MemoryWindowId) -> Result
     }
     Ok(())
 }
-fn positioned(
+pub(in crate::store) fn positioned(
     c: &Connection,
     graph: &str,
     owner: &MemoryOwnerIdentity,
@@ -278,7 +278,7 @@ fn positioned(
     read_position(c, graph, h, work)
 }
 #[allow(clippy::too_many_arguments)]
-fn membership(
+pub(in crate::store) fn membership(
     c: &Connection,
     graph: &str,
     owner: &MemoryOwnerIdentity,
@@ -308,6 +308,40 @@ fn membership(
         event,
     })
 }
+pub(in crate::store) fn snapshot(
+    c: &Connection,
+    locator: &str,
+    graph: &str,
+    owner: &MemoryOwnerIdentity,
+    window: MemoryWindowId,
+    cut: u64,
+    current: u64,
+    work: &mut exact_read::Work,
+) -> Result<OwnerActiveMemorySnapshot> {
+    check_window(c, locator, window)?;
+    exact_read::checked_cut(Some(cut), current)?;
+    let mut active = Vec::new();
+    for id in super::super::membership::owner_candidates(c, graph, cut, work)? {
+        let p = positioned(c, graph, owner, &id, current, work)?;
+        let m = membership(c, graph, owner, window, cut, current, p, work)?;
+        if m.state == MembershipState::Active {
+            if active.len() == MAX_ACTIVE_RECORDS {
+                return Err(invalid(ValidationError::RequestTooLarge));
+            }
+            active.push(m.record);
+        }
+    }
+    let result = OwnerActiveMemorySnapshot {
+        owner: owner.clone(),
+        window,
+        cut,
+        view_version: super::super::membership::view_version(c, graph, window.get(), cut)?,
+        active,
+    };
+    encoded_size(&result, MAX_MEMBERSHIP_BYTES)?;
+    Ok(result)
+}
+
 impl MemoryStore {
     /// Complete protected metadata at an exact retained window and graph cut.
     /// Active inclusion does not establish Reflector/removal eligibility.
@@ -320,28 +354,11 @@ impl MemoryStore {
         self.require_managed()?;
         let tx = self.connection.unchecked_transaction()?;
         let (_, locator, graph, current) = context(&tx, &self.scope, &self.scope_key, owner)?;
-        check_window(&tx, &locator, window)?;
         let cut = exact_read::checked_cut(upper, current)?;
         let mut work = exact_read::Work::with_limit(&graph, MAX_MEMBERSHIP_WORK_BYTES)?;
-        let mut active = Vec::new();
-        for id in super::super::membership::owner_candidates(&tx, &graph, cut, &mut work)? {
-            let p = positioned(&tx, &graph, owner, &id, current, &mut work)?;
-            let m = membership(&tx, &graph, owner, window, cut, current, p, &mut work)?;
-            if m.state == MembershipState::Active {
-                if active.len() == MAX_ACTIVE_RECORDS {
-                    return Err(invalid(ValidationError::RequestTooLarge));
-                }
-                active.push(m.record);
-            }
-        }
-        let result = OwnerActiveMemorySnapshot {
-            owner: owner.clone(),
-            window,
-            cut,
-            view_version: super::super::membership::view_version(&tx, &graph, window.get(), cut)?,
-            active,
-        };
-        encoded_size(&result, MAX_MEMBERSHIP_BYTES)?;
+        let result = snapshot(
+            &tx, &locator, &graph, owner, window, cut, current, &mut work,
+        )?;
         tx.commit()?;
         Ok(result)
     }

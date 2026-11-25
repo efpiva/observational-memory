@@ -45,6 +45,20 @@ fn membership(s: &OwnerActiveMemorySnapshot, m: &OwnerRecordMembership) -> Resul
     Ok(())
 }
 
+/// Exact bounded commitment shared by comparison and structural persistence.
+/// Computing it is not evidence of delivery, comparison or publication authority.
+pub fn owner_maintenance_proposal_digest(proposal: &OwnerMaintenanceProposal) -> Result<String> {
+    bounded(proposal, MAX_MEMORY_RENDER_BYTES)?;
+    let identity = identity(&proposal.snapshot)?;
+    bounded(&(&identity, proposal), MAX_MEMORY_RENDER_BYTES)?;
+    let encoded =
+        serde_json::to_vec(&(&identity, proposal)).map_err(|_| MemoryRenderError::Encoding)?;
+    let mut digest = Sha256::new();
+    digest.update(b"om-owner-maintenance-comparison-proposal-v1\0");
+    digest.update(encoded);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 /// Compare complete canonical pre/post memory. Supplied metadata is not certified
 /// absence, freshness, examination, semantic preservation or publication authority.
 pub fn compare_owner_maintenance(
@@ -246,14 +260,10 @@ pub fn compare_owner_maintenance(
     let before_excess = (before.estimated_tokens as u64).saturating_sub(target_tokens);
     let after_excess = (after.estimated_tokens as u64).saturating_sub(target_tokens);
     // Bind exact finalized proposal and captured identity, not a fabricated next snapshot.
-    let encoded =
-        serde_json::to_vec(&(&identity, proposal)).map_err(|_| MemoryRenderError::Encoding)?;
-    let mut digest = Sha256::new();
-    digest.update(b"om-owner-maintenance-comparison-proposal-v1\0");
-    digest.update(encoded);
+    let proposal_digest = owner_maintenance_proposal_digest(proposal)?;
     let result = OwnerMaintenancePressureComparison {
         identity,
-        proposal_digest: format!("{:x}", digest.finalize()),
+        proposal_digest,
         target_tokens,
         renderer_version: OWNER_MEMORY_RENDERER_VERSION,
         estimator_version: MEMORY_ESTIMATOR_VERSION,

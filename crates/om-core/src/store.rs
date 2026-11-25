@@ -40,6 +40,8 @@ mod result_graph;
 pub use result_graph::*;
 mod owner_reflector;
 pub use owner_reflector::*;
+mod owner_maintenance;
+pub use owner_maintenance::*;
 mod backfill;
 mod runtime;
 pub use backfill::*;

@@ -80,7 +80,10 @@ protected_debug!(
 
 mod active;
 pub use active::*;
-pub(in crate::store) use active::{bind_position, inherit_positions};
+pub(in crate::store) use active::{
+    bind_position, inherit_positions, membership as owner_membership,
+    positioned as positioned_owner, snapshot as owner_snapshot,
+};
 pub(crate) use active::{owner_snapshot_digest, validate_position as validate_owner_position};
 
 fn namespace(locator: &str) -> String {

@@ -30,12 +30,12 @@ pub(crate) fn memory_snapshot_digest(snapshot: &ActiveMemorySnapshot) -> Result<
 pub fn maintenance_proposal_digest(proposal: &MaintenanceProposal) -> Result<String> {
     digest(b"om-maintenance-proposal-v1", proposal)
 }
-fn valid_hash(s: &str) -> bool {
+pub(super) fn valid_hash(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn json_cell<T: DeserializeOwned + Serialize>(
+pub(super) fn json_cell<T: DeserializeOwned + Serialize>(
     row: &rusqlite::Row<'_>,
     i: usize,
     max: usize,
@@ -785,7 +785,7 @@ fn read_batch_in<A: Serialize + DeserializeOwned>(
 
 /// Same batch envelope, distinct owner descriptor. No legacy scope coercion.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn read_owner_batch(
+pub(super) fn read_owner_batch_exact(
     c: &Connection,
     key: &str,
     owner: &MemoryOwnerIdentity,
@@ -793,7 +793,7 @@ pub(super) fn read_owner_batch(
     id: &str,
     current: u64,
     w: &mut Work,
-) -> Result<BatchBinding> {
+) -> Result<Option<OwnerMaintenanceBatch>> {
     let validate = |a: &OwnerMaintenanceAttempt| {
         a.owner
             .validate()
@@ -816,8 +816,11 @@ pub(super) fn read_owner_batch(
         }
         Ok((a.view_version, a.cut))
     };
-    let b: OwnerMaintenanceBatch = read_batch_in(c, key, window, id, current, w, validate)?
-        .ok_or(StoreError::InvalidStoredData)?;
+    let Some(b): Option<OwnerMaintenanceBatch> =
+        read_batch_in(c, key, window, id, current, w, validate)?
+    else {
+        return Ok(None);
+    };
     // Bind the terminal attempt and batch bidirectionally as well as action,
     // ordinal, kind and graph revision. No source or result bodies are read.
     let descriptor:String=c.query_row("SELECT CASE WHEN typeof(descriptor)='text' AND length(CAST(descriptor AS BLOB))<=32768 THEN descriptor END FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND attempt_id=?4 AND attempt_revision=?5 AND trigger_digest=?6 AND outcome=?7 AND batch_id=?8 AND owner_locator=(SELECT owner_locator FROM record_namespaces WHERE identity=?1)",params![key,window as i64,kind_code(b.attempt.kind),b.attempt.id,b.attempt.revision as i64,b.attempt.trigger_digest,match b.outcome {MaintenanceOutcome::Completed=>"completed",MaintenanceOutcome::NoProgress=>"no_progress",_=>return Err(StoreError::InvalidStoredData)},id],|r|r.get(0))?;
@@ -825,6 +828,20 @@ pub(super) fn read_owner_batch(
     if encode(&b.attempt)? != descriptor {
         return Err(StoreError::InvalidStoredData);
     }
+    Ok(Some(b))
+}
+
+pub(super) fn read_owner_batch(
+    c: &Connection,
+    key: &str,
+    owner: &MemoryOwnerIdentity,
+    window: u64,
+    id: &str,
+    current: u64,
+    w: &mut Work,
+) -> Result<BatchBinding> {
+    let b = read_owner_batch_exact(c, key, owner, window, id, current, w)?
+        .ok_or(StoreError::InvalidStoredData)?;
     Ok(BatchBinding {
         committed_revision: b.committed_revision,
         kind: b.attempt.kind,
@@ -1175,12 +1192,19 @@ pub(super) fn validate_relations(
             }
         }
     }
+    validate_replacement_closure(&graph, w)
+}
+
+pub(super) fn validate_replacement_closure(
+    graph: &BTreeMap<String, (RecordKind, bool, Vec<String>)>,
+    w: &mut Work,
+) -> Result<()> {
     if graph.len() > MAX_MEMBERSHIP_NODES {
         return Err(invalid(ValidationError::RequestTooLarge));
     }
     // Iterative DFS with enter/leave colors. Active nodes terminate old chains.
     let mut finished = BTreeSet::new();
-    for (root, (_, active, edges)) in &graph {
+    for (root, (_, active, edges)) in graph {
         if *active || edges.is_empty() || finished.contains(root) {
             continue;
         }
