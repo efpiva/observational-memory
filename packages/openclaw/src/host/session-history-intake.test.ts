@@ -975,3 +975,159 @@ for (const mode of ["before", "frontier", "lost", "malformed", "stale", "dispose
     else assert.equal(progress.lastResult?.recordIds.length, 1);
   } finally { release.release(); await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
+
+test("common Reflector: one background method reads frozen historical and live originals without progress or source reads", async () => {
+  for (const history of [false, true]) {
+    const x = await fixture(history, 2, true); let access: SessionAccess | undefined;
+    try {
+      const a = await x.attach(x.store, { loadOwnerMemorySelection: async () => orientationNative }); access = a.access;
+      const scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+      const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+      const emptyBefore = await readFile(scoped.databasePath), empty = await access.prepareOwnerReflector!(a.scope);
+      assert.equal(empty.status, "empty"); assert.equal(empty.page.frontier.kind, "end_of_cut");
+      assert.deepEqual(empty.bodies, []); assert.deepEqual(await readFile(scoped.databasePath), emptyBefore);
+      const texts = [" first whole\n", "second whole"];
+      if (history) {
+        for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+        await access.intakeHistory!(a.scope);
+        const unit = await access.prepareHistoricalObserver!(a.scope); assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
+        ok(await x.store.commitInstalledHistoricalObserver({ ...owned, scope: unit.input.descriptor.scope, batchId: "reflector-reader-history",
+          input: unit.input, dispositions: unit.dispositions,
+          records: texts.map((text, i) => priorRecord(`reader-${i}`, text, { kind: "observation", sources: [unit.input.entries[0].source] })) }));
+      } else {
+        const prep = ok(await x.store.prepareInstalledObserver({ ...owned, maxBytes: ownerBytes })); assert.equal(prep.status, "ready"); if (prep.status !== "ready") assert.fail();
+        ok(await x.store.commitInstalledObserver({ ...owned, batchId: "reflector-reader-live", input: prep.input,
+          records: texts.map((text, i) => priorRecord(`reader-${i}`, text, { kind: "observation", sources: [prep.input.messages[0].binding.source] })) }));
+      }
+      await access.dispose();
+      let pages = 0, bodies = 0;
+      const noSource = async (): Promise<never> => assert.fail("Reflector must not hydrate sources or parent memory");
+      const b = await x.attach({ ...x.store, read: noSource, readSourceBound: noSource, readHistoricalEntriesBound: noSource,
+        readSealedHistoricalEntries: noSource, readRecordBound: noSource, readOwnerActiveMemorySnapshot: noSource,
+        async prepareOwnerReflector(r) { pages++; return x.store.prepareOwnerReflector(r); },
+        async readOwnerRecordBound(r) { bodies++; assert.equal(r.header.kind, "observation"); return x.store.readOwnerRecordBound(r); },
+      }, { loadOwnerMemorySelection: async () => orientationNative, loadHistoryIntakeModule: noSource }); access = b.access;
+      const progress = ok(await x.store.readOwnerReflectorProgress(owned)), before = await readFile(scoped.databasePath);
+      const result = await access.prepareOwnerReflector!(b.scope);
+      assert.equal(result.status, "ready"); assert.equal(pages, 1); assert.equal(bodies, 2);
+      assert.deepEqual(result.bodies.map(v => v.record.text), texts);
+      assert.deepEqual(result.bodies.map(v => v.header), result.page.headers);
+      assert.equal(result.page.sourceCut !== null, history); assert.equal(result.page.expectedRevision, "0"); assert.equal(result.page.after, null);
+      assert.equal(result.page.headers[0].lineage[0].kind, "terminal");
+      const edge = result.page.headers[0].lineage[0]; if (edge.kind !== "terminal") assert.fail();
+      assert.equal(edge.reference.origin.kind, history ? "historical_event" : "accepted");
+      assert.ok(Object.isFrozen(result) && Object.isFrozen(result.bodies) && Object.isFrozen(result.page));
+      assert.deepEqual(ok(await x.store.readOwnerReflectorProgress(owned)), progress);
+      assert.deepEqual(await readFile(scoped.databasePath), before);
+      assert.throws(() => access!.prepareOwnerReflector!({ ...b.scope, lineageId: "foreign" }));
+      assert.equal(x.state.reads, history ? 1 : 0);
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("common Reflector: service gate and exact body classification denial issue no body reads", async () => {
+  const x = await fixture(false, 2, true); let access: SessionAccess | undefined;
+  try {
+    const owned = await ownerSeed(x, false, true); let bodies = 0;
+    const runtime: RuntimeStore = { ...x.store, async readOwnerRecordBound(r) { bodies++; return x.store.readOwnerRecordBound(r); } };
+    const before = await readFile(owned.databasePath);
+    for (const mode of ["absent", "actor", "projection", "service"] as const) {
+      const a = await x.attach(runtime, { ...(mode === "absent" ? {} : { loadOwnerMemorySelection: async () => orientationNative }),
+        ...(mode === "actor" ? { assertActorInvocationCurrent() {} } : mode === "projection" ? { assertProjectionInvocationCurrent() {} } : {}) }); access = a.access;
+      if (mode === "service") await assert.rejects(access.prepareOwnerReflector!(a.scope));
+      else assert.equal(access.prepareOwnerReflector, undefined);
+      await access.dispose();
+    }
+    assert.equal(bodies, 0); assert.deepEqual(await readFile(owned.databasePath), before);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("common Reflector: stale lifecycle, progress, page and body withhold the bundle; disposal joins issued reads", async () => {
+  for (const phase of ["close", "session", "reset", "config", "advance", "progress", "page", "body", "missing"] as const) {
+    const x = await fixture(false, 2, true), entered = gate(), release = gate(); let access: SessionAccess | undefined;
+    try {
+      const owned = await ownerSeed(x, false, false, ["first", "second"]); let bodies = 0, pageRead = false;
+      const a = await x.attach({ ...x.store,
+        async prepareOwnerReflector(r) {
+          const reply = await x.store.prepareOwnerReflector(r); pageRead = true;
+          return phase === "page" && reply.status === "ok" ? { ...reply, result: { ...reply.result, expectedRevision: "1" } } : reply;
+        },
+        async readOwnerReflectorProgress(r) {
+          const reply = await x.store.readOwnerReflectorProgress(r);
+          return phase === "progress" && pageRead && reply.status === "ok" ? { ...reply, result: { ...reply.result, revision: "1" } } : reply;
+        },
+        async readOwnerRecordBound(r) {
+          bodies++; const reply = await x.store.readOwnerRecordBound(r);
+          if (phase === "advance") {
+            const page = ok(await x.store.prepareOwnerReflector({ databasePath: owned.databasePath, scope: a.scope,
+              expected: owned.expected, limit: 64, maxBytes: ownerBytes }));
+            ok(await x.store.commitOwnerReflector({ databasePath: owned.databasePath, scope: a.scope,
+              batchId: "reader-concurrent-progress", input: page, records: [] }));
+          }
+          if (phase === "body" && reply.status === "ok" && reply.result) return { ...reply, result: { ...reply.result, record: { ...reply.result.record, text: "corrupt" } } };
+          if (phase === "missing" && reply.status === "ok") return { ...reply, result: null };
+          if (["close", "session", "reset", "config"].includes(phase)) { entered.release(); await release.promise; }
+          return reply;
+        },
+      }, { loadOwnerMemorySelection: async () => orientationNative }); access = a.access;
+      const before = await readFile(owned.databasePath), pending = access.prepareOwnerReflector!(a.scope), rejected = assert.rejects(pending);
+      if (["close", "session", "reset", "config"].includes(phase)) {
+        await entered.promise;
+        let disposing: Promise<void> | undefined, joined = false;
+        if (phase === "close") { disposing = access.dispose().then(() => { joined = true; }); await Promise.resolve(); assert.equal(joined, false); }
+        if (phase === "session") x.f.setSession("replacement");
+        if (phase === "reset") assert.equal((await x.store.resetLocator({ databasePath: owned.databasePath, locator: access.locator })).status, "ok");
+        if (phase === "config") x.f.cfg.plugins.entries["observational-memory"].config.observer = { batchMaxTokens: 1 };
+        release.release(); await disposing;
+      }
+      await rejected; assert.equal(bodies, phase === "page" || phase === "progress" ? 0 : 1);
+      if (phase !== "reset" && phase !== "advance") assert.deepEqual(await readFile(owned.databasePath), before);
+      if (phase === "advance") assert.equal(ok(await x.store.readOwnerReflectorProgress({ databasePath: owned.databasePath,
+        scope: a.scope, expected: owned.expected })).revision, "1");
+    } finally { release.release(); await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("common Reflector: unfinished fragments block, while a preceding frozen prefix survives unrelated graph growth", async () => {
+  const x = await fixture(true, 2); let access: SessionAccess | undefined;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    x.events[1].message.content = "雪".repeat(50000);
+    const a = await x.attach(x.store, { loadOwnerMemorySelection: async () => orientationNative }); access = a.access;
+    await access.intakeHistory!(a.scope);
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    const whole = await access.prepareHistoricalObserver!(a.scope); assert.equal(whole.kind, "whole"); if (whole.kind !== "whole") assert.fail();
+    ok(await x.store.commitInstalledHistoricalObserver({ ...owned, scope: whole.input.descriptor.scope, batchId: "reader-prefix", input: whole.input,
+      dispositions: whole.dispositions, records: [priorRecord("eligible-prefix", "complete original", { kind: "observation", sources: [whole.input.entries[0].source] })] }));
+    const fragment = await access.prepareHistoricalObserver!(a.scope); assert.equal(fragment.kind, "fragment"); if (fragment.kind !== "fragment") assert.fail();
+    ok(await x.store.commitInstalledHistoricalObserverFragment({ ...owned, scope: fragment.input.descriptor.scope, batchId: "reader-partial", input: fragment.input,
+      records: [priorRecord("unfinished-original", "must not read", { kind: "observation", sources: [fragment.sources[0].source] })] }));
+    const next = await access.prepareHistoricalObserver!(a.scope); assert.equal(next.kind, "fragment"); if (next.kind !== "fragment") assert.fail();
+    await access.dispose(); let pages = 0, afterArrival: Buffer | undefined;
+    const b = await x.attach({ ...x.store,
+      async prepareOwnerReflector(r) { pages++; return x.store.prepareOwnerReflector(r); },
+      async readOwnerRecordBound(r) {
+        assert.equal(r.header.id, "eligible-prefix");
+        const body = await x.store.readOwnerRecordBound(r);
+        // A separate synthetic writer adds an ineligible original after page capture.
+        ok(await x.store.commitInstalledHistoricalObserverFragment({ ...owned, scope: next.input.descriptor.scope,
+          batchId: "reader-later-arrival", input: next.input,
+          records: [priorRecord("later-original", "not part of this cut", { kind: "observation", sources: [next.sources[0].source] })] }));
+        afterArrival = await readFile(owned.databasePath);
+        return body;
+      },
+    }, { loadOwnerMemorySelection: async () => orientationNative }); access = b.access;
+    const progress = ok(await x.store.readOwnerReflectorProgress(owned)), prefix = await access.prepareOwnerReflector!(b.scope);
+    assert.equal(prefix.status, "ready"); assert.equal(prefix.page.frontier.kind, "blocked");
+    assert.equal(prefix.page.sourceCut?.observerRevision, "2");
+    assert.deepEqual(prefix.bodies.map(v => v.record.id), ["eligible-prefix"]); assert.equal(pages, 1);
+    assert.ok(afterArrival); assert.deepEqual(await readFile(owned.databasePath), afterArrival);
+    assert.deepEqual(ok(await x.store.readOwnerReflectorProgress(owned)), progress);
+    // Synthetic advancement only to expose the next, empty blocked frontier.
+    ok(await x.store.commitOwnerReflector({ ...scoped, batchId: "reader-examine-prefix", input: prefix.page, records: [] }));
+    const blockedBefore = await readFile(owned.databasePath), blocked = await access.prepareOwnerReflector!(b.scope);
+    assert.equal(blocked.status, "blocked"); assert.equal(blocked.page.frontier.kind, "blocked"); assert.deepEqual(blocked.bodies, []);
+    assert.deepEqual(await readFile(owned.databasePath), blockedBefore);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});

@@ -52,6 +52,8 @@ import type { SessionHistoricalObserverResult } from "./session-history-observer
 import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
 import { prepareSessionOwnerOrientation } from "./session-owner-orientation.ts";
 import type { ProtectedOwnerOrientation } from "./session-owner-orientation.ts";
+import { prepareSessionOwnerReflector } from "./session-owner-reflector.ts";
+import type { ProtectedOwnerReflector } from "./session-owner-reflector.ts";
 
 /** Complete protected evidence at one captured cut, not freshness or model delivery. */
 export interface ProtectedMemoryAccounting {
@@ -113,6 +115,8 @@ export interface SessionAccess {
   publishInstalledObserver?(scope: RuntimeScope): Promise<InstalledObserverPublicationResult>;
   /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
   prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
+  /** Service-only frozen original observations. No model or progress-write grant. */
+  prepareOwnerReflector?(scope: RuntimeScope): Promise<ProtectedOwnerReflector>;
   /** Foreground-only metadata grant. No body read, stage or store capability. */
   forInspectionScope(scope: RuntimeScope): SessionInspectionAccess;
   /** Present only on callback-owned projection attachments. Ordinary forScope refuses there. */
@@ -934,6 +938,11 @@ export async function createSessionAccess(activation: SessionActivation, options
     const binding: SessionAccess = Object.freeze({ locator, identity, signal: controller.signal,
       discoverScopes: () => supervise(discoverScopes),
       ...(!foregroundCurrent && options.loadOwnerMemorySelection ? {
+        prepareOwnerReflector(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionOwnerReflector({ scope, identity, store, revision: env.revision,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe }));
+        },
         prepareOwnerOrientation(value: RuntimeScope) {
           const scope = historyScope(value);
           return supervise(() => prepareSessionOwnerOrientation({ scope, identity, store, revision: env.revision,
