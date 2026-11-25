@@ -28,6 +28,8 @@ fn item(h: &OwnerRecordHeader) -> OwnerVectorInput {
     }
 }
 fn mixed() -> (Fixture, MemoryStore) {
+    // Install historical a/b and examine them through the common reflector before
+    // publishing live c through the positive CAPTURE route required by the writer.
     let mut f = populated();
     clean_examine(&mut f);
     let mut w = writer(&f);
@@ -78,7 +80,8 @@ fn owner_index_mixed_fixed_cuts_reopen_ranking_and_no_maintenance_effects() {
     let rendered = render_owner_current_memory(&captured(&f.historical, original.clone())).unwrap();
     let state = source_state(&f, &w);
     let receipt_count = count(&w.connection, "accepted_receipts");
-    // Consume this source trigger before indexing. An index cut must not rearm it.
+    // A confirmed unpublished failure leaves its source trigger recoverable.
+    // Indexing must change neither that maintenance progress nor its frontier.
     let attempt = w
         .begin_owner_maintenance(
             &original,
@@ -87,7 +90,19 @@ fn owner_index_mixed_fixed_cuts_reopen_ranking_and_no_maintenance_effects() {
             &identity(1),
         )
         .unwrap();
-    w.fail_owner_maintenance(&attempt).unwrap();
+    let failed = w.fail_owner_maintenance(&attempt).unwrap();
+    assert_eq!(failed.outcome, MaintenanceOutcome::Failed);
+    assert!(failed.batch_id.is_none());
+    assert_eq!(
+        w.read_owner_maintenance_attempt(
+            &f.expected.owner,
+            f.expected.active_window,
+            RecordKind::Observation,
+            &attempt.id,
+        )
+        .unwrap(),
+        Some(failed.clone())
+    );
     deny_bodies(&f.historical.connection);
     deny_bodies(&w.connection);
     let outcome = w
@@ -163,16 +178,28 @@ fn owner_index_mixed_fixed_cuts_reopen_ranking_and_no_maintenance_effects() {
     );
     assert_eq!(source_state(&f, &w), state);
     assert_eq!(count(&w.connection, "accepted_receipts"), receipt_count);
+    assert_eq!(
+        w.read_owner_maintenance_attempt(
+            &f.expected.owner,
+            f.expected.active_window,
+            RecordKind::Observation,
+            &attempt.id,
+        )
+        .unwrap(),
+        Some(failed)
+    );
     let after = snapshot(&f, f.expected.active_window, None);
     assert_eq!(after.cut, outcome.revision);
     assert_eq!(after.view_version, original.view_version);
     assert_eq!(after.active, original.active);
-    assert_eq!(
-        w.begin_owner_maintenance(&after, RecordKind::Observation, "after-index", &identity(1)),
-        Err(StoreError::Validation(
-            ValidationError::UnchangedMaintenanceTrigger
-        ))
-    );
+    // A fresh ordinary invocation recovers the failed work on the SAME trigger;
+    // the vector visibility revision is not a new source frontier.
+    let redone = w
+        .begin_owner_maintenance(&after, RecordKind::Observation, "after-index", &identity(1))
+        .unwrap();
+    assert_eq!(redone.trigger_digest, attempt.trigger_digest);
+    assert!(redone.revision > attempt.revision);
+    assert_eq!(redone.cut, outcome.revision);
     // Reopen proves stateless immutable-header continuation, unlike handle cursors.
     reopen(&mut f);
     let rest = f
