@@ -9,9 +9,17 @@ import { projectionRequestDigest, saveProjection as captureSaveProjection, valid
 import type { SelectedProjection, SavedProjection, ProjectionSourceBinding, ProjectionHead, ProjectionSaveReceipt, SaveProjection } from "@efpiva/observational-memory/projection-store-wire";
 import { RUNTIME_STORE_WIRE_VERSION, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store";
+import type { CapturedOwnerMemoryIdentity } from "@efpiva/observational-memory/owner-memory-view";
+import type { prepareSessionOwnerContext } from "./session-owner-context.ts";
 import type { ProtectedProjectionMemory } from "./session-access.ts";
 import type { ProjectionState } from "@efpiva/observational-memory/runtime-store";
 import type { PreparedProjectionSource, ProjectionSourcePreparation } from "./projection-native-source.ts";
+
+export interface PreparedOwnerContext {
+  readonly identity: CapturedOwnerMemoryIdentity;
+  /** Inert assembly only. No replacement selection or removal authority. */
+  expose<T>(consumer: (text: string) => T): Promise<T>;
+}
 
 /** Protected saved evidence only, not native continuity, reduction or provider authority. */
 export interface PreparedSelectedProjection {
@@ -27,6 +35,7 @@ export type ProjectionSaveOutcome = { readonly status: "saved"; readonly head: P
   | { readonly status: "unavailable"; readonly effect: "not_issued" | "not_saved" | "saved" | "unknown" };
 export interface ProjectionScopeAccess {
   readonly scope: Readonly<RuntimeScope>;
+  prepareOwnerContext?(): Promise<PreparedOwnerContext | undefined>;
   prepareProjectionMemory(): Promise<ProtectedProjectionMemory>;
   prepareSelectedProjection(): Promise<SelectedProjectionPreparation>;
   prepareProjectionSource(memory: ProtectedProjectionMemory, selectedTurnCount?: number): Promise<ProjectionSourcePreparation<ProtectedProjectionMemory>>;
@@ -50,6 +59,7 @@ export function ownSelectedProjectionReply(reply: unknown, scope: RuntimeScope):
 /** Uses the attachment's catalog, exact reads, policy boundary and local-effect owner. */
 export function createProjectionScopeAccess(hooks: {
   noteFailure?: ProjectionFailureNote;
+  prepareOwnerContext?: () => ReturnType<typeof prepareSessionOwnerContext>;
   scope: Readonly<RuntimeScope>;
   revision: string;
   live(): void;
@@ -67,6 +77,19 @@ export function createProjectionScopeAccess(hooks: {
   prepareSource<M>(memory: M, state: ProjectionState, saved: ProjectionSourceBinding | undefined, check: () => Promise<void>, selectedTurnCount?: number): Promise<ProjectionSourcePreparation<M>>;
   expose<T>(manifest: InputManifest, digest: string, check: () => Promise<void>, consumer: () => T | Promise<T>): Promise<T>;
 }): ProjectionScopeAccess {
+  const ownerContext = hooks.prepareOwnerContext ? {
+    prepareOwnerContext: () => hooks.supervise(async (): Promise<PreparedOwnerContext | undefined> => {
+      const prepared = await hooks.prepareOwnerContext!(); hooks.live();
+      if (!prepared) return undefined;
+      return Object.freeze({ identity: prepared.identity, expose: <T>(consumer: (text: string) => T) => hooks.supervise(async () => {
+        await prepared.renew(); hooks.live();
+        const result = await hooks.expose(prepared.manifest, prepared.digest, prepared.renew, () => {
+          hooks.live(); return consumer(prepared.text);
+        });
+        await prepared.renew(); hooks.live(); return result;
+      }) });
+    }),
+  } : {};
   // Object identity belongs to this one scope invocation, not to the stored archive.
   const prepared = new WeakSet<PreparedSelectedProjection>();
   const candidates = new WeakSet<ProtectedProjectionMemory>();
@@ -203,5 +226,5 @@ export function createProjectionScopeAccess(hooks: {
       } catch { noteProjection(hooks.noteFailure, "EXPOSURE"); return unavailable(); }
     });
   }
-  return Object.freeze({ scope: hooks.scope, prepareProjectionMemory, prepareSelectedProjection, prepareProjectionSource, revalidateSelectedProjectionSource, saveProjection, exposeSelectedProjection });
+  return Object.freeze({ ...ownerContext, scope: hooks.scope, prepareProjectionMemory, prepareSelectedProjection, prepareProjectionSource, revalidateSelectedProjectionSource, saveProjection, exposeSelectedProjection });
 }

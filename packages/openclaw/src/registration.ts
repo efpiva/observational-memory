@@ -125,6 +125,7 @@ export function registerEnabledCapturePlugin(apiValue: unknown, config: OmConfig
     loadSdk, loadStore: async () => binding.runtimeStore });
   const projection = createProjectionEngineManager({ host, config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore, loadMemoryView: async () => binding, binding,
+    loadOwnerMemoryRendering: async () => ({ renderOwnerCurrentMemory: binding.renderOwnerCurrentMemory.bind(binding) }),
     loadProjectionSdk: dependencies.loadProjectionSdk, loadMemoryPromptSdk: dependencies.loadMemoryPromptSdk, diagnostic });
   const inspection = createInspectionController({ host, config, environment: dependencies.environment,
     loadSdk, loadStore: async () => binding.runtimeStore, serviceStatus: () => memory.status(), telemetryStatus: () => telemetry.status() });

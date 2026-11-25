@@ -5,10 +5,10 @@ import type { NativeBinding } from "@efpiva/observational-memory/bridge";
 import { optionalTargets, own } from "./host/capture-data.ts";
 import { createSessionAccess } from "./host/session-access.ts";
 import type { SessionAccess, SessionAccessOptions, SessionActivation, ProtectedProjectionMemory } from "./host/session-access.ts";
-import type { ProjectionScopeAccess, SelectedProjectionPreparation, PreparedSelectedProjection } from "./host/projection-access.ts";
+import type { PreparedOwnerContext, ProjectionScopeAccess, SelectedProjectionPreparation, PreparedSelectedProjection } from "./host/projection-access.ts";
 import type { PreparedProjectionSource, ProjectionSdk } from "./host/projection-native-source.ts";
 import { ProjectionJsonBudget, mapProjectionAssembly } from "./host/projection-source.ts";
-import { assertProjectionContinuation, projectionAssemblyEstimate, projectionCarrier, projectionContent, projectionMessageSnapshot, recentProjectionTurnCount } from "./host/projection-content.ts";
+import { additiveProjectionMessageSnapshot, assertProjectionContinuation, projectionAssemblyEstimate, projectionCarrier, projectionContent, projectionMessageSnapshot, recentProjectionTurnCount } from "./host/projection-content.ts";
 import { createSourceEnvironment } from "./host/source-environment.ts";
 
 export interface MemoryPromptContext { readonly availableTools: unknown; readonly citationsMode: unknown; readonly agentSessionKey: string }
@@ -51,10 +51,12 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
       // All callback data needed after awaits is captured here, not in a scheduler.
       let key: string, sessionId: string, messages: unknown, frozen: readonly unknown[] | undefined;
       let targets: readonly Record<string, unknown>[], direct: readonly unknown[], signal: AbortSignal | undefined, runtimeContext: unknown;
-      let context: MemoryPromptContext;
+      let context: MemoryPromptContext, tokenBudget: unknown;
       try {
         messages = assemble ? own(params, "messages") : undefined;
         key = id(own(params, "sessionKey")); sessionId = id(own(params, "sessionId"));
+        tokenBudget = assemble && options.config.backfill.enabled && !key.startsWith(`agent:${options.config.worker!.agentId}:`)
+          ? own(params, "tokenBudget") : undefined;
         if (assemble && !Array.isArray(messages)) return unavailable();
         context = { availableTools: own(params, "availableTools"), citationsMode: own(params, "citationsMode"), agentSessionKey: key };
         const runtime = runtimeContext = own(params, "runtimeContext");
@@ -190,8 +192,11 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
         phase = "EXPOSURE"; const carrier = await item.scope.exposeSelectedProjection(selected.memory, projectionCarrier); current();
         return carrier === projectionCarrier(source.memory.rendering.text);
       }
-      async function assembleProjection(access: SessionAccess) {
+      async function assembleProjection(access: SessionAccess, addition?: string) {
         if (!frozen) return undefined;
+        // A marker is only a reason to withhold another insertion, never authority
+        // to expose memory or remove messages. Also covers a cloned second stage.
+        if (options.config.backfill.enabled && JSON.stringify(frozen).includes("<om-context-v2>")) return undefined;
         phase = "CATALOG";
         const scopes = await access.discoverScopes(); current();
         // Mapping is part of eligibility for assembly, unlike compact's baseline.
@@ -213,7 +218,35 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
           eligible = { item: { scope, preparation }, indices: mapped.value.selectedIndices };
           release(source.bundle);
         }
-        if (!eligible) return undefined;
+        if (!eligible) {
+          // Only the callback's actual input budget is evidence. Soft memory and
+          // recent-raw targets, or a model context window, are not available room.
+          if (!options.config.backfill.enabled || !Number.isSafeInteger(tokenBudget) || (tokenBudget as number) <= 0) return undefined;
+          // Unsupported content (for example media) has no pinned input-cost
+          // interpretation here. Preserve it raw rather than infer room for OM.
+          projectionContent(frozen);
+          let owner: PreparedOwnerContext | undefined;
+          for (const s of scopes) {
+            current();
+            const scope = access.forProjectionScope!(s);
+            if (!scope.prepareOwnerContext) return undefined;
+            const prepared = await scope.prepareOwnerContext(); current();
+            if (!prepared) continue;
+            // Multiple source generations may attach the same common owner. A
+            // different owner/window/cut is ambiguous, not a second carrier.
+            if (owner && !same(owner.identity, prepared.identity)) return unavailable();
+            owner ??= prepared;
+          }
+          if (!owner) return undefined;
+          phase = "EXPOSURE";
+          const result = await owner.expose(text => {
+            current();
+            const messages = additiveProjectionMessageSnapshot(frozen!, text);
+            if (projectionAssemblyEstimate(messages, addition) > (tokenBudget as number)) return unavailable();
+            return { messages };
+          });
+          current(); return result;
+        }
         const { item, indices } = eligible;
         phase = "EXPOSURE"; const result = await item.scope.exposeSelectedProjection((item.preparation as { memory: PreparedSelectedProjection }).memory, text => {
           current(); return { messages: projectionMessageSnapshot(frozen!, indices, text) };
@@ -258,7 +291,7 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
           }
           phase = "ATTACH"; const access = await attach(active);
           if (access) {
-            if (assemble) result = await assembleProjection(access);
+            if (assemble) result = await assembleProjection(access, addition);
             else projected = await compact(access);
           }
         } catch (error) {

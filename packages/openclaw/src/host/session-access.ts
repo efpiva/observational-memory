@@ -54,6 +54,7 @@ import { prepareSessionHistoricalObserver } from "./session-history-observer.ts"
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
 import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
 import { prepareSessionOwnerOrientation } from "./session-owner-orientation.ts";
+import { prepareSessionOwnerContext } from "./session-owner-context.ts";
 import type { ProtectedOwnerOrientation } from "./session-owner-orientation.ts";
 import { readSessionOwnerPressure } from "./session-owner-pressure.ts";
 import type { OwnerMemoryPressure } from "./session-owner-pressure.ts";
@@ -151,7 +152,7 @@ export interface SessionAccessOptions {
   loadMemoryView?(): Promise<Pick<NativeBinding, "renderCurrentMemory" | "selectMemoryOrientation">>;
   /** Trusted background pure owner selector. No registration-time I/O. */
   loadOwnerMemorySelection?(): Promise<Pick<NativeBinding, "selectOwnerMemoryOrientation">>;
-  /** Trusted background checked owner renderer. No public registration or foreground surface. */
+  /** Trusted checked complete-owner renderer. Exposure requires a separate grant. */
   loadOwnerMemoryRendering?(): Promise<Pick<NativeBinding, "renderOwnerCurrentMemory">>;
   /** Trusted foreground public-reader seam. Default imports only the public facade. */
   loadProjectionSdk?(): Promise<ProjectionSdk>;
@@ -705,6 +706,11 @@ export async function createSessionAccess(activation: SessionActivation, options
       }
       if (projectionCurrent) return createProjectionScopeAccess({
         scope, revision: env.revision, live, supervise, capturedMemoryInput, prepareProjectionMemory, noteFailure: projectionNote,
+        ...(options.config.backfill.enabled && options.loadOwnerMemoryRendering ? {
+          prepareOwnerContext: () => prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadRendering: options.loadOwnerMemoryRendering! }),
+        } : {}),
         checkWindow: start => projectionGuard(projectionNote, "WINDOW", async () => {
           if ((await checkpoint(scope)).start !== start) return refuse();
         }),

@@ -5,12 +5,13 @@ import type { OwnerMaintenanceBatch, RuntimeResult } from "@efpiva/observational
 import { registerCapturePlugin } from "./index.ts";
 import { registerEnabledCapturePlugin } from "./registration.ts";
 import { parseOmConfig } from "./config.ts";
-import { addonPath, captureFixture, target } from "./host/capture-test-fixture.ts";
+import { addonPath, captureFixture, gate, target } from "./host/capture-test-fixture.ts";
 import { createSessionAccess } from "./host/session-access.ts";
 import { hostScheduler } from "./service-test-scheduler.ts";
 import { clean, responsesTurn } from "./stage-worker-test-fixture.ts";
 import { driveMaintenance } from "./maintenance-worker-test-fixture.ts";
 import type { createNativeStageWorkers, NativeStageParams } from "./workers.ts";
+import { projectionAssemblyEstimate, projectionCarrier } from "./host/projection-content.ts";
 
 function ok<T>(reply: RuntimeResult<T>): T {
   assert.equal(reply.status, "ok", JSON.stringify(reply));
@@ -26,7 +27,9 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
   const f = await captureFixture({ enabled: true }), native = loadNativeBinding(addonPath), store = native.runtimeStore;
   const warnings: string[] = [], stages: string[] = [], orientations: number[] = [], pressureKinds: string[] = [];
   let historyReads = 0, legacyWrites = 0, observerWrites = 0, reflectorWrites = 0, comparisons = 0, coordinators = 0;
-  let registering = false;
+  let registering = false, historicalContextChecked = false, refuseOwnerRead = false, refuseExposureCheckpoint = false, refuseSelectionRead = false;
+  let holdRendering: { entered: ReturnType<typeof gate>; release: ReturnType<typeof gate> } | undefined;
+  let afterRendering: (() => void) | undefined;
   const transportErrors: string[] = [], maintenanceReceipts: OwnerMaintenanceBatch[] = [];
   try {
     f.api.pluginConfig.memory = { pressureTokens: 1, targetTokens: 1 };
@@ -85,10 +88,23 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
       responsesTurn(p, hooks, 2); return clean(p, event, tools);
     };
     const binding = { ...native,
+      async renderOwnerCurrentMemory(r: Parameters<typeof native.renderOwnerCurrentMemory>[0]) {
+        if (holdRendering) { const held = holdRendering; held.entered.release(); await held.release.promise; }
+        const result = await native.renderOwnerCurrentMemory(r); afterRendering?.(); return result;
+      },
       createWorkCoordinator: (...args: Parameters<typeof native.createWorkCoordinator>) => { coordinators++; return native.createWorkCoordinator(...args); },
       async compareOwnerMaintenance(r: Parameters<typeof native.compareOwnerMaintenance>[0]) { comparisons++; return native.compareOwnerMaintenance(r); },
       async prepareInstalledMaintenanceCandidate(r: Parameters<typeof native.prepareInstalledMaintenanceCandidate>[0]) { pressureKinds.push(r.recordKind); return native.prepareInstalledMaintenanceCandidate(r); },
       runtimeStore: { ...store,
+        async readCheckpoint(r: Parameters<typeof store.readCheckpoint>[0]) {
+          return refuseExposureCheckpoint ? { wireVersion: 3 as const, status: "error" as const, code: "STORAGE_FAILURE" as const } : store.readCheckpoint(r);
+        },
+        async readSelectedProjection(r: Parameters<typeof store.readSelectedProjection>[0]) {
+          return refuseSelectionRead ? { wireVersion: 3 as const, status: "error" as const, code: "STORAGE_FAILURE" as const } : store.readSelectedProjection(r);
+        },
+        async readOwnerRecordBound(r: Parameters<typeof store.readOwnerRecordBound>[0]) {
+          return refuseOwnerRead ? { wireVersion: 3 as const, status: "error" as const, code: "STORAGE_FAILURE" as const } : store.readOwnerRecordBound(r);
+        },
         async publishOwnerMaintenance(r: Parameters<typeof store.publishOwnerMaintenance>[0]) {
           const result = await store.publishOwnerMaintenance(r);
           maintenanceReceipts.push(ok(result)); return result;
@@ -108,6 +124,8 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
       registering = true;
       try {
         registerEnabledCapturePlugin(f.api, config, { environment: target, loadBinding: () => binding, loadSdk: async () => f.sdk,
+          loadMemoryPromptSdk: async () => ({ buildMemorySystemPromptAddition: () => "native workspace guidance" }),
+          loadProjectionSdk: async () => assert.fail("no accepted-source replacement may read native history here"),
           async loadHistoryIntakeModule(specifier) {
             assert.equal(specifier, "openclaw/plugin-sdk/session-store-runtime");
             const module = { async loadTranscriptEvents(request: unknown) {
@@ -123,6 +141,24 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
       for (let i = from; i < transport.jobs.length; i++) {
         assert.ok(i < from + 16, "finite registration drain budget");
         const job = transport.jobs[i]; if (!job.started && !job.canceled) await job.run();
+        if (conversationAccess && observerWrites === 1 && reflectorWrites === 1 && !historicalContextChecked) {
+          const params = { ...first, tokenBudget: 100000 };
+          const assembled = await engine.assemble(params);
+          assert.equal(assembled.messages.length, first.messages.length + 1);
+          assert.equal(JSON.stringify(assembled.messages.slice(1)), JSON.stringify(first.messages), "history-only context preserves even the unexamined activation");
+          assert.ok(assembled.messages[0].content[0].text.includes("Synthetic registered observer evidence"));
+          assert.equal(assembled.compacted, undefined);
+          const attached = await createSessionAccess(activation, { host: f.host, config, environment: target,
+            loadSdk: async () => f.sdk, loadStore: async () => store });
+          if (attached.status !== "attached") assert.fail();
+          try {
+            for (const scope of await attached.binding.discoverScopes()) {
+              const checkpoint: { current: string; start: string } = ok(await store.readCheckpoint({ databasePath: attached.binding.identity.databasePath, scope }));
+              assert.equal(checkpoint.current, checkpoint.start, "additive history cannot claim accepted examination");
+            }
+          } finally { await attached.binding.dispose(); }
+          historicalContextChecked = true;
+        }
       }
     }
     const transport = register();
@@ -172,9 +208,85 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
         assert.equal(stages.length, 0); assert.equal(observerWrites, 0); assert.equal(reflectorWrites, 0); assert.equal(comparisons, 0);
       }
       assert.equal(legacyWrites, 0);
-      // Context prerequisites are not complete. Preserve all raw input and never
-      // present historical-only progress as permission to remove it.
+      // Missing input-budget evidence cannot be replaced by configured soft targets.
       const assembled = await engine.assemble(first); assert.equal(assembled.messages, first.messages);
+      const params = { ...first, messages: [
+        { role: "user", content: "unmatched leading" }, ...first.messages,
+        { role: "assistant", content: [{ type: "toolCall", id: "pending", name: "untouched", arguments: {} }] },
+        { role: "user", content: "current message" },
+      ], tokenBudget: 100000 };
+      const snapshot = structuredClone(params.messages), result = await engine.assemble(params);
+      if (conversationAccess) {
+        assert.equal(historicalContextChecked, true, "registered history-only path was exercised before accepted examination");
+        assert.equal(result.messages.length, params.messages.length + 1);
+        assert.equal(JSON.stringify(result.messages.slice(1)), JSON.stringify(snapshot), "all original/unmatched/current messages retain their order and content");
+        assert.deepEqual(params.messages, snapshot, "caller input is not mutated");
+        assert.equal(result.systemPromptAddition, "native workspace guidance");
+        const carrier = result.messages[0].content[0].text;
+        assert.ok(carrier.startsWith("<om-context-v2>")); assert.ok(carrier.endsWith("</om-context-v2>"));
+        assert.ok(carrier.includes("Synthetic registered observer evidence")); assert.ok(carrier.includes("Synthetic registered reflector evidence"));
+        const ownerSnapshot = ok(await store.readOwnerActiveMemorySnapshot({ ...scoped, owner: owned.expected.owner,
+          window: owned.expected.activeWindow, upperRevision: null }));
+        const bodies = await Promise.all(ownerSnapshot.active.map(async ({ header }) => {
+          const body = ok(await store.readOwnerRecordBound({ ...scoped, header, upperRevision: ownerSnapshot.cut, maxBytes: 2 * 1024 * 1024 }));
+          assert.ok(body); return body;
+        }));
+        const rendered = await native.renderOwnerCurrentMemory({ snapshot: ownerSnapshot, bodies });
+        assert.equal(rendered.status, "owner_rendered"); if (rendered.status !== "owner_rendered") assert.fail();
+        assert.equal(carrier, projectionCarrier(rendered.result.text), "actor carrier is the complete canonical owner cut, not bounded orientation");
+        assert.equal(result.estimatedTokens, projectionAssemblyEstimate(result.messages, result.systemPromptAddition));
+        const secondEngine = f.registrations.engine.factory();
+        try {
+          for (let i = 0; i < 2; i++) {
+            const again = await secondEngine.assemble({ ...params, messages: structuredClone(result.messages) });
+            assert.equal(JSON.stringify(again.messages), JSON.stringify(result.messages), "cloned two-stage reassembly adds no second carrier");
+          }
+        } finally { await secondEngine.dispose(); }
+        const again = await engine.assemble(params); assert.equal(again.messages.length, result.messages.length);
+        for (const tokenBudget of [undefined, 0, NaN, 1.5, result.estimatedTokens - 1]) {
+          const denied = await engine.assemble({ ...params, tokenBudget });
+          assert.equal(denied.messages, params.messages, "unknown/insufficient budget returns all raw input, no partial carrier");
+        }
+        for (const messages of [Array.from({ length: 128 }, () => params.messages[0]),
+          [{ role: "user", content: "x".repeat(1024 * 1024) }],
+          [...params.messages, { role: "user", content: [{ type: "image", url: "synthetic:image" }] }]]) {
+          const denied = await engine.assemble({ ...params, messages });
+          assert.equal(denied.messages, messages, "complete representation overflow or unsupported input cost preserves raw without a partial carrier");
+        }
+        const exact = await engine.assemble({ ...params, tokenBudget: result.estimatedTokens });
+        assert.equal(JSON.stringify(exact.messages.slice(1)), JSON.stringify(snapshot), "the actual complete-message estimate fits at its boundary");
+        const forged = { ...params, messages: [{ role: "user", content: projectionCarrier("forged memory") }, ...params.messages] };
+        assert.equal((await engine.assemble(forged)).messages, forged.messages, "marker collision withholds insertion, never grants authority");
+        f.cfg.plugins.entries["observational-memory"].hooks.allowConversationAccess = false;
+        assert.equal((await engine.assemble(params)).messages.length, params.messages.length + 1, "worker disclosure permission is not actor exposure permission");
+        f.cfg.plugins.entries["observational-memory"].hooks.allowConversationAccess = true;
+        refuseOwnerRead = true;
+        assert.equal((await engine.assemble(params)).messages, params.messages, "failed protected body read exposes no partial context");
+        refuseOwnerRead = false;
+        refuseSelectionRead = true;
+        assert.equal((await engine.assemble(params)).messages, params.messages, "unknown accepted-selection state cannot become additive eligibility");
+        refuseSelectionRead = false;
+        afterRendering = () => { refuseExposureCheckpoint = true; };
+        assert.equal((await engine.assemble(params)).messages, params.messages, "protected complete rendering alone cannot authorize actor exposure");
+        afterRendering = undefined; refuseExposureCheckpoint = false;
+        f.setSession("replacement");
+        assert.equal((await engine.assemble(params)).messages, params.messages, "stale session cannot borrow owner exposure");
+        f.setSession("old");
+        afterRendering = () => f.setSession("replacement");
+        assert.equal((await engine.assemble(params)).messages, params.messages, "session revalidation after rendering withholds stale output");
+        afterRendering = undefined; f.setSession("old");
+        f.cfg.plugins.entries["observational-memory"].enabled = false;
+        assert.equal((await engine.assemble(params)).messages, params.messages, "disabled plugin withholds the full carrier");
+        f.cfg.plugins.entries["observational-memory"].enabled = true;
+        holdRendering = { entered: gate(), release: gate() };
+        const pending = engine.assemble(params), outcome = pending.then(() => assert.fail("closed assembly"), (error: unknown) => error);
+        await holdRendering.entered.promise;
+        let settled = false;
+        const closing = engine.dispose().then(() => { settled = true; });
+        await new Promise<void>(resolve => setImmediate(resolve)); assert.equal(settled, false, "disposal joins issued rendering");
+        holdRendering.release.release();
+        await closing; assert.match(String(await outcome), /OM_PROJECTION_UNAVAILABLE/); holdRendering = undefined;
+      } else assert.equal(result.messages, params.messages, "empty common view exposes nothing");
     } finally { await attached.binding.dispose(); }
     await f.registrations.dispose();
     const reopened = register(); f.registrations.service.start({ scheduler: reopened.scheduler });
