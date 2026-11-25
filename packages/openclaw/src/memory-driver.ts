@@ -1,4 +1,4 @@
-import type { createMaintenancePass } from "./maintenance-pass.ts";
+import type { createMaintenancePass, MaintenancePassResult } from "./maintenance-pass.ts";
 import type { ServiceDriveContext } from "./service.ts";
 import type { WorkOutcome } from "@efpiva/observational-memory/work-coordinator";
 
@@ -7,7 +7,7 @@ export type MemoryDriverDiagnostic = "OM_MEMORY_DRIVER_CANCELLED" | "OM_MEMORY_D
 /** One finite composition. Service owns effect closure; Rust owns wake/exclusion. */
 export function createMemoryDriver(options: {
   readonly extraction: (context: ServiceDriveContext) => Promise<WorkOutcome>;
-  readonly maintenance: ReturnType<typeof createMaintenancePass>;
+  readonly maintenance: (context: Parameters<ReturnType<typeof createMaintenancePass>>[0]) => Promise<Pick<MaintenancePassResult, "status">>;
   readonly diagnostic: (code: MemoryDriverDiagnostic) => void;
 }): (context: ServiceDriveContext) => Promise<WorkOutcome> {
   const extraction = options.extraction.bind(options), maintenance = options.maintenance.bind(options);
