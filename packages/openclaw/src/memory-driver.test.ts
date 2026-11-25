@@ -25,6 +25,7 @@ function fixture() {
   function context(d: WorkDispatch = dispatch): ServiceDriveContext {
     return { dispatch: d, signal: controller.signal,
       access: Object.freeze({}) as ServiceDriveContext["access"], binding: Object.freeze({}) as ServiceDriveContext["binding"],
+      check() { assert.equal(controller.signal.aborted, false); },
       refresh() { refreshes++; const r = owner.refresh(d.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch; } };
   }
   function finish(outcome: WorkOutcome, d = dispatch) {
@@ -46,8 +47,8 @@ test("bound callbacks await extraction then observation then fresh reflection wi
       assert.deepEqual(Object.keys(c).sort(), ["access", "kind", "scope", "signal"]);
       assert.equal(c.access, context.binding); assert.equal(c.scope, context.dispatch.scope); assert.equal(c.signal, context.signal);
       order.push(c.kind);
-      if (c.kind === "observation") { assert.equal(f.refreshes(), 2); observing.release(); await observed.promise; state = 1; }
-      else { assert.equal(f.refreshes(), 3); assert.equal(state, 1); reflecting.release(); await reflection.promise; }
+      if (c.kind === "observation") { assert.equal(f.refreshes(), 1); observing.release(); await observed.promise; state = 1; }
+      else { assert.equal(f.refreshes(), 1); assert.equal(state, 1); reflecting.release(); await reflection.promise; }
       return skipped;
     }, diagnostic() { assert.fail("unexpected diagnostic"); },
   };
@@ -60,7 +61,7 @@ test("bound callbacks await extraction then observation then fresh reflection wi
     options.maintenance = async () => { assert.fail("replaced callback"); };
     source.release(); await observing.promise; assert.deepEqual(order, ["extraction", "observation"]); assert.equal(settled, false);
     observed.release(); await reflecting.promise; assert.deepEqual(order, ["extraction", "observation", "reflection"]); assert.equal(settled, false);
-    reflection.release(); assert.equal(await running, "caught_up"); assert.equal(f.refreshes(), 4);
+    reflection.release(); assert.equal(await running, "caught_up"); assert.equal(f.refreshes(), 2);
     assert.equal(f.finish("caught_up").pendingCount, 0);
   } finally { source.release(); observed.release(); reflection.release(); f.owner.close(); }
 });
@@ -101,7 +102,33 @@ for (const phase of ["extraction", "observation", "reflection"] as const) test(`
       maintenance: async ({ kind }) => { calls.push(kind); return kind === phase ? unconfirmed : skipped; }, diagnostic() { assert.fail(); } })(f.context());
     assert.equal(outcome, "failed");
     assert.deepEqual(calls, phase === "extraction" ? ["extraction"] : phase === "observation" ? ["extraction", "observation"] : ["extraction", "observation", "reflection"]);
-    assert.equal(f.refreshes(), calls.length); assert.deepEqual(f.finish(outcome).dispatches, []);
+    assert.equal(f.refreshes(), 1); assert.deepEqual(f.finish(outcome).dispatches, []);
+  } finally { f.owner.close(); }
+});
+
+for (const failedKind of ["observation", "reflection"] as const) for (const failure of ["unconfirmed", "throw"] as const) test(`new wake before ${failedKind} boundary survives ${failure} without yielding`, async () => {
+  const f = fixture(), calls: string[] = []; let fail = true;
+  const arrive = () => { assert.deepEqual(f.wake().dispatches, []); };
+  const driver = createMemoryDriver({
+    async extraction() { calls.push("extraction"); if (fail && failedKind === "observation") arrive(); return "caught_up"; },
+    async maintenance({ kind }) {
+      calls.push(kind);
+      if (fail && kind === failedKind) {
+        fail = false;
+        if (failure === "throw") throw Error("synthetic lost reply");
+        return unconfirmed;
+      }
+      if (fail && failedKind === "reflection") arrive();
+      return skipped;
+    }, diagnostic() {},
+  });
+  try {
+    const result = await driver(f.context()); assert.equal(result, "failed");
+    assert.deepEqual(calls, ["extraction", "observation", ...(failedKind === "reflection" ? ["reflection"] : [])]);
+    const done = f.finish(result); assert.equal(done.dispatches.length, 1);
+    const next = done.dispatches[0]; assert.notEqual(next.attempt, f.dispatch.attempt); assert.notEqual(next.wake, f.dispatch.wake);
+    assert.equal(await driver(f.context(next)), "caught_up");
+    const settled = f.finish("caught_up", next); assert.equal(settled.pendingCount, 0); assert.deepEqual(settled.dispatches, []);
   } finally { f.owner.close(); }
 });
 
@@ -114,10 +141,10 @@ for (const arrival of ["extraction", "observation", "reflection", "final-refresh
     const context = f.context();
     if (arrival === "final-refresh") {
       const refresh = context.refresh;
-      context.refresh = () => { if (f.refreshes() === 3) arrive(); return refresh(); };
+      context.refresh = () => { if (f.refreshes() === 1) arrive(); return refresh(); };
     }
     const outcome = await driver(context); assert.equal(outcome, "yield");
-    // All four refreshes have consumed the new wake, so caught_up would lose it.
+    // Final refresh consumed the new wake, so caught_up would lose it.
     assert.notEqual(f.owner.refresh(f.dispatch.attempt).status, "error");
     const done = f.finish(outcome); assert.equal(done.dispatches.length, 1); assert.equal(done.pendingCount, 1);
     const next = done.dispatches[0]; assert.notEqual(next.attempt, f.dispatch.attempt); assert.notEqual(next.wake, f.dispatch.wake);

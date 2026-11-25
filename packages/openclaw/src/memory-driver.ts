@@ -1,4 +1,4 @@
-import type { createMaintenancePass } from "./maintenance-pass.ts";
+import type { createMaintenancePass, MaintenancePassResult } from "./maintenance-pass.ts";
 import type { ServiceDriveContext } from "./service.ts";
 import type { WorkOutcome } from "@efpiva/observational-memory/work-coordinator";
 
@@ -7,7 +7,7 @@ export type MemoryDriverDiagnostic = "OM_MEMORY_DRIVER_CANCELLED" | "OM_MEMORY_D
 /** One finite composition. Service owns effect closure; Rust owns wake/exclusion. */
 export function createMemoryDriver(options: {
   readonly extraction: (context: ServiceDriveContext) => Promise<WorkOutcome>;
-  readonly maintenance: ReturnType<typeof createMaintenancePass>;
+  readonly maintenance: (context: Parameters<ReturnType<typeof createMaintenancePass>>[0]) => Promise<Pick<MaintenancePassResult, "status">>;
   readonly diagnostic: (code: MemoryDriverDiagnostic) => void;
 }): (context: ServiceDriveContext) => Promise<WorkOutcome> {
   const extraction = options.extraction.bind(options), maintenance = options.maintenance.bind(options);
@@ -25,7 +25,10 @@ export function createMemoryDriver(options: {
       if (extracted === "failed") return "failed";
       let refused = false;
       for (const kind of ["observation", "reflection"] as const) {
-        refresh();
+        if (context.signal.aborted) throw new Error("OM_MEMORY_DRIVER_CANCELLED");
+        // Maintenance does not read new source input. Leave its wake unobserved
+        // so an uncertain exit cannot park input that extraction never read.
+        context.check();
         const result = await maintenance({ access: context.binding, scope: context.dispatch.scope, kind, signal: context.signal });
         if (result.status === "unconfirmed") return "failed";
         refused ||= result.status === "refused";

@@ -84,6 +84,7 @@ async function extractionPass(binding: SessionAccess, scope: RuntimeScope) {
     const wake = owner.wake(scope); assert.equal(wake.status, "ok"); if (wake.status !== "ok") assert.fail();
     const dispatch = wake.dispatches[0]; assert.ok(dispatch);
     const context: ServiceDriveContext = { dispatch, binding, access: binding.forScope(scope), signal: binding.signal,
+      check() { assert.equal(binding.signal.aborted, false); },
       refresh() { const r = owner.refresh(dispatch.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch; } };
     const result = await createInstalledExtractionDriver()(context);
     const finished = owner.finish(dispatch.attempt, result); assert.equal(finished.status, "ok");

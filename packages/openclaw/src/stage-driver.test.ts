@@ -79,7 +79,7 @@ async function fixture(options: {
   } });
   const result = { f, store, consumer, binding, access, scope, owner, workers, driver, requests, calls, prompts, diagnostics, details,
     context(override: Partial<SessionScopeAccess> = {}): ServiceDriveContext {
-      return { dispatch, access: { ...access, ...override }, binding, signal: binding.signal, refresh() {
+      return { dispatch, access: { ...access, ...override }, binding, signal: binding.signal, check() { assert.equal(binding.signal.aborted, false); }, refresh() {
         const r = owner.refresh(dispatch.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch;
       } };
     },
