@@ -68,10 +68,11 @@ for (const stage of ["observer", "reflector"] as const) test(`actual ${stage} ca
   const input = await request(stage); const c = candidate(await binding.prepareStageCandidate(input));
   assert.equal(c.completeness, "unassessed"); assert.equal(c.inputAccounting, "constructed_candidate_only"); assert.equal(c.tokenFit, "unassessed");
   assert.equal(c.requestBytes, Buffer.byteLength(c.systemPrompt) + Buffer.byteLength(c.body) + Buffer.byteLength(JSON.stringify(c.tools)));
-  assert.equal(c.promptVersion, `om-${stage}-v4`);
-  const prompt = readFileSync(new URL(`../../../crates/om-core/prompts/om-${stage}-v4.txt`, import.meta.url), "utf8");
+  assert.equal(c.promptVersion, `om-${stage}-v5`);
+  const prompt = readFileSync(new URL(`../../../crates/om-core/prompts/om-${stage}-v5.txt`, import.meta.url), "utf8")
+    + readFileSync(new URL("../../../crates/om-core/prompts/om-evidence-guidance-v1.txt", import.meta.url), "utf8");
   assert.equal(c.systemPrompt, prompt);
-  assert.equal(createHash("sha256").update(prompt).digest("hex"), stage === "observer" ? "27197c1bdb0566f0513f58dbfe94ce7a55dbd18f2df0227091b58c5ecb977c16" : "ab32ff70160c8315c4611cb794cbb48e89dcf0a3a0310057e689b8321cc1dfaf");
+  assert.equal(createHash("sha256").update(prompt).digest("hex"), stage === "observer" ? "f03e80f4f20cf8ad307070bc5332cad36af3f84ad4e4af40a9508a74d2884859" : "6a921cc17f18dab813fdae171d98c5d7c4be8381d4aee7d86c2164b0412182af");
   const expected = expectedManifest(stage);
   assert.deepEqual(c.inputInventory.map(({ role, ...rest }) => ({ kind: role, ...rest })), expected);
   assert.ok(Object.isFrozen(c)); assert.ok(Object.isFrozen(c.inputInventory[0].scope)); assert.ok(Object.isFrozen(c.tools[1].inputSchema));
@@ -127,20 +128,53 @@ for (const stage of ["observer", "reflector"] as const) test(`actual ${stage} ca
   const q = createPolicyBoundary(scope, host, factory); assert.equal(q.status, "allowed"); if (q.status !== "allowed") assert.fail();
   try { assert.deepEqual(await q.value.admitClassification({ manifest: expected, proposed: nc }), { status: "denied", code: "classification_mode" }); } finally { q.value.dispose(); }
 });
-for (const stage of ["observer", "reflector"] as const) test(`historical ${stage} candidate has explicit unknown acceptance, fixed prompt and unchanged recorder inventory`, async () => {
-  const normal = { ...await request(stage), orientation: [] };
+for (const stage of ["observer", "reflector"] as const) test(`${stage} provenance changes only framing, not actual prompt bytes, orientation, tools, recorder or accounting rules`, async () => {
+  const normal = await request(stage);
   const provenance = { kind: "historical_snapshot" as const, acceptance: "acceptance_unknown" as const };
   const input = { ...normal, provenance };
   const base = candidate(await binding.prepareStageCandidate(normal));
   const c = candidate(await binding.prepareStageCandidate(input));
-  assert.equal(c.promptVersion, `om-${stage}-historical-v2`);
-  const supplement = readFileSync(new URL("../../../crates/om-core/prompts/om-historical-v1.txt", import.meta.url), "utf8");
-  assert.equal(c.systemPrompt, base.systemPrompt + supplement);
+  assert.equal(c.promptVersion, `om-${stage}-v5`); assert.equal(c.promptVersion, base.promptVersion);
+  assert.equal(c.systemPrompt, base.systemPrompt);
   assert.deepEqual(c.tools, base.tools); assert.deepEqual(c.recorderRequest, base.recorderRequest); assert.deepEqual(c.inputInventory, base.inputInventory);
-  const body = JSON.parse(c.body); assert.deepEqual(body.provenance, provenance); assert.deepEqual(body.orientation, []);
+  assert.deepEqual(c.excluded, base.excluded);
+  assert.equal(c.requestBytes - base.requestBytes, Buffer.byteLength(c.body) - Buffer.byteLength(base.body));
+  const body = JSON.parse(c.body); assert.deepEqual(body.provenance, provenance); assert.deepEqual(body.orientation, normal.orientation.map(bodyView));
   delete body.provenance; assert.deepEqual(body, JSON.parse(base.body)); assert.equal("provenance" in JSON.parse(base.body), false);
-  const r = await recorder(c); assert.equal((await r.submit(JSON.stringify(proposal(stage)))).status, "complete");
-  assert.equal((await r.finish("clean")).status, "draft");
+  for (const [prepared, framed] of [[base, normal], [c, input]] as const) {
+    assert.equal(prepared.completeness, "unassessed"); assert.equal(prepared.inputAccounting, "constructed_candidate_only"); assert.equal(prepared.tokenFit, "unassessed");
+    assert.equal(prepared.requestBytes, Buffer.byteLength(prepared.systemPrompt) + Buffer.byteLength(prepared.body) + Buffer.byteLength(JSON.stringify(prepared.tools)));
+    candidate(await binding.prepareStageCandidate({ ...framed, maxOutputBytes: prepared.requestBytes }));
+    assert.deepEqual(await binding.prepareStageCandidate({ ...framed, maxOutputBytes: prepared.requestBytes - 1 }), { wireVersion: 1, status: "error", code: "CANNOT_FIT" });
+    const r = await recorder(prepared);
+    assert.equal((await r.preflight([stage === "observer" ? "source-a" : "observation-a"])).status, "ok");
+    for (const orientation of normal.orientation) {
+      assert.equal((await r.preflight([orientation.id])).status, "error");
+      assert.equal((await r.submit(JSON.stringify(proposal(stage, [orientation.id])))).status, "error");
+    }
+    assert.equal((await r.submit(JSON.stringify(proposal(stage)))).status, "complete");
+    const finished = await r.finish("clean"); assert.equal(finished.status, "draft");
+    if (finished.status !== "draft") assert.fail();
+    if (stage === "observer") {
+      assert.equal(normal.stage, "observer"); if (normal.stage !== "observer") assert.fail();
+      assert.deepEqual((finished.records[0] as { sources: unknown }).sources, [normal.sources[0].source]);
+    } else assert.deepEqual((finished.records[0] as { observations: unknown }).observations, [{ scope, id: "observation-a", recordKind: "observation" }]);
+    // Exact scope equality and the same classification/ID/combined memory limits
+    // apply on both the facade and direct native boundary, without relabeling.
+    const refusals: Array<[(r: any) => void, string]> = [
+      [(r) => { r.orientation[0].id = stage === "observer" ? "source-a" : "observation-a"; }, "DUPLICATE_REFERENCE"],
+      [(r) => { r.orientation[0].classification = { kind: "uncertain", catalogId: null, labelIds: [], basis: null, explanation: "not safe" }; }, "UNSUPPORTED_POLICY"],
+      [(r) => { r.classificationMode = "required"; }, "UNSUPPORTED_POLICY"],
+      [(r) => { r.orientation = Array.from({ length: 65 }, (_, i) => memory(`orientation-${i}`)); }, "INVALID_REQUEST"],
+      [(r) => { r.orientation[0].text = "x".repeat(65536); }, "CANNOT_FIT"],
+      ...Object.keys(scope).map(field => [(r: any) => { r.orientation[0].scope[field] = "foreign"; }, "FOREIGN_SCOPE"] as [(r: any) => void, string]),
+    ];
+    for (const [change, code] of refusals) {
+      const changed = structuredClone(framed); change(changed);
+      assert.deepEqual(await binding.prepareStageCandidate(changed), { wireVersion: 1, status: "error", code });
+      assert.equal(JSON.parse(await raw.prepareStageCandidate(toWire(changed))).code, code);
+    }
+  }
   const captured = structuredClone(input); const pending = binding.prepareStageCandidate(captured);
   (captured.provenance as any).acceptance = "accepted";
   assert.deepEqual(JSON.parse(candidate(await pending).body).provenance, provenance);
@@ -154,8 +188,6 @@ for (const stage of ["observer", "reflector"] as const) test(`historical ${stage
   const withGetter = { ...input, provenance: { kind: "historical_snapshot", get acceptance() { touched = true; return "acceptance_unknown"; } } };
   assert.deepEqual(await binding.prepareStageCandidate(withGetter as any), { wireVersion: 1, status: "error", code: "INVALID_REQUEST" });
   assert.equal(touched, false);
-  assert.deepEqual(await binding.prepareStageCandidate({ ...input, orientation: [memory("orientation")] }), { wireVersion: 1, status: "error", code: "INVALID_REQUEST" });
-  assert.equal(JSON.parse(await raw.prepareStageCandidate(toWire({ ...input, orientation: [memory("orientation")] }))).code, "INVALID_REQUEST");
   const valid = JSON.parse(await raw.prepareStageCandidate(toWire(input)));
   for (const change of [
     (v: any) => { const b = JSON.parse(v.body); delete b.provenance; v.body = JSON.stringify(b); },
@@ -197,7 +229,7 @@ for (const stage of ["observer", "reflector"] as const) test(`invented ${stage} 
     for (const historical of [false, true]) {
       const framed = historical ? { ...input, provenance: { kind: "historical_snapshot" as const, acceptance: "acceptance_unknown" as const } } : input;
       const c = candidate(await binding.prepareStageCandidate(framed));
-      assert.equal(c.promptVersion, `om-${stage}-${historical ? "historical-v2" : "v4"}`);
+      assert.equal(c.promptVersion, `om-${stage}-v5`);
       assert.deepEqual(c.tools, base.tools); assert.deepEqual(c.recorderRequest, base.recorderRequest);
       assert.deepEqual(c.inputInventory, base.inputInventory);
       const b = JSON.parse(c.body); assert.deepEqual(b.orientation, []);
@@ -235,12 +267,14 @@ for (const stage of ["observer", "reflector"] as const) test(`invented ${stage} 
   }
 });
 for (const stage of ["observer", "reflector"] as const) test(`old ${stage} prompt versions refuse rather than relabel`, async () => {
-  const ordinary = { ...await request(stage), orientation: [] };
+  const ordinary = await request(stage);
   for (const historical of [false, true]) {
     const input = historical ? { ...ordinary, provenance: { kind: "historical_snapshot" as const, acceptance: "acceptance_unknown" as const } } : ordinary;
     const reply = JSON.parse(await raw.prepareStageCandidate(toWire(input)));
-    reply.promptVersion = `om-${stage}-${historical ? "historical-v1" : "v3"}`;
-    assert.deepEqual(await prepareStageCandidate(() => JSON.stringify(reply), input), { wireVersion: 1, status: "error", code: "INVALID_REPLY" });
+    for (const version of ["v1", "v2", "v3", "v4", "historical-v1", "historical-v2"]) {
+      reply.promptVersion = `om-${stage}-${version}`;
+      assert.deepEqual(await prepareStageCandidate(() => JSON.stringify(reply), input), { wireVersion: 1, status: "error", code: "INVALID_REPLY" });
+    }
   }
 });
 test("emitted full schemas agree with real recorder examples, empty/inability and terminal withholding", async () => {

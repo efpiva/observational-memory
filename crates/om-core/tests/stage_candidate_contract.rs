@@ -55,13 +55,10 @@ fn refused(r: CandidateInput, expected: CandidateError) {
     }
 }
 #[test]
-fn historical_candidates_have_exact_provenance_prompt_and_unchanged_tools() {
+fn provenance_changes_only_body_framing_not_stage_prompt_orientation_or_tools() {
     for observer in [true, false] {
-        let mut normal = request(observer);
-        normal.orientation.clear();
-        let baseline = prepare_stage_candidate(normal).unwrap();
+        let baseline = prepare_stage_candidate(request(observer)).unwrap();
         let mut historical = request(observer);
-        historical.orientation.clear();
         historical.provenance = Some(CandidateProvenance::HistoricalSnapshot {
             acceptance: HistoricalAcceptance::AcceptanceUnknown,
         });
@@ -71,7 +68,8 @@ fn historical_candidates_have_exact_provenance_prompt_and_unchanged_tools() {
             body["provenance"],
             json!({"kind":"historical_snapshot","acceptance":"acceptance_unknown"})
         );
-        assert_eq!(body["orientation"], json!([]));
+        assert_eq!(body["orientation"][0]["id"], "orientation");
+        assert_eq!(body["orientation"][0]["text"], view("orientation").text);
         body.as_object_mut().unwrap().remove("provenance");
         assert_eq!(body, serde_json::from_str::<Value>(&baseline.body).unwrap());
         assert!(!baseline.body.contains("provenance"));
@@ -81,18 +79,40 @@ fn historical_candidates_have_exact_provenance_prompt_and_unchanged_tools() {
         assert_eq!(
             candidate.prompt_version,
             if observer {
-                "om-observer-historical-v2"
+                "om-observer-v5"
             } else {
-                "om-reflector-historical-v2"
+                "om-reflector-v5"
             }
         );
+        assert_eq!(candidate.prompt_version, baseline.prompt_version);
+        assert_eq!(candidate.system_prompt, baseline.system_prompt);
+        let stage_text = if observer {
+            include_str!("../prompts/om-observer-v5.txt")
+        } else {
+            include_str!("../prompts/om-reflector-v5.txt")
+        };
         assert_eq!(
             candidate.system_prompt,
             format!(
                 "{}{}",
-                baseline.system_prompt,
-                include_str!("../prompts/om-historical-v1.txt")
+                stage_text,
+                include_str!("../prompts/om-evidence-guidance-v1.txt")
             )
+        );
+        assert_eq!(
+            candidate.request_bytes - baseline.request_bytes,
+            candidate.body.len() - baseline.body.len()
+        );
+        assert_eq!(candidate.status, baseline.status);
+        assert_eq!(candidate.completeness, baseline.completeness);
+        assert_eq!(candidate.input_accounting, baseline.input_accounting);
+        assert_eq!(candidate.token_fit, baseline.token_fit);
+        assert_eq!(
+            candidate.recorder_request["references"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
         assert_eq!(
             candidate.request_bytes,
@@ -100,11 +120,41 @@ fn historical_candidates_have_exact_provenance_prompt_and_unchanged_tools() {
                 + candidate.body.len()
                 + serde_json::to_string(&candidate.tools).unwrap().len()
         );
-        let mut bad = request(observer);
-        bad.provenance = Some(CandidateProvenance::HistoricalSnapshot {
-            acceptance: HistoricalAcceptance::AcceptanceUnknown,
-        });
-        refused(bad, CandidateError::InvalidRequest);
+        for provenance in [
+            None,
+            Some(CandidateProvenance::HistoricalSnapshot {
+                acceptance: HistoricalAcceptance::AcceptanceUnknown,
+            }),
+        ] {
+            let mut r = request(observer);
+            r.provenance = provenance;
+            let bytes = prepare_stage_candidate(r).unwrap().request_bytes;
+            let mut r = request(observer);
+            r.provenance = provenance;
+            r.max_output_bytes = bytes;
+            assert!(prepare_stage_candidate(r).is_ok());
+            let mut r = request(observer);
+            r.provenance = provenance;
+            r.max_output_bytes = bytes - 1;
+            refused(r, CandidateError::CannotFit);
+            let mut r = request(observer);
+            r.provenance = provenance;
+            r.orientation[0].scope.native_generation = Some("foreign".into());
+            refused(r, CandidateError::ForeignScope);
+            let mut r = request(observer);
+            r.provenance = provenance;
+            r.orientation[0].id = if observer { "source" } else { "observation" }.into();
+            refused(r, CandidateError::DuplicateReference);
+            let mut r = request(observer);
+            r.provenance = provenance;
+            r.orientation[0].text = "x".repeat(65536);
+            r.orientation.push(view("second-orientation"));
+            refused(r, CandidateError::CannotFit);
+            let mut r = request(observer);
+            r.provenance = provenance;
+            r.orientation = (0..65).map(|i| view(&format!("orientation-{i}"))).collect();
+            refused(r, CandidateError::CannotFit);
+        }
     }
 }
 // Structural checks only. Expected/forbidden meanings are a human-review rubric,
@@ -158,13 +208,7 @@ fn fidelity_cases_preserve_exact_evidence_and_citations_without_review_rubric() 
                     )
                 };
                 let c = prepare_stage_candidate(r).unwrap();
-                assert_eq!(
-                    c.prompt_version,
-                    format!(
-                        "om-{stage}-{}",
-                        if historical { "historical-v2" } else { "v4" }
-                    )
-                );
+                assert_eq!(c.prompt_version, format!("om-{stage}-v5"));
                 let b: Value = serde_json::from_str(&c.body).unwrap();
                 assert_eq!(b["orientation"], json!([]));
                 for (i, text) in texts.iter().enumerate() {

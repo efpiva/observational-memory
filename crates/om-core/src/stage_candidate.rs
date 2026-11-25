@@ -15,8 +15,17 @@ use std::{
 
 pub const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
-pub const OBSERVER_PROMPT: &str = include_str!("../prompts/om-observer-v4.txt");
-pub const REFLECTOR_PROMPT: &str = include_str!("../prompts/om-reflector-v4.txt");
+// Immutable stage instructions, including the same non-authority guidance for
+// every arrival. Provenance binds evidence; it never selects instructions.
+pub const OBSERVER_PROMPT: &str = concat!(
+    include_str!("../prompts/om-observer-v5.txt"),
+    include_str!("../prompts/om-evidence-guidance-v1.txt")
+);
+pub const REFLECTOR_PROMPT: &str = concat!(
+    include_str!("../prompts/om-reflector-v5.txt"),
+    include_str!("../prompts/om-evidence-guidance-v1.txt")
+);
+// Frozen prior-version evidence only; never selected by the constructor.
 pub const OBSERVER_HISTORICAL_PROMPT: &str = concat!(
     include_str!("../prompts/om-observer-v4.txt"),
     include_str!("../prompts/om-historical-v1.txt")
@@ -218,9 +227,6 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
     if input.max_output_bytes == 0 || input.max_output_bytes > MAX_REQUEST_BYTES {
         return Err(CandidateError::InvalidRequest);
     }
-    if input.provenance.is_some() && !input.orientation.is_empty() {
-        return Err(CandidateError::InvalidRequest);
-    }
     if input.orientation.len() > 64 {
         return Err(CandidateError::CannotFit);
     }
@@ -267,11 +273,9 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
             (Stage::Reflector, "reflector", REFLECTOR_PROMPT)
         }
     };
-    let (prompt_version, prompt) = match (stage, input.provenance.is_some()) {
-        (Stage::Observer, true) => ("om-observer-historical-v2", OBSERVER_HISTORICAL_PROMPT),
-        (Stage::Reflector, true) => ("om-reflector-historical-v2", REFLECTOR_HISTORICAL_PROMPT),
-        (Stage::Observer, false) => ("om-observer-v4", prompt),
-        (Stage::Reflector, false) => ("om-reflector-v4", prompt),
+    let prompt_version = match stage {
+        Stage::Observer => "om-observer-v5",
+        Stage::Reflector => "om-reflector-v5",
     };
     for v in &input.orientation {
         check_view(v, &input.scope, &mut ids, &mut memory_bytes)?;

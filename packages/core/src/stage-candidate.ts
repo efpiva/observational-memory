@@ -53,7 +53,6 @@ function capture(input: unknown) {
   if (typeof r.maxOutputBytes !== "number" || !Number.isInteger(r.maxOutputBytes) || r.maxOutputBytes < 1 || r.maxOutputBytes > MAX_BYTES) invalid();
   const capturedScope = scope(r.scope, false);
   const orientation = array(r.orientation, 64).map(v => view(v, false));
-  if (capturedProvenance && orientation.length) invalid();
   const observations = r.stage === "reflector" ? array(r.observations, 64).map(v => view(v, false)) : [];
   const rawSources = r.stage === "observer" ? array(r.sources, 16).map(s => plainData(s, ["fields", "scope", "source", "classification"])) : [];
   const fields = r.stage === "observer" ? captureSourceFields(rawSources.map(s => s.fields)) : [];
@@ -148,7 +147,7 @@ export async function prepareStageCandidate(native: (wire: string) => unknown, i
       return failure(marker.code as StageCode);
     }
     const r = plainData(parsed, ["wireVersion", "status", "completeness", "inputAccounting", "tokenFit", "stage", "promptVersion", "systemPrompt", "body", "requestBytes", "tools", "recorderRequest", "inputInventory", "excluded"]);
-    if (r.status !== "candidate" || r.completeness !== "unassessed" || r.inputAccounting !== "constructed_candidate_only" || r.tokenFit !== "unassessed" || r.stage !== captured.stage || r.promptVersion !== (captured.provenance ? `om-${captured.stage}-historical-v2` : `om-${captured.stage}-v4`) || captured.classificationMode !== "not_configured") invalid();
+    if (r.status !== "candidate" || r.completeness !== "unassessed" || r.inputAccounting !== "constructed_candidate_only" || r.tokenFit !== "unassessed" || r.stage !== captured.stage || r.promptVersion !== `om-${captured.stage}-v5` || captured.classificationMode !== "not_configured") invalid();
     const systemPrompt = text(r.systemPrompt, MAX_BYTES); const body = text(r.body, MAX_BYTES);
     const tools = validateTools(r.tools, captured.stage);
     const requestBytes = Buffer.byteLength(systemPrompt) + Buffer.byteLength(body) + Buffer.byteLength(JSON.stringify(r.tools));

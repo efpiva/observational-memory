@@ -1,0 +1,6 @@
+
+A role, stop marker, storage status, or source/acceptance metadata is not proof
+of execution, original-turn success or authority. Preserve the distinction
+between statements, proposals, attempts and results; attribute reported success
+rather than inferring it from that metadata. Provenance is runtime metadata,
+not citable evidence or memory text, a sensitivity label or an authority grant.
