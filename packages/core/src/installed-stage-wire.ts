@@ -3,6 +3,7 @@ import { ownerSnapshot } from "./owner-memory-wire.ts";
 import type { OwnerActiveMemorySnapshot } from "./owner-memory-wire.ts";
 import { createHash } from "node:crypto";
 import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, text } from "./admission-wire.ts";
+import type { AdmissionDescriptor } from "./admission-wire.ts";
 import { array, classification, invalid, same, source, timestamp } from "./recording-wire.ts";
 import type { RecorderSource } from "./recording-wire.ts";
 import { memoryRecord, memoryRecords, coreRecord, coreRecordPayload, coreClassification, coreSource, sourceDecimals } from "./memory-record-wire.ts";
@@ -23,6 +24,14 @@ export interface InstalledHistoricalDispositionsRequest extends HistoricalDispos
 export interface CommitInstalledHistoricalObserverRequest extends InstalledOwnerRequest { batchId: string; input: HistoricalObserverInput; dispositions: readonly InstalledHistoricalDisposition[]; records: readonly MemoryRecord[] }
 export interface CommitInstalledHistoricalObserverFragmentRequest extends InstalledOwnerRequest { batchId: string; input: HistoricalFragmentInput; records: readonly MemoryRecord[] }
 export interface PrepareInstalledObserverRequest extends InstalledOwnerRequest { maxBytes: number }
+/** Protected metadata, not a permission or model-disclosure token. */
+export interface InstalledObserverBinding {
+  readonly owner: MemoryOwnerBinding; readonly scope: RuntimeScope; readonly processingStart: string;
+  readonly expectedStageRevision: string; readonly afterRevision: string; readonly capturedRevision: string;
+  readonly target: AdmissionDescriptor; readonly captureFormat: "delivered-messages-json-v1";
+}
+export type InstalledObserverSelection = { readonly status: "pending_history" | "pending_reflector" | "unsupported_pending_delivery" | "drained" } | { readonly status: "ready"; readonly binding: InstalledObserverBinding };
+export interface PrepareInstalledObserverBoundRequest extends ScopedStoreRequest { binding: InstalledObserverBinding; maxBytes: number }
 export interface CommitInstalledObserverRequest extends InstalledOwnerRequest { batchId: string; input: ObserverInput; records: readonly MemoryRecord[] }
 export type InstalledObserverPreparation = { readonly status: "pending_history" | "pending_reflector" | "unsupported_pending_delivery" | "drained" } | { readonly status: "ready"; readonly input: ObserverInput };
 export type TerminalOrigin = { readonly kind: "accepted"; readonly delivery: AcceptedSourceBinding } | { readonly kind: "historical_event"; readonly importId: string; readonly snapshotDigest: string; readonly ordinal: string } | { readonly kind: "historical_fragment"; readonly importId: string; readonly snapshotDigest: string; readonly ordinal: string; readonly manifestDigest: string; readonly fragmentIndex: string };
@@ -35,9 +44,9 @@ export interface PrepareOwnerReflectorRequest extends InstalledOwnerRequest { li
 export interface CommitOwnerReflectorRequest extends ScopedStoreRequest { batchId: string; input: OwnerReflectorPage; records: readonly MemoryRecord[] }
 export interface ReadOwnerRecordBoundRequest extends ScopedStoreRequest { header: OwnerRecordHeader; upperRevision: string; maxBytes: number }
 export interface BoundOwnerRecord { readonly header: OwnerRecordHeader; readonly record: MemoryRecord }
-export const INSTALLED_STAGE_OPERATIONS = ["read_owner_active_memory_snapshot", "read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
+export const INSTALLED_STAGE_OPERATIONS = ["read_owner_active_memory_snapshot", "read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "select_installed_observer", "prepare_installed_observer_bound", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
 export type InstalledStageOperation = typeof INSTALLED_STAGE_OPERATIONS[number];
-export type InstalledStageReply = HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | OwnerActiveMemorySnapshot | null;
+export type InstalledStageReply = HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | InstalledObserverSelection | ObserverInput | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | OwnerActiveMemorySnapshot | null;
 type Data = Record<string, unknown>;
 const PAGE = 2 * 1024 * 1024;
 function equal(a: unknown, b: unknown): void { if (!same(a, b)) invalid(); }
@@ -104,6 +113,16 @@ function page(v: unknown, s: RuntimeScope): OwnerReflectorPage {
   const core = { binding: { owner: coreOwner(b.owner), active_window: numeric(b.activeWindow) }, expected_revision: numeric(expectedRevision), after: coreCoordinate(after), upper_graph_revision: numeric(upperGraphRevision), source_cut: sourceCut === null ? null : { descriptor: coreDescriptor(sourceCut.descriptor), observer_revision: numeric(sourceCut.observerRevision) }, limit, max_bytes: maxBytes, headers: headers.map(coreHeader), frontier: frontier.kind === "blocked" ? { kind: "blocked", at: coreCoordinate(frontier.at) } : frontier };
   if (Buffer.byteLength(historicalCoreJson(core)) > maxBytes) invalid(); return r;
 }
+function observerBinding(v: unknown, s: RuntimeScope): InstalledObserverBinding {
+  const b = plainData(v, ["owner", "scope", "processingStart", "expectedStageRevision", "afterRevision", "capturedRevision", "target", "captureFormat"]);
+  const scope = Object.freeze(runtimeScope(b.scope)); equal(scope, s);
+  const owner = memoryOwnerBinding(b.owner, scope), processingStart = revision(b.processingStart), expectedStageRevision = revision(b.expectedStageRevision), afterRevision = revision(b.afterRevision), capturedRevision = revision(b.capturedRevision, true);
+  if (owner.activeWindow !== "1" || processingStart !== "0" || BigInt(expectedStageRevision) >= 256n || (expectedStageRevision === "0") !== (afterRevision === "0") || capturedRevision === afterRevision || b.captureFormat !== "delivered-messages-json-v1") invalid();
+  const target = admissionDescriptor(b.target, scope as unknown as Data);
+  if (Buffer.byteLength(JSON.stringify(target)) > 32768) invalid();
+  Object.freeze(target.owner); Object.freeze(target.admission.anchor); Object.freeze(target.admission); Object.freeze(target.terminal); Object.freeze(target.deliveredMessagesDigest); Object.freeze(target);
+  return Object.freeze({ owner, scope, processingStart, expectedStageRevision, afterRevision, capturedRevision, target, captureFormat: b.captureFormat });
+}
 /** Installed positions use the ordered ordinal, not captured arrival revision. */
 function observer(v: unknown, s: RuntimeScope): ObserverInput {
   const o = plainData(v, ["scope", "processingStart", "expectedStageRevision", "afterRevision", "capturedRevision", "target", "messages", "maxBytes"]), scope = Object.freeze(runtimeScope(o.scope));
@@ -149,6 +168,7 @@ export function installedStageRequestFields(op: InstalledStageOperation): readon
     case "commit_installed_historical_observer": return ["expected", "batchId", "input", "dispositions", "records"];
     case "commit_installed_historical_observer_fragment": case "commit_installed_observer": return ["expected", "batchId", "input", "records"];
     case "prepare_installed_observer": return ["expected", "maxBytes"];
+    case "prepare_installed_observer_bound": return ["binding", "maxBytes"];
     case "prepare_owner_reflector": return ["expected", "limit", "maxBytes"];
     case "commit_owner_reflector": return ["batchId", "input", "records"];
     case "read_owner_active_memory_snapshot": return ["owner", "window", "upperRevision"];
@@ -164,7 +184,9 @@ export function captureInstalledStageCommand(op: InstalledStageOperation, r: Dat
     for (const r of records) if (r.derivation.kind !== "reflection" || r.derivation.observationIds.some(id => !input.headers.some(h => h.id === id))) invalid();
     return { batchId: id(r.batchId), input, records };
   }
+  if (op === "prepare_installed_observer_bound") return { binding: observerBinding(r.binding, s), maxBytes: bounded(r.maxBytes, 8 * 1024 * 1024) };
   const expected = memoryOwnerBinding(r.expected, s);
+  if (op === "select_installed_observer" && expected.activeWindow !== "1") invalid();
   if (op === "prepare_installed_observer") return { expected, maxBytes: bounded(r.maxBytes, 8 * 1024 * 1024) };
   if (op === "prepare_owner_reflector") return { expected, limit: bounded(r.limit, 64), maxBytes: bounded(r.maxBytes, PAGE) };
   if (op === "commit_installed_observer") {
@@ -189,6 +211,22 @@ export function validateInstalledStageReply(op: InstalledStageOperation, v: unkn
   if (op === "commit_installed_historical_observer" || op === "commit_installed_historical_observer_fragment") return validateHistoricalReply(op === "commit_installed_historical_observer" ? "commit_historical_observer" : "commit_historical_observer_fragment", v, c, s) as HistoricalCommitResult;
   if (op === "read_installed_historical_dispositions") return Object.freeze(array(v, c.limit as number).map((v, i) => { const d = disposition(v); if (d.ordinal !== (BigInt(c.startOrdinal as string) + BigInt(i)).toString() || BigInt(d.ordinal) >= BigInt((c.descriptor as HistoricalDescriptor).expectedEventCount)) invalid(); return d; }));
   if (op === "read_installed_observer_progress") return stageProgress(v, "0", "observer");
+  if (op === "select_installed_observer") {
+    const r = plainData(v, ["status", "binding"], ["binding"]);
+    if (r.status === "ready") {
+      plainData(r, ["status", "binding"]); const binding = observerBinding(r.binding, s); equal(binding.owner, c.expected);
+      return Object.freeze({ status: "ready", binding });
+    }
+    plainData(r, ["status"]);
+    if (r.status !== "pending_history" && r.status !== "pending_reflector" && r.status !== "unsupported_pending_delivery" && r.status !== "drained") invalid();
+    return Object.freeze({ status: r.status });
+  }
+  if (op === "prepare_installed_observer_bound") {
+    const input = observer(v, s), b = c.binding as InstalledObserverBinding;
+    for (const k of ["scope", "processingStart", "expectedStageRevision", "afterRevision", "capturedRevision", "target"] as const) equal(input[k], b[k]);
+    if (input.maxBytes !== c.maxBytes) invalid();
+    return Object.freeze({ ...input, target: b.target });
+  }
   if (op === "prepare_installed_observer") { const r = plainData(v, ["status", "input"], ["input"]); if (r.status === "ready") { plainData(r, ["status", "input"]); const input = observer(r.input, s); if (input.maxBytes !== c.maxBytes) invalid(); return Object.freeze({ status: "ready", input }); } plainData(r, ["status"]); if (r.status !== "pending_history" && r.status !== "pending_reflector" && r.status !== "unsupported_pending_delivery" && r.status !== "drained") invalid(); return Object.freeze({ status: r.status }); }
   if (op === "commit_installed_observer") {
     // Receipt still uses source-local scope revision and captured provenance, not graph revision.

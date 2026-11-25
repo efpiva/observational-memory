@@ -2,7 +2,7 @@ import { parseOwnerReply } from "./owner-memory-wire.ts";
 import type { ReadOwnerActiveMemorySnapshotRequest, OwnerActiveMemorySnapshot } from "./owner-memory-wire.ts";
 import { isAbsolute } from "node:path";
 import { INSTALLED_STAGE_OPERATIONS, installedStageRequestFields, captureInstalledStageCommand, validateInstalledStageReply } from "./installed-stage-wire.ts";
-import type { InstalledStageOperation, InstalledStageReply, InstalledHistoricalProgressRequest, InstalledHistoricalDispositionsRequest, CommitInstalledHistoricalObserverRequest, CommitInstalledHistoricalObserverFragmentRequest, PrepareInstalledObserverRequest, CommitInstalledObserverRequest, PrepareOwnerReflectorRequest, CommitOwnerReflectorRequest, ReadOwnerRecordBoundRequest, InstalledHistoricalDisposition, InstalledObserverPreparation, OwnerReflectorPage, OwnerReflectorProgress, OwnerReflectorCommitResult, BoundOwnerRecord } from "./installed-stage-wire.ts";
+import type { InstalledStageOperation, InstalledStageReply, InstalledHistoricalProgressRequest, InstalledHistoricalDispositionsRequest, CommitInstalledHistoricalObserverRequest, CommitInstalledHistoricalObserverFragmentRequest, PrepareInstalledObserverRequest, CommitInstalledObserverRequest, PrepareOwnerReflectorRequest, CommitOwnerReflectorRequest, ReadOwnerRecordBoundRequest, InstalledHistoricalDisposition, InstalledObserverPreparation, InstalledObserverSelection, PrepareInstalledObserverBoundRequest, OwnerReflectorPage, OwnerReflectorProgress, OwnerReflectorCommitResult, BoundOwnerRecord } from "./installed-stage-wire.ts";
 import { INSTALLED_OPERATIONS, installedRequestFields, captureInstalledCommand, validateInstalledReply } from "./installed-intake-wire.ts";
 import type { InstalledOperation, InstalledReply, InstalledOwnerRequest, InstalledCaptureRequest, BindBackfillImportRequest, MemoryOwnerBinding, BackfillBoundary, BackfillImportBinding, BackfillImportOutcome, BackfillCaptureOutcome } from "./installed-intake-wire.ts";
 import type { HistoricalFragmentPlan } from "./historical-fragment-wire.ts";
@@ -75,6 +75,10 @@ export interface RuntimeStore {
   commitInstalledHistoricalObserverFragment(input: CommitInstalledHistoricalObserverFragmentRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
   readInstalledObserverProgress(input: InstalledOwnerRequest): Promise<RuntimeResult<StageProgress>>;
   prepareInstalledObserver(input: PrepareInstalledObserverRequest): Promise<RuntimeResult<InstalledObserverPreparation>>;
+  /** Metadata only. Holding this selection does not authorize hydration. */
+  selectInstalledObserver(input: InstalledOwnerRequest): Promise<RuntimeResult<InstalledObserverSelection>>;
+  /** Exact revalidation and hydration share one native read transaction. */
+  prepareInstalledObserverBound(input: PrepareInstalledObserverBoundRequest): Promise<RuntimeResult<ObserverInput>>;
   commitInstalledObserver(input: CommitInstalledObserverRequest): Promise<RuntimeResult<StageCommitResult>>;
   readOwnerReflectorProgress(input: InstalledOwnerRequest): Promise<RuntimeResult<OwnerReflectorProgress>>;
   /** Metadata only. Authorize each exact header before the separate body read. */

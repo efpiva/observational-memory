@@ -17,13 +17,13 @@ import { prepareInstalledHistoricalObserverUnit } from "./historical-observer-un
 import type { HistoricalObserverUnit } from "./historical-observer-unit.ts";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 import { selectInstalledHistoricalEntryFields, HISTORICAL_SELECTION_PROFILE } from "./source-prepare.ts";
-const addon = fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
+const addon = process.env.OM_TEST_ADDON ?? fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
 const native = loadNativeBinding(addon), raw = createRequire(import.meta.url)(addon) as { runtimeStoreCommand(s: string): Promise<string>; prepareMemoryView(s: string): Promise<string> };
 const maxBytes = 2097152, sha = (s: string) => createHash("sha256").update(s).digest("hex");
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") assert.fail(); return r.result; }
 const setup: BackfillSetup = { setupId: "installed", profileId: "synthetic", configId: "config", sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: "5" };
 function record(id: string, derivation: MemoryRecord["derivation"]): MemoryRecord { return { id, text: "synthetic checkpoint result", metadata: { sourceTime: { kind: "unknown" }, eventTime: { kind: "unix_millis", value: "9223372036854775807" }, importance: "high", proposedClassification: { kind: "classified", catalogId: "catalog", labelIds: ["label"], basis: "inherited", explanation: null }, admittedClassification: { kind: "classified", catalogId: "catalog", labelIds: ["label"], basis: "inherited", explanation: null }, policyRevision: null, explanation: null }, derivation }; }
-async function fixture(live = false, fragmented = false, invented?: readonly Record<string, unknown>[]) {
+async function fixture(live = false, fragmented = false, invented?: readonly Record<string, unknown>[], optionalBindings = false) {
   const dir = mkdtempSync(join(tmpdir(), "om-installed-stage-")), databasePath = join(dir, "memory.sqlite"), store = native.runtimeStore;
   const locator = { hostNamespace: "synthetic", agentId: "agent", nativeStoreId: "native", sessionKey: "key", sessionId: "session" };
   const a = await store.acquire({ databasePath, locator, nativeGeneration: "generation" }); if (a.status !== "ok") assert.fail();
@@ -31,7 +31,13 @@ async function fixture(live = false, fragmented = false, invented?: readonly Rec
   function capture(n: number) {
     const anchor = { agentId: scope.agentId, sessionId: scope.sessionId, sessionKey: scope.sessionKey, generation: scope.nativeGeneration!, storePath: "/synthetic/logical.sqlite", entryId: `user-${n}`, rawSeq: 10 + n * 2, effectiveParentId: n ? `end-${n - 1}` : "old-2", activeMessagePosition: 10 + n * 2 };
     const turn = ownTurn({ advancementKey: `turn-${n}`, admission: { ...anchor, logicalTurnId: `turn-${n}`, role: "user" }, terminal: { ...anchor, entryId: `end-${n}`, rawSeq: anchor.rawSeq + 1, activeMessagePosition: anchor.activeMessagePosition + 1, effectiveParentId: anchor.entryId }, sessionId: scope.sessionId, sessionKey: scope.sessionKey, messages: [{ role: "user", content: `synthetic accepted ${n}` }] });
-    return { ...owned, setup, target: descriptor(turn, scope.nativeStoreId), captureFormat: "delivered-messages-json-v1" as const, messagesJson: turn.messagesJson };
+    const target = descriptor(turn, scope.nativeStoreId);
+    if (optionalBindings) {
+      target.admission.anchor.idempotencyKey = `admission-${n}`; target.terminal.idempotencyKey = `terminal-${n}`;
+      target.admission.anchor.sequence = (18446744073709551600n + BigInt(n) * 2n).toString();
+      target.terminal.sequence = (18446744073709551601n + BigInt(n) * 2n).toString();
+    }
+    return { ...owned, setup, target, captureFormat: "delivered-messages-json-v1" as const, messagesJson: turn.messagesJson };
   }
   const first = capture(0), c = live ? ok(await store.captureTurnInstalledLive(first)) : ok(await store.captureTurnWithBackfill(first));
   let described: { databasePath: string; scope: typeof scope; expected: typeof expected; descriptor: HistoricalDescriptor } | null = null;
@@ -61,6 +67,76 @@ async function fixture(live = false, fragmented = false, invented?: readonly Rec
   const historicalOwned = { databasePath, scope: described?.scope ?? scope, expected };
   return { dir, databasePath, store, scoped, scope, owned, expected, capture, described, historicalOwned, historyInput, ready, page, clean() { rmSync(dir, { recursive: true, force: true }); } };
 }
+
+test("ordered delivery: exact metadata selection and bound hydration share both startup modes", async () => {
+  for (const live of [false, true]) {
+    const f = await fixture(live, false, undefined, true);
+    const save = (n: number) => { const c = f.capture(n); return f.store.capture({ ...f.scoped, target: c.target, captureFormat: c.captureFormat, messagesJson: c.messagesJson }); };
+    try {
+      if (!live) {
+        assert.deepEqual(ok(await f.store.selectInstalledObserver(f.owned)), { status: "pending_history" });
+        const input = await f.historyInput("0", 3);
+        ok(await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned, batchId: "selection-history", input,
+          dispositions: [{ ordinal: "0", disposition: { kind: "excluded", reason: "before_lookback" } }, { ordinal: "1", disposition: { kind: "examined" } }, { ordinal: "2", disposition: { kind: "excluded", reason: "generated_summary" } }],
+          records: [record("selection-history", { kind: "observation", sources: [input.entries[1].source] })] }));
+        assert.deepEqual(ok(await f.store.selectInstalledObserver(f.owned)), { status: "pending_reflector" });
+        ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "selection-reflection", input: await f.page(), records: [] }));
+      }
+      const selected = ok(await f.store.selectInstalledObserver(f.owned)); assert.equal(selected.status, "ready"); if (selected.status !== "ready") assert.fail();
+      const binding = selected.binding, before = readFileSync(f.databasePath), plain = await f.ready();
+      assert.deepEqual(ok(await f.store.prepareInstalledObserverBound({ ...f.scoped, binding, maxBytes })), plain);
+      assert.equal(binding.scope.nativeGeneration, "generation"); assert.equal(binding.target.admission.anchor.idempotencyKey, "admission-0");
+      assert.equal(binding.target.admission.anchor.sequence, "18446744073709551600"); assert.equal(binding.target.terminal.idempotencyKey, "terminal-0");
+      assert.ok(Object.isFrozen(binding.target.admission.anchor));
+      assert.deepEqual(readFileSync(f.databasePath), before);
+      ok(await save(2)); // benign C arrival cannot stale A
+      const reopened = loadNativeBinding(addon).runtimeStore;
+      assert.deepEqual(ok(await reopened.selectInstalledObserver(f.owned)), selected);
+      assert.deepEqual(ok(await reopened.prepareInstalledObserverBound({ ...f.scoped, binding, maxBytes })), plain);
+      const forged = structuredClone(binding); forged.target.terminal.idempotencyKey = "altered-optional";
+      assert.equal((await reopened.prepareInstalledObserverBound({ ...f.scoped, binding: forged, maxBytes })).status, "error");
+      const wire = { wireVersion: 3, databasePath: f.databasePath, command: { operation: "prepare_installed_observer_bound", scope: f.scope, binding, maxBytes } };
+      for (const change of [(w: any) => { delete w.command.binding.target.terminal.idempotencyKey; }, (w: any) => { w.command.binding.capturedRevision = 1; }, (w: any) => { w.command.binding.authorized = true; }, (w: any) => { w.command.binding.target.deliveredMessagesDigest.scheme = "sha256"; }]) {
+        const w = structuredClone(wire); change(w); assert.equal(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(w))).code, "INVALID_REQUEST");
+      }
+      ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: "selection-A", input: plain, records: [] }));
+      assert.equal((await reopened.prepareInstalledObserverBound({ ...f.scoped, binding, maxBytes })).status, "error");
+      assert.deepEqual(ok(await reopened.selectInstalledObserver(f.owned)), { status: "unsupported_pending_delivery" });
+      ok(await save(1));
+      for (const id of ["turn-1", "turn-2"]) {
+        const next = ok(await reopened.selectInstalledObserver(f.owned)); if (next.status !== "ready") assert.fail();
+        const input = ok(await reopened.prepareInstalledObserverBound({ ...f.scoped, binding: next.binding, maxBytes }));
+        assert.equal(input.target.advancementId, id);
+        ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: id, input, records: [] }));
+      }
+      assert.deepEqual(ok(await reopened.selectInstalledObserver(f.owned)), { status: "drained" });
+    } finally { f.clean(); }
+  }
+});
+
+test("ordered delivery: validated facade rejects spliced replies and owns the selection before awaits", async () => {
+  const f = await fixture(true);
+  try {
+    const selected = ok(await f.store.selectInstalledObserver(f.owned)); if (selected.status !== "ready") assert.fail();
+    const binding = selected.binding, input = await f.ready(), request = { ...f.scoped, binding, maxBytes };
+    const selectionReply = { wireVersion: 3, status: "ok", operation: "select_installed_observer", scope: f.scope, result: selected };
+    for (const change of [(r: any) => { r.result.binding.scope.lineageId = "foreign"; }, (r: any) => { r.result.binding.owner.activeWindow = "2"; }, (r: any) => { r.result.binding.target.terminal.nativeGeneration = null; }, (r: any) => { delete r.result.binding.target.admission.anchor.idempotencyKey; }, (r: any) => { r.result.binding.capturedRevision = 1; }, (r: any) => { r.result.messages = []; }, (r: any) => { r.result.status = "empty"; }]) {
+      const r = structuredClone(selectionReply); change(r);
+      assert.deepEqual(await createRuntimeStore(() => JSON.stringify(r)).selectInstalledObserver(f.owned), { wireVersion: 3, status: "error", code: "INVALID_REPLY" });
+    }
+    const reply = { wireVersion: 3, status: "ok", operation: "prepare_installed_observer_bound", scope: f.scope, result: input };
+    for (const change of [(r: any) => { r.result.target.terminal.idempotencyKey = "foreign"; }, (r: any) => { r.result.afterRevision = "2"; r.result.expectedStageRevision = "1"; }, (r: any) => { r.result.capturedRevision = "99"; }, (r: any) => { r.result.messages[0].rawJson = "{}"; }, (r: any) => { r.result.maxBytes--; }, (r: any) => { r.result.target.deliveredMessagesDigest.value = "0".repeat(64); }, (r: any) => { r.result.target.deliveredMessagesDigest.scheme = "sha256"; }]) {
+      const r = structuredClone(reply); change(r);
+      assert.deepEqual(await createRuntimeStore(() => JSON.stringify(r)).prepareInstalledObserverBound(request), { wireVersion: 3, status: "error", code: "INVALID_REPLY" });
+    }
+    const mutable = structuredClone(request), pending = createRuntimeStore(async () => { await Promise.resolve(); return JSON.stringify(reply); }).prepareInstalledObserverBound(mutable);
+    mutable.binding.target.terminal.idempotencyKey = "late"; (mutable.binding as { afterRevision: string }).afterRevision = "123"; mutable.maxBytes = 1;
+    assert.deepEqual(ok(await pending), input);
+    let effects = 0;
+    const bad = { ...request, binding: { ...binding, expectedStageRevision: 0 } };
+    assert.deepEqual(await createRuntimeStore(() => { effects++; return ""; }).prepareInstalledObserverBound(bad as any), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" }); assert.equal(effects, 0);
+  } finally { f.clean(); }
+});
 
 test("actual addon: installed sealed history through shared Reflector then boundary, nonempty reflection and reopen", async () => {
   const f = await fixture(false, false, [messageEvent("old-0",null,"old",1), messageEvent("old-1","old-0","old too",1), messageEvent("evidence","old-1","retained",10), { type:"compaction", id:"old-2", parentId:"evidence", summary:"generated" }]);

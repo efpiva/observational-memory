@@ -301,6 +301,42 @@ fn result(r: &OwnerReflectorCommitResult) -> Value {
     json!({"reflectorRevision":Decimal(r.reflector_revision),"graphRevision":Decimal(r.graph_revision),"after":coordinate(&r.after),"recordIds":r.record_ids})
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ObserverBindingIn {
+    owner: BindingIn,
+    scope: ScopeWire,
+    processing_start: Decimal,
+    expected_stage_revision: Decimal,
+    after_revision: Decimal,
+    captured_revision: Decimal,
+    target: crate::runtime_store::Target,
+    capture_format: String,
+}
+impl ObserverBindingIn {
+    fn core(self) -> Result<InstalledObserverBinding> {
+        Ok(InstalledObserverBinding {
+            owner: self.owner.core()?,
+            scope: self.scope.into(),
+            processing_start: self.processing_start.0,
+            expected_stage_revision: self.expected_stage_revision.0,
+            after_revision: self.after_revision.0,
+            captured_revision: self.captured_revision.0,
+            target: self.target.core()?,
+            capture_format: self.capture_format,
+        })
+    }
+}
+fn observer_binding(b: InstalledObserverBinding) -> Value {
+    let target = crate::admission_read::recorded(om_core::admission::RecordedAdmissionTarget {
+        target: b.target,
+        recorded_revision: b.captured_revision,
+    });
+    json!({"owner":{"owner":owner(&b.owner.owner),"activeWindow":Decimal(b.owner.active_window.get())},
+        "scope":scope_value(&b.scope),"processingStart":Decimal(b.processing_start),
+        "expectedStageRevision":Decimal(b.expected_stage_revision),"afterRevision":Decimal(b.after_revision),
+        "capturedRevision":Decimal(b.captured_revision),"target":target["target"],"captureFormat":b.capture_format})
+}
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Disposition {
     ordinal: Decimal,
@@ -340,6 +376,15 @@ pub(crate) enum Command {
         batch_id: String,
         input: crate::historical_fragment_wire::ObserverIn,
         records: Bounded<RecordIn, 64>,
+    },
+    SelectInstalledObserver {
+        scope: ScopeWire,
+        expected: BindingIn,
+    },
+    PrepareInstalledObserverBound {
+        scope: ScopeWire,
+        binding: ObserverBindingIn,
+        max_bytes: u32,
     },
     PrepareInstalledObserver {
         scope: ScopeWire,
@@ -490,6 +535,41 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
                 "commit_installed_historical_observer_fragment",
                 scope_value(s.scope()),
                 historical::result(&v),
+            )
+        }
+        Command::SelectInstalledObserver { scope, expected } => {
+            let s = read!(scope);
+            let v = s
+                .select_installed_observer(&expected.core()?)
+                .map_err(stage_code)?;
+            let v = match v {
+                InstalledObserverSelection::Ready(b) => {
+                    json!({"status":"ready","binding":observer_binding(b)})
+                }
+                InstalledObserverSelection::PendingHistory => json!({"status":"pending_history"}),
+                InstalledObserverSelection::PendingReflector => {
+                    json!({"status":"pending_reflector"})
+                }
+                InstalledObserverSelection::UnsupportedPendingDelivery => {
+                    json!({"status":"unsupported_pending_delivery"})
+                }
+                InstalledObserverSelection::Drained => json!({"status":"drained"}),
+            };
+            ("select_installed_observer", scope_value(s.scope()), v)
+        }
+        Command::PrepareInstalledObserverBound {
+            scope,
+            binding,
+            max_bytes,
+        } => {
+            let s = read!(scope);
+            let v = s
+                .prepare_installed_observer_bound(&binding.core()?, max_bytes as usize)
+                .map_err(stage_code)?;
+            (
+                "prepare_installed_observer_bound",
+                scope_value(s.scope()),
+                stage::observer(&v),
             )
         }
         Command::PrepareInstalledObserver {

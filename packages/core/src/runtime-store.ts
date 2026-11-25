@@ -56,6 +56,8 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     commitInstalledHistoricalObserverFragment: input => invoke("commit_installed_historical_observer_fragment", input),
     readInstalledObserverProgress: input => invoke("read_installed_observer_progress", input),
     prepareInstalledObserver: input => invoke("prepare_installed_observer", input),
+    selectInstalledObserver: input => invoke("select_installed_observer", input),
+    prepareInstalledObserverBound: input => invoke("prepare_installed_observer_bound", input),
     commitInstalledObserver: input => invoke("commit_installed_observer", input),
     readOwnerReflectorProgress: input => invoke("read_owner_reflector_progress", input),
     prepareOwnerReflector: input => invoke("prepare_owner_reflector", input),
