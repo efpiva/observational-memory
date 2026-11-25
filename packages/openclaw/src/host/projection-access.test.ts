@@ -96,6 +96,28 @@ async function fixture(options: {
   } catch (e) { await Promise.all(attachments.map(a => a.dispose())); await consumer.dispose(); await f.clean(); throw e; }
 }
 
+test("opt-in common memory never hydrates a legacy selection or prepares its source graph", async () => {
+  const f = await fixture();
+  try {
+    const saved = ok(await store.readSelectedProjection(f.native));
+    const config = { ...f.config, backfill: { ...f.config.backfill, enabled: true } };
+    f.cfg.plugins.entries["observational-memory"].config.backfill = { enabled: true };
+    let stateReads = 0, bodyReads = 0, viewLoads = 0;
+    const access = await f.attach({ config,
+      loadMemoryView: async () => { viewLoads++; return binding; },
+      loadStore: async () => ({ ...store,
+        async readProjectionState(r) { stateReads++; return store.readProjectionState(r); },
+        async readRecordBound(r) { bodyReads++; return store.readRecordBound(r); },
+      }),
+    });
+    const scope = access.forProjectionScope!((await access.discoverScopes())[0]);
+    assert.deepEqual(await scope.prepareSelectedProjection(), { status: "unusable", reason: "legacy_memory" });
+    await assert.rejects(scope.prepareProjectionMemory(), unavailable);
+    assert.deepEqual({ stateReads, bodyReads, viewLoads }, { stateReads: 0, bodyReads: 0, viewLoads: 0 });
+    assert.deepEqual(ok(await store.readSelectedProjection(f.native)), saved, "refusal does not clear or rewrite legacy S1");
+  } finally { await f.clean(); }
+});
+
 test("projection failure notes identify selected currentness and exposure without changing refusal", async () => {
   const f = await fixture();
   try {

@@ -26,7 +26,7 @@ const activation = { agentId: "main", sessionKey: "agent:main:main", sessionId: 
 for (const conversationAccess of [false, true]) test(`installed normal registration body: ${conversationAccess ? "ordered stages, both maintenance kinds and reopen" : "model policy denial preserves captured input"}`, async () => {
   const f = await captureFixture({ enabled: true }), native = loadNativeBinding(addonPath), store = native.runtimeStore;
   const warnings: string[] = [], stages: string[] = [], orientations: number[] = [], pressureKinds: string[] = [];
-  let historyReads = 0, legacyWrites = 0, observerWrites = 0, reflectorWrites = 0, comparisons = 0, coordinators = 0;
+  let historyReads = 0, legacyWrites = 0, observerWrites = 0, reflectorWrites = 0, comparisons = 0, coordinators = 0, legacyProjectionReads = 0;
   let registering = false, historicalContextChecked = false, refuseOwnerRead = false, refuseExposureCheckpoint = false, refuseSelectionRead = false;
   let holdRendering: { entered: ReturnType<typeof gate>; release: ReturnType<typeof gate> } | undefined;
   let afterRendering: (() => void) | undefined;
@@ -96,6 +96,9 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
       async compareOwnerMaintenance(r: Parameters<typeof native.compareOwnerMaintenance>[0]) { comparisons++; return native.compareOwnerMaintenance(r); },
       async prepareInstalledMaintenanceCandidate(r: Parameters<typeof native.prepareInstalledMaintenanceCandidate>[0]) { pressureKinds.push(r.recordKind); return native.prepareInstalledMaintenanceCandidate(r); },
       runtimeStore: { ...store,
+        async readProjectionState(r: Parameters<typeof store.readProjectionState>[0]) {
+          legacyProjectionReads++; return store.readProjectionState(r);
+        },
         async readCheckpoint(r: Parameters<typeof store.readCheckpoint>[0]) {
           return refuseExposureCheckpoint ? { wireVersion: 3 as const, status: "error" as const, code: "STORAGE_FAILURE" as const } : store.readCheckpoint(r);
         },
@@ -208,6 +211,10 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
         assert.equal(stages.length, 0); assert.equal(observerWrites, 0); assert.equal(reflectorWrites, 0); assert.equal(comparisons, 0);
       }
       assert.equal(legacyWrites, 0);
+      const compactParams = { ...first, abortSignal: new AbortController().signal };
+      assert.equal(await engine.compact(compactParams), compactParams, "common memory with no owner-cut replacement delegates the original native request");
+      assert.equal(legacyProjectionReads, 0, "accepted common examination cannot authorize legacy source-graph preparation");
+      assert.equal(ok(await store.readSelectedProjection(scoped)).selected, null, "common compaction saves no legacy selection");
       // Missing input-budget evidence cannot be replaced by configured soft targets.
       const assembled = await engine.assemble(first); assert.equal(assembled.messages, first.messages);
       const params = { ...first, messages: [

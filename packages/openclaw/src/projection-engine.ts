@@ -140,6 +140,11 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
         return { catalog, reusable, knownUnusable };
       }
       async function compact(access: SessionAccess): Promise<boolean> {
+        // This selection format commits the legacy source graph. The common
+        // Observer's accepted receipts do not make that graph a replacement for
+        // its raw input. Until an owner-cut selection is available, delegate
+        // compaction and keep common context strictly additive on assembly.
+        if (options.config.backfill.enabled) return false;
         phase = "CATALOG";
         const scopes = await access.discoverScopes(); current();
         const { catalog, reusable, knownUnusable } = await selectedCatalog(access, scopes);

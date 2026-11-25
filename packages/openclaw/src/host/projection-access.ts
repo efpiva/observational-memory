@@ -28,7 +28,7 @@ export interface PreparedSelectedProjection {
   readonly rendering: CurrentMemoryRendering;
 }
 export type SelectedProjectionPreparation = { readonly status: "no_selection" }
-  | { readonly status: "unusable"; readonly reason: "policy_changed" }
+  | { readonly status: "unusable"; readonly reason: "policy_changed" | "legacy_memory" }
   | { readonly status: "prepared"; readonly memory: PreparedSelectedProjection };
 /** Effect knowledge is separate from permission to reuse a selection. No reduction claim. */
 export type ProjectionSaveOutcome = { readonly status: "saved"; readonly head: ProjectionHead; readonly requestDigest: string }
@@ -59,6 +59,8 @@ export function ownSelectedProjectionReply(reply: unknown, scope: RuntimeScope):
 /** Uses the attachment's catalog, exact reads, policy boundary and local-effect owner. */
 export function createProjectionScopeAccess(hooks: {
   noteFailure?: ProjectionFailureNote;
+  /** Legacy manifests bind a source graph, never the common owner graph. */
+  legacyReplacement?: boolean;
   prepareOwnerContext?: () => ReturnType<typeof prepareSessionOwnerContext>;
   scope: Readonly<RuntimeScope>;
   revision: string;
@@ -96,6 +98,8 @@ export function createProjectionScopeAccess(hooks: {
   const sources = new WeakSet<PreparedProjectionSource<ProtectedProjectionMemory>>();
   const baselines = new WeakMap<SelectedProjectionPreparation, SelectedProjection>();
   async function prepareProjectionMemory(): Promise<ProtectedProjectionMemory> {
+    hooks.live();
+    if (hooks.legacyReplacement === false) return unavailable();
     return hooks.supervise(async () => {
       try {
         const value = await hooks.prepareProjectionMemory();
@@ -148,6 +152,9 @@ export function createProjectionScopeAccess(hooks: {
           baselines.set(value, captured); return value;
         }
         if (saved === null) return own(Object.freeze({ status: "no_selection" }));
+        // Do not hydrate or reuse a source-scoped S1 in the owner-bound path,
+        // even when its policy revision and native correspondence still match.
+        if (hooks.legacyReplacement === false) return own(Object.freeze({ status: "unusable", reason: "legacy_memory" }));
         if (saved.manifest.policyBinding !== hooks.revision) return own(Object.freeze({ status: "unusable", reason: "policy_changed" }));
         // Validate the COMPLETE exposure inventory before issuing any body reads.
         phase = "MANIFEST"; hooks.manifest(saved);

@@ -706,6 +706,7 @@ export async function createSessionAccess(activation: SessionActivation, options
       }
       if (projectionCurrent) return createProjectionScopeAccess({
         scope, revision: env.revision, live, supervise, capturedMemoryInput, prepareProjectionMemory, noteFailure: projectionNote,
+        legacyReplacement: !options.config.backfill.enabled,
         ...(options.config.backfill.enabled && options.loadOwnerMemoryRendering ? {
           prepareOwnerContext: () => prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
             live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
