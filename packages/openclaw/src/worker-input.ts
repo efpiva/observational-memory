@@ -3,11 +3,20 @@ import { types } from "node:util";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
 import { array } from "@efpiva/observational-memory/recording-wire";
 import type { OwnerOrientationBinding, StageCandidateResult } from "@efpiva/observational-memory/stage-candidate";
-import type { OwnerReflectorCandidate } from "@efpiva/observational-memory/bridge";
+import type { OwnerMaintenanceBinding, OwnerMaintenanceCandidate, OwnerReflectorCandidate } from "@efpiva/observational-memory/bridge";
 import type { MaintenanceCandidateResult } from "@efpiva/observational-memory/maintenance-candidate";
 
 type Data = Record<string, any>;
-type Candidate = Pick<Extract<StageCandidateResult | MaintenanceCandidateResult, { status: "candidate" }>, "systemPrompt" | "body" | "tools" | "inputInventory" | "promptVersion"> & { readonly ownerOrientationBinding?: OwnerOrientationBinding } | OwnerReflectorCandidate;
+type Candidate = Pick<Extract<StageCandidateResult | MaintenanceCandidateResult, { status: "candidate" }>, "systemPrompt" | "body" | "tools" | "inputInventory" | "promptVersion"> & { readonly ownerOrientationBinding?: OwnerOrientationBinding } | OwnerReflectorCandidate | OwnerMaintenanceCandidate;
+/** Stage names overlap legacy maintenance. Only the constructor profile selects this path. */
+const isMaintenance = (candidate: Candidate): candidate is OwnerMaintenanceCandidate => {
+  const request = inputFields(candidate, ["recorderRequest"]).recorderRequest;
+  if (request === undefined || inputFields(request, ["profile"]).profile !== "installed_owner_maintenance_v1") return false;
+  const kind = inputFields(inputFields(request, ["binding"]).binding, ["recordKind"]).recordKind;
+  const fields = inputFields(candidate, ["stage", "promptVersion"]);
+  if ((kind !== "observation" && kind !== "reflection") || fields.stage !== `${kind}_maintenance` || fields.promptVersion !== `om-${kind}-maintenance-v1`) invalid();
+  return true;
+};
 const isReflector = (candidate: Candidate): candidate is OwnerReflectorCandidate => "stage" in candidate && candidate.stage === "installed_reflector";
 function invalid(): never { throw new Error("OM_UNSUPPORTED_INPUT"); }
 export const inputHash = (s: string): string => createHash("sha256").update(s).digest("hex");
@@ -112,12 +121,16 @@ export interface PreparedObservation {
   readonly observationHash: string;
 }
 export interface PreparedInputReceipt extends PreparedObservation {
-  readonly version: 1; readonly profile: "openclaw-2026.11.5-llm-input-v1" | "openclaw-2026.11.5-installed-observer-input-v1" | "openclaw-2026.11.5-installed-reflector-input-v1"; readonly promptVersion: string;
+  readonly version: 1; readonly profile: "openclaw-2026.11.5-llm-input-v1" | "openclaw-2026.11.5-installed-observer-input-v1" | "openclaw-2026.11.5-installed-reflector-input-v1" | "openclaw-2026.11.5-installed-maintenance-input-v1"; readonly promptVersion: string;
   readonly agentId: string; readonly runId: string; readonly requestedSessionId: string;
   readonly effectiveSessionId: string; readonly sessionKey: string;
   readonly budget: Readonly<Record<string, number | string | boolean>>;
 }
+export function installedMaintenanceManifestHash(binding: OwnerMaintenanceBinding, inventory: OwnerMaintenanceCandidate["inputInventory"]): string {
+  return inputHash(`om-installed-maintenance-owner-inventory-v1\0${canonical({ binding, inventory })}`);
+}
 export function candidateManifestHash(candidate: Candidate): string {
+  if (isMaintenance(candidate)) return installedMaintenanceManifestHash(candidate.recorderRequest.binding, candidate.inputInventory);
   if (isReflector(candidate)) return inputHash(`om-installed-reflector-owner-inventory-v1\0${canonical({ page: candidate.recorderRequest.binding, observations: candidate.inputInventory, ownerOrientation: candidate.ownerOrientationBinding })}`);
   return "ownerOrientationBinding" in candidate
     ? inputHash(`om-installed-observer-source-owner-inventory-v1\0${canonical({ sources: candidate.inputInventory, ownerOrientation: candidate.ownerOrientationBinding })}`)
@@ -188,6 +201,6 @@ export function correlatePreparedInput(observed: PreparedObservation, native: un
     || b.promptBudgetBeforeReserve !== b.contextTokenBudget - b.effectiveReserveTokens || b.estimatedPromptTokens > b.promptBudgetBeforeReserve
     || b.remainingPromptBudgetTokens !== b.promptBudgetBeforeReserve - b.estimatedPromptTokens || b.overflowTokens !== 0
     || (a.contextTokens !== undefined && a.contextTokens !== b.contextTokenBudget)) invalid();
-  return freeze({ ...observed, version: 1, profile: isReflector(candidate) ? "openclaw-2026.11.5-installed-reflector-input-v1" : "ownerOrientationBinding" in candidate ? "openclaw-2026.11.5-installed-observer-input-v1" : "openclaw-2026.11.5-llm-input-v1", promptVersion: candidate.promptVersion,
+  return freeze({ ...observed, version: 1, profile: isMaintenance(candidate) ? "openclaw-2026.11.5-installed-maintenance-input-v1" : isReflector(candidate) ? "openclaw-2026.11.5-installed-reflector-input-v1" : "ownerOrientationBinding" in candidate ? "openclaw-2026.11.5-installed-observer-input-v1" : "openclaw-2026.11.5-llm-input-v1", promptVersion: candidate.promptVersion,
     agentId: identity.agentId, runId: identity.runId, requestedSessionId: identity.sessionId, effectiveSessionId, sessionKey: identity.sessionKey, budget: { ...b } });
 }

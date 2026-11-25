@@ -170,6 +170,7 @@ export function createMaintenanceInputLedger(input: { body: string; tools: reado
     fits: resultFits,
     finish(native: unknown, prepared: PreparedInputReceipt, responses: ResponsesReceipt) {
       if (!initial || !context || active || awaitingAssistant || !assistants || lastWasTool || calls.some(c => !c.observed)
+        || prepared.manifestHash !== initial.manifestHash || prepared.observationHash !== initial.observationHash
         || !verifyResponsesReceipt(responses,prepared) || responses.calls !== assistants) invalid();
       if (prepared.budget.contextTokenBudget !== context || integer(prepared.budget.estimatedPromptTokens) + L.finalReserve + L.nextOutputReserve + L.framingTokens > context) invalid();
       const a = inputFields(inputFields(inputFields(native,["meta"]).meta,["agentMeta"]).agentMeta,["usage","assistantTurns"]);
