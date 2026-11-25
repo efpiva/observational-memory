@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 mod history;
 pub use history::*;
 mod inspection;
@@ -1305,6 +1305,14 @@ CREATE TABLE maintenance_batches (
     FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
     FOREIGN KEY(owner_locator,processing_start) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+-- A durable publication must remain independently locatable even when its
+-- mutable attempt receipt loses batch_id. Guard malformed result bodies so
+-- exact typed readers, rather than index maintenance, diagnose corruption.
+CREATE UNIQUE INDEX maintenance_batches_trigger ON maintenance_batches(
+    scope,processing_start,
+    json_extract(CASE WHEN json_valid(result) THEN result END,'$.attempt.kind'),
+    json_extract(CASE WHEN json_valid(result) THEN result END,'$.attempt.trigger_digest')
+);
 CREATE TRIGGER maintenance_batch_namespace BEFORE INSERT ON maintenance_batches
 WHEN NOT EXISTS(SELECT 1 FROM record_namespaces WHERE identity=NEW.scope AND owner_locator IS NEW.owner_locator)
  OR (NEW.owner_locator IS NULL AND (SELECT count(*) FROM stage_progress WHERE scope=NEW.scope AND processing_start=NEW.processing_start)!=2)
