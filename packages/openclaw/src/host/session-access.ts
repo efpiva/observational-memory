@@ -968,32 +968,32 @@ export async function createSessionAccess(activation: SessionActivation, options
             loadModule: options.loadHistoryIntakeModule,
           }));
         },
-        ...(options.loadHistoricalObserverPreparation && options.loadOwnerMemorySelection && options.loadInstalledObserverCandidate ? {
-          ...(installedWorker ? { publishInstalledObserver(value: RuntimeScope) {
-            const scope = historyScope(value);
-            return supervise(() => runSessionInstalledObserverPublication({ scope, identity, store, revision: env.revision,
-              config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
-              batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
-              current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
-              loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }, installedWorker));
-          } } : {}),
-          prepareInstalledObserverExecution(value: RuntimeScope) {
-            const scope = historyScope(value);
-            return supervise(() => prepareSessionInstalledObserver({ scope, identity, store, revision: env.revision,
-              config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
-              batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
-              current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
-              loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }));
-          },
-        } : {}),
-        ...(options.loadHistoricalObserverPreparation ? {
-          prepareHistoricalObserver(value: RuntimeScope) {
-            const scope = historyScope(value);
-            return supervise(() => prepareSessionHistoricalObserver({ scope, identity, store, revision: env.revision,
-              batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
-              current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation! }));
-          },
-        } : {}),
+      } : {}),
+      ...(!foregroundCurrent && options.loadHistoricalObserverPreparation && options.loadOwnerMemorySelection && options.loadInstalledObserverCandidate ? {
+        ...(installedWorker ? { publishInstalledObserver(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => runSessionInstalledObserverPublication({ scope, identity, store, revision: env.revision,
+            config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+            batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
+            loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }, installedWorker));
+        } } : {}),
+        prepareInstalledObserverExecution(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionInstalledObserver({ scope, identity, store, revision: env.revision,
+            config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+            batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
+            loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.config.backfill.enabled && options.loadHistoricalObserverPreparation ? {
+        prepareHistoricalObserver(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionHistoricalObserver({ scope, identity, store, revision: env.revision,
+            batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation! }));
+        },
       } : {}),
       forScope(value: RuntimeScope) { if (projectionCurrent) return refuse(); return scopeAccess(value) as SessionScopeAccess; },
       forInspectionScope(value: RuntimeScope) { return scopeAccess(value, true) as SessionInspectionAccess; },

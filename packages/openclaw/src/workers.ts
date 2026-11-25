@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
-import type { NativeBinding, StageCandidateRequest } from "@efpiva/observational-memory/bridge";
+import type { CandidateSource, NativeBinding, StageCandidateRequest } from "@efpiva/observational-memory/bridge";
 import type { OmConfig } from "./config.ts";
 import { PLUGIN_ID } from "./host/capture-data.ts";
 import { selectHostProfile } from "./host/profile.ts";
@@ -21,7 +21,7 @@ import { createMaintenanceInputLedger, MAINTENANCE_INPUT_LIMITS } from "./mainte
 import type { MaintenanceAccountingReceipt } from "./maintenance-worker-input.ts";
 import { createMaintenanceTools } from "./maintenance-tools.ts";
 import type { MaintenanceFullRead } from "./maintenance-tools.ts";
-import type { CapturedSourceHeader, HistoricalCommitResult, MemoryRecord } from "@efpiva/observational-memory/runtime-store";
+import type { CapturedSourceHeader, HistoricalCommitResult, InstalledObserverSelection, MemoryRecord, ObserverInput, StageCommitResult } from "@efpiva/observational-memory/runtime-store";
 import { captureRuntimeRequest, validateRuntimeReply, memoryOwnerBinding } from "@efpiva/observational-memory/runtime-store-wire";
 import { createResponsesEvidence, configuredResponsesRoute, verifyResponsesReceipt } from "./responses-evidence.ts";
 import type { ResponsesReceipt } from "./responses-evidence.ts";
@@ -33,9 +33,13 @@ import { prepareSessionHistoricalObserverAuthority } from "./host/session-histor
 import { prepareSessionOwnerOrientationAuthority } from "./host/session-owner-orientation.ts";
 import { admittedStageRecord, sameScope as sameStageScope } from "./stage-publication.ts";
 import { historyHash } from "./host/session-history-policy.ts";
+import { prepareSessionAcceptedDeliveryAuthority } from "./host/session-accepted-delivery.ts";
+import { ACCEPTED_MESSAGE_PROFILE } from "./host/source-content.ts";
+import { selectAcceptedBatchFields } from "./host/source-prepare.ts";
 
 export type InstalledObserverPublicationResult =
-  | Readonly<{ status: "saved" | "clean_empty" | "exclusions_only"; records: number; progress: HistoricalCommitResult }>
+  | Readonly<{ status: "saved" | "clean_empty" | "exclusions_only"; records: number } & (
+    { source: "historical"; progress: HistoricalCommitResult } | { source: "accepted"; progress: StageCommitResult })>
   | Readonly<{ status: "no_work"; reason: string }>
   | Readonly<{ status: "refused" | "unconfirmed" }>;
 
@@ -195,21 +199,47 @@ class PreparedObserver {
 Object.freeze(PreparedObserver.prototype); Object.freeze(PreparedObserver);
 export type PreparedInstalledObserver = PreparedObserver;
 
-/** First real issuer: sealed historical whole/fragment work. Only trusted
- * preparation dependencies enter here, never a candidate or caller grant. */
+/** Only trusted preparation dependencies enter here, never a source-kind
+ * override, candidate or caller grant. Rust owns next-unit eligibility. */
 export type InstalledObserverPreparationInput = Parameters<typeof prepareSessionHistoricalObserverAuthority>[0] & {
   readonly config: OmConfig; readonly host: CaptureHost; readonly signal: AbortSignal; readonly environment?: HostEnvironment;
   supervise<T>(operation: () => Promise<T>): Promise<T>;
   loadSelection: Parameters<typeof prepareSessionOwnerOrientationAuthority>[0]["loadSelection"];
   loadCandidate(): Promise<Pick<NativeBinding, "prepareInstalledObserverCandidate">>;
 };
+type InstalledObserverSource = Omit<Awaited<ReturnType<typeof prepareSessionHistoricalObserverAuthority>>, "unit"> & {
+  readonly unit: Awaited<ReturnType<typeof prepareSessionHistoricalObserverAuthority>>["unit"]
+    | Readonly<{ kind: "accepted"; input: ObserverInput; sources: readonly CandidateSource[] }>
+    | Readonly<{ kind: Exclude<InstalledObserverSelection["status"], "ready"> }>;
+};
+async function prepareInstalledSource(input: InstalledObserverPreparationInput): Promise<InstalledObserverSource> {
+  const accepted = await prepareSessionAcceptedDeliveryAuthority(input); input.live();
+  const prepared = accepted.preparation;
+  if (prepared.status !== "ready") {
+    if (prepared.status === "pending_history" && input.config.backfill.enabled) return prepareSessionHistoricalObserverAuthority(input);
+    return Object.freeze({ unit: Object.freeze({ kind: prepared.status }), renew: async () => refuseInstalled() });
+  }
+  const binding = await input.loadPreparation(); input.live();
+  const fields = await selectAcceptedBatchFields({
+    inspectJson(request) { input.live(); return binding.inspectJson(request); },
+    prepareSourceFields(request) { input.live(); return binding.prepareSourceFields(request); },
+  }, ACCEPTED_MESSAGE_PROFILE, prepared.input.messages.map(m => ({ sourceId: m.binding.source.entryId, rawJson: m.rawJson })));
+  input.live();
+  if (fields.status !== "selected_fields" || !("renew" in accepted)) return refuseInstalled();
+  await accepted.renew(); input.live();
+  const scope = Object.freeze({ ...prepared.input.scope, nativeGeneration: prepared.input.scope.nativeGeneration ?? undefined });
+  return Object.freeze({ expected: accepted.expected, integrityManifest: accepted.integrityManifest,
+    sourceAuthorityDigest: accepted.sourceAuthorityDigest, renew: accepted.renew,
+    unit: Object.freeze({ kind: "accepted", input: prepared.input, sources: Object.freeze(prepared.input.messages.map((m, i) =>
+      Object.freeze({ fields: fields.sources[i], scope, source: m.binding.source, classification: Object.freeze({ kind: "not_configured" as const }) }))) }) });
+}
 export async function prepareSessionInstalledObserver(input: InstalledObserverPreparationInput): Promise<Readonly<{ kind: "prepared"; prepared: PreparedInstalledObserver }> | Readonly<{ kind: "no_model"; reason: string }>> {
-  const source = await prepareSessionHistoricalObserverAuthority(input); input.live();
+  const source = await prepareInstalledSource(input); input.live();
   const result = await prepareSessionInstalledObserverFromSource(input, source);
   return result.kind === "prepared" ? Object.freeze({ kind: "prepared", prepared: result.prepared }) : result;
 }
-async function prepareSessionInstalledObserverFromSource(input: InstalledObserverPreparationInput, source: Awaited<ReturnType<typeof prepareSessionHistoricalObserverAuthority>>) {
-  if (source.unit.kind !== "whole" && source.unit.kind !== "fragment") return Object.freeze({ kind: "no_model", reason: source.unit.kind });
+async function prepareSessionInstalledObserverFromSource(input: InstalledObserverPreparationInput, source: InstalledObserverSource) {
+  if (source.unit.kind !== "whole" && source.unit.kind !== "fragment" && source.unit.kind !== "accepted") return Object.freeze({ kind: "no_model", reason: source.unit.kind });
   const unit = source.unit;
   const owner = await prepareSessionOwnerOrientationAuthority(input); input.live();
   if (canonical(source.expected) !== canonical(owner.expected)) return refuseInstalled();
@@ -240,7 +270,8 @@ async function prepareSessionInstalledObserverFromSource(input: InstalledObserve
   const native = await input.loadCandidate(); input.live();
   const preparedCandidate = await native.prepareInstalledObserverCandidate({ stage: "installed_observer", expected: owner.expected,
     scope: unit.sources[0].scope, sources: unit.sources, ownerOrientation: owner.orientation,
-    provenance: { kind: "historical_snapshot", acceptance: "acceptance_unknown" }, classificationMode: "not_configured", maxOutputBytes: 2 * 1024 * 1024 });
+    ...(unit.kind === "accepted" ? {} : { provenance: { kind: "historical_snapshot" as const, acceptance: "acceptance_unknown" as const } }),
+    classificationMode: "not_configured", maxOutputBytes: 2 * 1024 * 1024 });
   input.live();
   if (preparedCandidate.status !== "candidate" || preparedCandidate.wireVersion !== 2) return refuseInstalled();
   function freeze<T>(value: T): T {
@@ -305,7 +336,7 @@ async function prepareSessionInstalledObserverFromSource(input: InstalledObserve
 /** Lexical storage binding. No exported operation accepts a draft/candidate or
  * exposes a commit callback. Only the fixed composition below can reach it. */
 async function publishPreparedInstalledObserver(input: InstalledObserverPreparationInput,
-  source: Awaited<ReturnType<typeof prepareSessionHistoricalObserverAuthority>>,
+  source: InstalledObserverSource,
   model: { candidate: InstalledCandidate; result: NativeStageResult; renew(): Promise<void>; renewAfterIssue(): Promise<void> } | null,
 ): Promise<InstalledObserverPublicationResult> {
   const refuse = (): never => { throw Error("OM_INSTALLED_PUBLICATION_REFUSED"); };
@@ -315,8 +346,9 @@ async function publishPreparedInstalledObserver(input: InstalledObserverPreparat
     input.live();
     const unit = source.unit, expected = source.expected;
     if (!expected || !source.integrityManifest || !source.sourceAuthorityDigest
-      || (unit.kind !== "whole" && unit.kind !== "fragment" && unit.kind !== "exclusions_only")) return refuse();
-    const scope = Object.freeze({ ...unit.input.descriptor.scope, nativeGeneration: undefined });
+      || (unit.kind !== "whole" && unit.kind !== "fragment" && unit.kind !== "exclusions_only" && unit.kind !== "accepted")) return refuse();
+    const sourceScope = unit.kind === "accepted" ? unit.input.scope : unit.input.descriptor.scope;
+    const scope = Object.freeze({ ...sourceScope, nativeGeneration: sourceScope.nativeGeneration ?? undefined });
     const databasePath = input.identity.databasePath;
     const context: PolicyContext = Object.freeze({ scope, policyRevision: input.revision, classificationMode: "not_configured", trustedCaller: PLUGIN_ID });
     if (model) {
@@ -334,7 +366,7 @@ async function publishPreparedInstalledObserver(input: InstalledObserverPreparat
     } else if (unit.kind !== "exclusions_only" || unit.sources.length || unit.dispositions.some(d => d.disposition.kind !== "excluded")) return refuse();
     const manifest: InputManifest = Object.freeze([{ kind: "read", id: "om-installed-observer-publication-v1", scope,
       contentDigest: historyHash("om-installed-observer-publication-v1", { databasePath, expected, unit: unit.input,
-        dispositions: unit.kind === "fragment" ? null : unit.dispositions, source: source.sourceAuthorityDigest,
+        kind: unit.kind, dispositions: unit.kind === "fragment" || unit.kind === "accepted" ? null : unit.dispositions, source: source.sourceAuthorityDigest,
         // Owner orientation remains a noncitable owner binding, not historical input.
         candidate: model ? { manifest: candidateManifestHash(model.candidate), body: inputHash(model.candidate.body),
           prompt: model.candidate.promptVersion, route: model.result.status === "finished" ? [model.result.preparedInput.provider, model.result.preparedInput.model] : null } : null }),
@@ -369,32 +401,45 @@ async function publishPreparedInstalledObserver(input: InstalledObserverPreparat
     }
     const storage = await policy.resolveStorage(); input.live();
     if (storage.status !== "allowed" || storage.value.mode !== "local_database" || storage.value.databasePath !== databasePath) return refuse();
-    const batchId = randomUUID(), base = { databasePath, scope: unit.input.descriptor.scope, expected, batchId, input: unit.input, records };
-    const operation = unit.kind === "fragment" ? "commit_installed_historical_observer_fragment" : "commit_installed_historical_observer";
-    const args = unit.kind === "fragment" ? { ...base, input: unit.input } : { ...base, input: unit.input, dispositions: unit.dispositions };
-    const captured = captureRuntimeRequest(operation, args);
+    const batchId = randomUUID(), base = { databasePath, scope: sourceScope, expected, batchId, records };
+    // Capture the exact native request and keep its receipt type distinct. No
+    // accepted dispositions, historical cursor cast or caller-supplied commit.
+    const write = unit.kind === "accepted" ? (() => {
+      const args = { ...base, input: unit.input }, operation = "commit_installed_observer" as const;
+      return { args, captured: captureRuntimeRequest(operation, args), operation,
+        issue: () => input.store.commitInstalledObserver(args) };
+    })() : unit.kind === "fragment" ? (() => {
+      const args = { ...base, input: unit.input }, operation = "commit_installed_historical_observer_fragment" as const;
+      return { args, captured: captureRuntimeRequest(operation, args), operation,
+        issue: () => input.store.commitInstalledHistoricalObserverFragment(args) };
+    })() : (() => {
+      const args = { ...base, input: unit.input, dispositions: unit.dispositions }, operation = "commit_installed_historical_observer" as const;
+      return { args, captured: captureRuntimeRequest(operation, args), operation,
+        issue: () => input.store.commitInstalledHistoricalObserver(args) };
+    })();
     commitManifest = Object.freeze([...source.integrityManifest, ...manifest, { kind: "read", id: "om-installed-observer-write-v1", scope,
-      contentDigest: historyHash("om-installed-observer-write-v1", args), classification: { kind: "not_configured" } }]);
+      contentDigest: historyHash("om-installed-observer-write-v1", write.args), classification: { kind: "not_configured" } }]);
     const permission = await policy.guard({ action: "source_access", manifest: source.integrityManifest }, () =>
       policy!.guard({ action: "commit", manifest: commitManifest! }, async () => {
         // Refresh everything after the last policy await, then issue synchronously.
         if (model) await model.renew(); else { await input.current(); input.live(); await source.renew(); }
         input.live();
         issued = true;
-        const raw = unit.kind === "fragment"
-          ? await input.store.commitInstalledHistoricalObserverFragment({ ...base, input: unit.input })
-          : await input.store.commitInstalledHistoricalObserver({ ...base, input: unit.input, dispositions: unit.dispositions });
-        const reply = validateRuntimeReply(JSON.stringify(raw.status === "ok" ? { ...raw, operation } : raw), captured);
+        const raw = await write.issue();
+        const reply = validateRuntimeReply(JSON.stringify(raw.status === "ok" ? { ...raw, operation: write.operation } : raw), write.captured);
         if (reply.status !== "ok" || !("result" in reply)) return refuse();
         if (model) await model.renewAfterIssue(); else {
           await input.current(); input.live();
           const owner = await input.store.readMemoryOwnerBinding({ databasePath, scope: input.scope }); input.live();
           if (owner.status !== "ok" || !same(memoryOwnerBinding(owner.result, input.scope), expected)) return refuse();
         }
-        input.live(); return reply.result as HistoricalCommitResult;
+        input.live();
+        return write.operation === "commit_installed_observer"
+          ? { source: "accepted" as const, progress: reply.result as StageCommitResult }
+          : { source: "historical" as const, progress: reply.result as HistoricalCommitResult };
       }));
     if (permission.status !== "allowed" || permission.value.status !== "allowed") return refuse();
-    return Object.freeze({ status: unit.kind === "exclusions_only" ? "exclusions_only" : records.length ? "saved" : "clean_empty", records: records.length, progress: permission.value.value });
+    return Object.freeze({ status: unit.kind === "exclusions_only" ? "exclusions_only" : records.length ? "saved" : "clean_empty", records: records.length, ...permission.value.value });
   } catch { return Object.freeze({ status: issued ? "unconfirmed" : "refused" }); }
   finally { policy?.dispose(); }
 }
@@ -405,9 +450,9 @@ export async function runSessionInstalledObserverPublication(input: InstalledObs
   workers: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledObserver">,
 ): Promise<InstalledObserverPublicationResult> {
   try {
-    const source = await prepareSessionHistoricalObserverAuthority(input); input.live();
+    const source = await prepareInstalledSource(input); input.live();
     if (source.unit.kind === "exclusions_only") return await publishPreparedInstalledObserver(input, source, null);
-    if (source.unit.kind !== "whole" && source.unit.kind !== "fragment") return Object.freeze({ status: "no_work", reason: source.unit.kind });
+    if (source.unit.kind !== "whole" && source.unit.kind !== "fragment" && source.unit.kind !== "accepted") return Object.freeze({ status: "no_work", reason: source.unit.kind });
     const prepared = await prepareSessionInstalledObserverFromSource(input, source); input.live();
     if (prepared.kind !== "prepared") return Object.freeze({ status: "refused" });
     try {
