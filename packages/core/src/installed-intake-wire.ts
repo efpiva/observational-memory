@@ -27,11 +27,14 @@ const I64 = "9223372036854775807";
 const rev = (v: unknown) => counter(v, I64, true);
 function equal(a: unknown, b: unknown): void { if (!same(a, b)) invalid(); }
 const ownerKeys = scopeKeys.filter(k => k !== "nativeGeneration");
-function owner(v: unknown, s: RuntimeScope): MemoryOwner {
+export function memoryOwner(v: unknown, expected?: MemoryOwner): MemoryOwner {
   const o = plainData(v, ownerKeys);
-  for (const k of ownerKeys) { o[k] = id(o[k]); if (o[k] !== s[k]) invalid(); }
-  return Object.freeze({ ...o }) as unknown as MemoryOwner;
+  const result = Object.fromEntries(ownerKeys.map(k => [k, id(o[k])])) as unknown as MemoryOwner;
+  if (Buffer.byteLength(JSON.stringify(result)) > 16384) invalid();
+  if (expected) for (const k of ownerKeys) if (result[k] !== expected[k]) invalid();
+  return Object.freeze(result);
 }
+const owner = memoryOwner;
 export function memoryOwnerBinding(v: unknown, s: RuntimeScope): MemoryOwnerBinding {
   const b = plainData(v, ["owner", "activeWindow"]);
   return Object.freeze({ owner: owner(b.owner, s), activeWindow: rev(b.activeWindow) });

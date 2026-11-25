@@ -178,7 +178,7 @@ pub(crate) struct Header {
     integrity_digest: String,
 }
 impl Header {
-    fn core(self) -> Result<OwnerRecordHeader> {
+    pub(crate) fn core(self) -> Result<OwnerRecordHeader> {
         let time = self
             .created_at_ms
             .parse::<i64>()
@@ -226,7 +226,7 @@ impl Header {
         })
     }
 }
-fn header(h: &OwnerRecordHeader) -> Value {
+pub(crate) fn header(h: &OwnerRecordHeader) -> Value {
     json!({"owner":owner(&h.owner),"birthWindow":Decimal(h.birth_window.get()),"createdAtMs":h.created_at_ms.to_string(),"id":h.id,"kind":kind(h.kind),"createdRevision":Decimal(h.created_revision),"appendOrdinal":h.append_ordinal.to_string(),"admittedClassification":crate::recording_wire::classification_out(&h.admitted_classification),"payloadDigest":h.payload_digest,"lineage":h.lineage.iter().map(|e|match e{OwnerRecordEdge::Terminal{reference}=>json!({"kind":"terminal","reference":terminal(reference)}),OwnerRecordEdge::Memory{id,record_kind,created_revision,append_ordinal}=>json!({"kind":"memory","id":id,"recordKind":kind(*record_kind),"createdRevision":Decimal(*created_revision),"appendOrdinal":append_ordinal.to_string()})}).collect::<Vec<_>>(),"integrityDigest":h.integrity_digest})
 }
 #[derive(Deserialize)]
@@ -372,6 +372,13 @@ pub(crate) enum Command {
         batch_id: String,
         input: Page,
         records: Bounded<RecordIn, 64>,
+    },
+    ReadOwnerActiveMemorySnapshot {
+        scope: ScopeWire,
+        owner: OwnerIn,
+        window: Decimal,
+        #[serde(deserialize_with = "nullable")]
+        upper_revision: Option<Decimal>,
     },
     ReadOwnerRecordBound {
         scope: ScopeWire,
@@ -586,6 +593,24 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
                 .commit_owner_reflector(&batch_id, &p, &r)
                 .map_err(stage_code)?;
             ("commit_owner_reflector", scope_value(s.scope()), result(&v))
+        }
+        Command::ReadOwnerActiveMemorySnapshot {
+            scope,
+            owner,
+            window,
+            upper_revision,
+        } => {
+            let s = read!(scope);
+            let owner = owner.core();
+            let window = MemoryWindowId::try_from(window.0).map_err(|_| "INVALID_REQUEST")?;
+            let v = s
+                .read_owner_active_memory_snapshot(&owner, window, upper_revision.map(|v| v.0))
+                .map_err(stage_code)?;
+            (
+                "read_owner_active_memory_snapshot",
+                scope_value(s.scope()),
+                crate::owner_memory_wire::snapshot(&v),
+            )
         }
         Command::ReadOwnerRecordBound {
             scope,

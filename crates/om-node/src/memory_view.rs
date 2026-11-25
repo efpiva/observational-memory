@@ -26,6 +26,22 @@ struct BodyIn {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    OwnerRender {
+        #[serde(rename = "wireVersion")]
+        wire_version: u32,
+        snapshot: crate::owner_memory_wire::Snapshot,
+        bodies: Bounded<crate::owner_memory_wire::Body, 4096>,
+    },
+    OwnerOrientation {
+        #[serde(rename = "wireVersion")]
+        wire_version: u32,
+        snapshot: crate::owner_memory_wire::Snapshot,
+        bodies: Bounded<crate::owner_memory_wire::Body, 4096>,
+        #[serde(rename = "maxRecords")]
+        max_records: usize,
+        #[serde(rename = "maxTextBytes")]
+        max_text_bytes: usize,
+    },
     CompareProjectionCost {
         #[serde(rename = "wireVersion")]
         wire_version: u32,
@@ -114,7 +130,7 @@ fn body(b: BodyIn) -> Result<BoundRecord, &'static str> {
         record: b.record.core()?,
     })
 }
-fn code(e: MemoryRenderError) -> &'static str {
+pub(crate) fn code(e: MemoryRenderError) -> &'static str {
     match e {
         MemoryRenderError::InvalidInput | MemoryRenderError::InvalidOrientationLimits => {
             "INVALID_REQUEST"
@@ -129,6 +145,25 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
     }
     let r: Request = serde_json::from_str(input).map_err(|_| "INVALID_REQUEST")?;
     let (version, scope, snapshot, bodies, limits, comparison, candidate) = match r {
+        Request::OwnerRender {
+            wire_version,
+            snapshot,
+            bodies,
+        } => return crate::owner_memory_wire::prepare(wire_version, snapshot, bodies, None),
+        Request::OwnerOrientation {
+            wire_version,
+            snapshot,
+            bodies,
+            max_records,
+            max_text_bytes,
+        } => {
+            return crate::owner_memory_wire::prepare(
+                wire_version,
+                snapshot,
+                bodies,
+                Some((max_records, max_text_bytes)),
+            )
+        }
         Request::CompareProjectionCost {
             wire_version,
             scope,

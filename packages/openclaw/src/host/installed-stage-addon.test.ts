@@ -8,15 +8,17 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
+import type { CapturedOwnerMemoryInput, RenderOwnerCurrentMemoryResult, SelectOwnerMemoryOrientationResult } from "@efpiva/observational-memory/bridge";
 import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { BackfillSetup, HistoricalDescriptor, HistoricalEntry, HistoricalObserverInput, MemoryRecord, ObserverInput, OwnerReflectorPage, RuntimeResult } from "@efpiva/observational-memory/runtime-store";
+import { renderOwnerCurrentMemory, selectOwnerMemoryOrientation } from "../../../core/src/owner-memory-view.ts";
 import { descriptor, ownTurn } from "./capture-data.ts";
 import { prepareInstalledHistoricalObserverUnit } from "./historical-observer-unit.ts";
 import type { HistoricalObserverUnit } from "./historical-observer-unit.ts";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 import { selectInstalledHistoricalEntryFields, HISTORICAL_SELECTION_PROFILE } from "./source-prepare.ts";
 const addon = fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
-const native = loadNativeBinding(addon), raw = createRequire(import.meta.url)(addon) as { runtimeStoreCommand(s: string): Promise<string> };
+const native = loadNativeBinding(addon), raw = createRequire(import.meta.url)(addon) as { runtimeStoreCommand(s: string): Promise<string>; prepareMemoryView(s: string): Promise<string> };
 const maxBytes = 2097152, sha = (s: string) => createHash("sha256").update(s).digest("hex");
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") assert.fail(); return r.result; }
 const setup: BackfillSetup = { setupId: "installed", profileId: "synthetic", configId: "config", sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: "5" };
@@ -61,11 +63,11 @@ async function fixture(live = false, fragmented = false, invented?: readonly Rec
 }
 
 test("actual addon: installed sealed history through shared Reflector then boundary, nonempty reflection and reopen", async () => {
-  const f = await fixture();
+  const f = await fixture(false, false, [messageEvent("old-0",null,"old",1), messageEvent("old-1","old-0","old too",1), messageEvent("evidence","old-1","retained",10), { type:"compaction", id:"old-2", parentId:"evidence", summary:"generated" }]);
   try {
     assert.deepEqual(ok(await f.store.prepareInstalledObserver({ ...f.owned, maxBytes })), { status: "pending_history" });
-    const input = await f.historyInput("0", 3), history = record("history-observation", { kind: "observation", sources: [input.entries[1].source] });
-    const dispositions = [{ ordinal: "0", disposition: { kind: "excluded" as const, reason: "before_lookback" as const } }, { ordinal: "1", disposition: { kind: "examined" as const } }, { ordinal: "2", disposition: { kind: "excluded" as const, reason: "generated_summary" as const } }];
+    const input = await f.historyInput("0", 4), history = record("history-observation", { kind: "observation", sources: [input.entries[2].source] });
+    const dispositions = [{ ordinal: "0", disposition: { kind: "excluded" as const, reason: "before_lookback" as const } }, { ordinal: "1", disposition: { kind: "excluded" as const, reason: "before_lookback" as const } }, { ordinal: "2", disposition: { kind: "examined" as const } }, { ordinal: "3", disposition: { kind: "excluded" as const, reason: "generated_summary" as const } }];
     const req = { ...f.historicalOwned, batchId: "history", input, dispositions, records: [history] };
     assert.equal(ok(await f.store.commitInstalledHistoricalObserver(req)).stageRevision, "1");
     assert.deepEqual(ok(await f.store.readInstalledHistoricalDispositions({ ...f.described!, startOrdinal: "0", limit: 16 })), dispositions);
@@ -79,6 +81,29 @@ test("actual addon: installed sealed history through shared Reflector then bound
     const live = await f.ready(), obs = record("boundary-observation", { kind: "observation", sources: [live.messages[0].binding.source] });
     const committed = ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: "boundary", input: live, records: [obs] }));
     assert.equal(committed.stageRevision, "1"); assert.equal(committed.cursor.stage, "observer");
+    // Metadata first, then separately bound bodies for exactly this complete cut.
+    const request = { ...f.scoped, owner: f.expected.owner, window: f.expected.activeWindow, upperRevision: null };
+    const snapshot = ok(await f.store.readOwnerActiveMemorySnapshot(request));
+    assert.deepEqual(snapshot.active.map(p => p.header.id), [history.id, reflection.id, obs.id]);
+    const earlier = ok(await f.store.readOwnerActiveMemorySnapshot({ ...request, upperRevision: "2" }));
+    assert.deepEqual(earlier.active.map(p => p.header.id), [history.id, reflection.id]);
+    assert.deepEqual(ok(await f.store.readOwnerActiveMemorySnapshot({ ...request, scope: f.described!.scope })), snapshot, "locator source is independent of the owner graph");
+    const bodies = await Promise.all(snapshot.active.map(async p => { const b = ok(await f.store.readOwnerRecordBound({ ...f.scoped, header:p.header, upperRevision:snapshot.cut, maxBytes })); assert.ok(b); return b; }));
+    const captured = { snapshot, bodies }, rendered = await native.renderOwnerCurrentMemory(captured);
+    assert.equal(rendered.status,"owner_rendered",JSON.stringify(rendered)); if (rendered.status !== "owner_rendered") assert.fail();
+    assert.deepEqual(rendered.result.selectedIds,[history.id,obs.id,reflection.id]);
+    assert.ok(rendered.result.text.includes('"UnixMillis":9223372036854775807'));
+    assert.ok(rendered.result.text.indexOf(history.id) < rendered.result.text.indexOf(obs.id));
+    assert.equal(snapshot.active[0].bounds.end.item,"2"); assert.equal(snapshot.active[2].bounds.end.item,"1");
+    assert.equal(snapshot.active[0].bounds.end.segment,"history"); assert.equal(snapshot.active[2].bounds.end.segment,"accepted");
+    assert.equal(snapshot.active[0].bounds.end.fragment,null);
+    const selected = await native.selectOwnerMemoryOrientation({ ...captured, maxRecords:1, maxTextBytes:65536 });
+    assert.equal(selected.status,"owner_orientation",JSON.stringify(selected)); if (selected.status !== "owner_orientation") assert.fail();
+    assert.deepEqual(selected.result.selected.map(p=>p.header.id),[obs.id]);
+    assert.deepEqual(selected.result.totalCounts,{ observations:2, reflections:1 });
+    assert.deepEqual(selected.result.omittedCounts,{ observations:1, reflections:1 });
+    assert.ok(Object.isFrozen(snapshot.active[0].bounds.end)); assert.ok(Object.isFrozen(rendered.result.selectedIds));
+    await ownerViewRefusals(f, captured, rendered, selected);
     const q = await f.page(); assert.equal(q.headers.length, 1); assert.equal(q.headers[0].createdRevision, "3"); assert.equal(q.headers[0].owner.sessionId, p.headers[0].owner.sessionId);
     const body = ok(await f.store.readOwnerRecordBound({ ...f.scoped, header: q.headers[0], upperRevision: q.upperGraphRevision, maxBytes })); assert.deepEqual(body!.record, obs);
     ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "reflect-live", input: q, records: [] }));
@@ -86,7 +111,11 @@ test("actual addon: installed sealed history through shared Reflector then bound
     assert.deepEqual(ok(await reopened.prepareInstalledObserver({ ...f.owned, maxBytes })), { status: "drained" });
     assert.equal(ok(await reopened.prepareOwnerReflector({ ...f.owned, limit: 64, maxBytes })).headers.length, 0);
     assert.equal(ok(await reopened.readOwnerReflectorProgress(f.owned)).revision, "2"); assert.equal(ok(await reopened.readInstalledObserverProgress(f.owned)).revision, "1");
-    assert.deepEqual(ok(await reopened.commitInstalledHistoricalObserver(req)), { stageRevision: "1", cursor: { stage: "observer", nextOrdinal: "3", fragment: null }, recordIds: [history.id] });
+    assert.deepEqual(ok(await reopened.commitInstalledHistoricalObserver(req)), { stageRevision: "1", cursor: { stage: "observer", nextOrdinal: "4", fragment: null }, recordIds: [history.id] });
+    // Selecting a retained window is not a request for the active binding.
+    assert.equal((await f.store.resetLocator({ databasePath:f.databasePath,locator:{ hostNamespace:f.scope.hostNamespace,agentId:f.scope.agentId,nativeStoreId:f.scope.nativeStoreId,sessionKey:f.scope.sessionKey,sessionId:f.scope.sessionId } })).status,"ok");
+    assert.deepEqual(ok(await f.store.readOwnerActiveMemorySnapshot({ ...request,upperRevision:snapshot.cut })),snapshot);
+    assert.equal(ok(await f.store.readMemoryOwnerBinding(f.scoped)).activeWindow,"2");
   } finally { f.clean(); }
 });
 
@@ -139,6 +168,12 @@ test("actual addon: fragment completion cannot promote an old blocked Reflector 
     const planned = await native.planHistoricalFragments(pure); assert.equal(planned.status, "ok"); if (planned.status !== "ok") assert.fail(); const plan = planned.result; assert.ok(plan.fragments.length > 1);
     const fragment = (i: number) => ({ ...f.historicalOwned, batchId: `fragment-${i}`, input: { descriptor: input.descriptor, expectedStageRevision: String(i + 1), entry, plan, fragmentIndex: String(i) }, records: [record(`fragment-${i}`, { kind: "observation", sources: [{ ...entry.source, entryId: plan.fragments[i].fragmentId, contentDigest: plan.fragments[i].bodyDigest }] })] });
     ok(await f.store.commitInstalledHistoricalObserverFragment(fragment(0)));
+    const fs = ok(await f.store.readOwnerActiveMemorySnapshot({ ...f.scoped, owner:f.expected.owner, window:f.expected.activeWindow, upperRevision:null }));
+    assert.equal(fs.active[0].bounds.start.item,"0"); assert.equal(fs.active[0].bounds.start.fragment,null);
+    assert.equal(fs.active[1].bounds.start.item,"1"); assert.equal(fs.active[1].bounds.start.fragment,"0");
+    const fb = await Promise.all(fs.active.map(async p => { const b = ok(await f.store.readOwnerRecordBound({ ...f.scoped, header:p.header, upperRevision:fs.cut, maxBytes })); assert.ok(b); return b; }));
+    assert.equal((await native.renderOwnerCurrentMemory({ snapshot:fs, bodies:fb })).status,"owner_rendered");
+    assert.equal((await native.selectOwnerMemoryOrientation({ snapshot:fs, bodies:fb, maxRecords:2, maxTextBytes:65536 })).status,"owner_orientation");
     const blocked = await f.page(); assert.equal(blocked.headers.length, 1); assert.equal(blocked.frontier.kind, "blocked"); assert.equal(blocked.sourceCut!.observerRevision, "2");
     for (let i = 1; i < plan.fragments.length; i++) ok(await f.store.commitInstalledHistoricalObserverFragment(fragment(i)));
     const bytes = readFileSync(f.databasePath);
@@ -181,6 +216,43 @@ test("installed stage wire: request-bound metadata rejects malformed replies wit
     for (const change of [(r: any) => { r.result.input.messages[0].position.item = "2"; }, (r: any) => { r.result.input.messages[0].binding.origin.messageIndex = "1"; }, (r: any) => { r.result.input.target.advancementId = "foreign"; }, (r: any) => { r.result.input.capturedRevision = 1; }]) { const r = structuredClone(reply); change(r); assert.equal((await createRuntimeStore(() => JSON.stringify(r)).prepareInstalledObserver(request)).status, "error"); }
   } finally { f.clean(); }
 });
+
+async function ownerViewRefusals(f: Awaited<ReturnType<typeof fixture>>, captured: CapturedOwnerMemoryInput, rendered: RenderOwnerCurrentMemoryResult, selected: SelectOwnerMemoryOrientationResult) {
+  const refuse = (code: string) => ({ wireVersion:1, status:"error", code });
+  const original = readFileSync(f.databasePath);
+  const request = { ...f.scoped, owner:f.expected.owner, window:captured.snapshot.window, upperRevision:captured.snapshot.cut };
+  const valid = { wireVersion:3, status:"ok", operation:"read_owner_active_memory_snapshot", scope:f.scope, result:captured.snapshot };
+  for (const change of [(r:any)=>{r.result.owner.sessionId="foreign";},(r:any)=>{r.result.window="2";},(r:any)=>{r.result.cut="2";},(r:any)=>{r.result.active[0].bounds.end.item="3";},(r:any)=>{r.result.active.reverse();},(r:any)=>{r.result.active.push(r.result.active[0]);},(r:any)=>{r.result.active[0].header.lineage[0].reference.source.contentDigest="0".repeat(64);},(r:any)=>{r.result.extra=true;}]) {
+    const reply = structuredClone(valid); change(reply);
+    assert.deepEqual(await createRuntimeStore(()=>JSON.stringify(reply)).readOwnerActiveMemorySnapshot(request),{ wireVersion:3,status:"error",code:"INVALID_REPLY" });
+  }
+  assert.deepEqual(await createRuntimeStore(()=>JSON.stringify(valid).replace('"cut":"3"','"cut":"2","cut":"3"')).readOwnerActiveMemorySnapshot(request),{ wireVersion:3,status:"error",code:"INVALID_REPLY" });
+  for (const bad of [{ ...request, owner:{ ...request.owner, sessionId:"foreign" } },{ ...request, window:"0" },{ ...request, upperRevision:"9223372036854775808" },{ ...request, owner:{ ...request.owner, nativeGeneration:null } }]) assert.deepEqual(await f.store.readOwnerActiveMemorySnapshot(bad),{ wireVersion:3,status:"error",code:"INVALID_REQUEST" });
+  const runtimeWire = { wireVersion:3,databasePath:f.databasePath,command:{ operation:"read_owner_active_memory_snapshot",scope:f.scope,owner:request.owner,window:request.window,upperRevision:null } };
+  for (const change of [(w:any)=>{w.command.owner.sessionId="foreign";},(w:any)=>{w.command.window="0";},(w:any)=>{w.command.upperRevision="9223372036854775808";},(w:any)=>{delete w.command.upperRevision;},(w:any)=>{w.command.owner.nativeGeneration=null;}]) { const wire = structuredClone(runtimeWire); change(wire); assert.equal(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(wire))).status,"error"); }
+  const saved = structuredClone(request), pending = createRuntimeStore(async()=>{ await Promise.resolve(); return JSON.stringify(valid); }).readOwnerActiveMemorySnapshot(saved);
+  saved.owner.sessionId="changed"; saved.window="9"; saved.upperRevision="0"; assert.equal((await pending).status,"ok");
+  for (const change of [(c:any)=>{c.bodies.pop();},(c:any)=>{c.bodies[1]=c.bodies[0];},(c:any)=>{c.snapshot.owner.sessionId="foreign";},(c:any)=>{c.bodies[0].record.text="changed body";},(c:any)=>{c.bodies[0].record.derivation.sources[0].contentDigest="0".repeat(64);},(c:any)=>{c.snapshot.active[0].bounds.end.fragment="0";},(c:any)=>{c.bodies[0].header.integrityDigest="0".repeat(64);}]) {
+    const c = structuredClone(captured); change(c);
+    assert.deepEqual(await native.renderOwnerCurrentMemory(c),refuse("INVALID_REQUEST"));
+    assert.deepEqual(await native.selectOwnerMemoryOrientation({ ...c,maxRecords:0,maxTextBytes:0 }),refuse("INVALID_REQUEST"));
+    assert.equal(JSON.parse(await raw.prepareMemoryView(JSON.stringify({ wireVersion:1,operation:"owner_render",...c }))).status,"error");
+  }
+  if (rendered.status !== "owner_rendered" || selected.status !== "owner_orientation") assert.fail();
+  for (const change of [(r:any)=>{r.result.identity.cut="2";},(r:any)=>{r.result.identity.snapshotDigest="0".repeat(64);},(r:any)=>{r.result.identity.owner.sessionId="foreign";},(r:any)=>{r.result.rendererVersion="om-memory-jsonl-v1";},(r:any)=>{r.result.estimatorVersion="other";},(r:any)=>{r.result.selectedIds.reverse();},(r:any)=>{r.result.emittedBytes++;},(r:any)=>{r.result.estimatedTokens++;},(r:any)=>{r.result.text=r.result.text.replace("synthetic checkpoint result","changed row"); r.result.textSha256=sha(r.result.text); r.result.emittedBytes=Buffer.byteLength(r.result.text); r.result.estimatedTokens=Math.ceil(r.result.emittedBytes/4);},(r:any)=>{r.result.text="x".repeat(8*1024*1024+1);},(r:any)=>{r.result.extra=true;}]) {
+    const reply: unknown = structuredClone(rendered); change(reply); assert.deepEqual(await renderOwnerCurrentMemory(()=>JSON.stringify(reply),captured),refuse("INVALID_REPLY"));
+  }
+  assert.deepEqual(await renderOwnerCurrentMemory(()=>JSON.stringify(rendered).replace('"status":"owner_rendered"','"status":"error","status":"owner_rendered"'),captured),refuse("INVALID_REPLY"));
+  for (const change of [(r:any)=>{r.result.selected=[];},(r:any)=>{r.result.selected.push(r.result.selected[0]);},(r:any)=>{r.result.selected[0].bounds.end.item="2";},(r:any)=>{r.result.totalCounts.observations--;},(r:any)=>{r.result.selectedTextBytes++;},(r:any)=>{r.result.omittedCounts.reflections=0;},(r:any)=>{r.result.identity.window="2";}]) {
+    const reply: unknown = structuredClone(selected); change(reply); assert.deepEqual(await selectOwnerMemoryOrientation(()=>JSON.stringify(reply),{ ...captured,maxRecords:1,maxTextBytes:65536 }),refuse("INVALID_REPLY"));
+  }
+  const owned = structuredClone(captured), renderedPending = renderOwnerCurrentMemory(async wire=>{ await Promise.resolve(); return raw.prepareMemoryView(wire); },owned);
+  (owned.bodies[0].record as { text:string }).text="changed after capture"; assert.deepEqual(await renderedPending,rendered);
+  assert.deepEqual(await native.selectOwnerMemoryOrientation({ ...captured,maxRecords:65,maxTextBytes:65536 }),refuse("INVALID_REQUEST"));
+  const pure = JSON.stringify({ wireVersion:1, operation:"owner_render",...captured });
+  for (const bad of [pure.replace('"wireVersion":1','"wireVersion":1,"wireVersion":1'),pure.replace('"operation":"owner_render"','"operation":"owner_render","scope":{}'),pure.replace('"fragment":null','"fragment":null,"fragment":"0"')]) assert.equal(JSON.parse(await raw.prepareMemoryView(bad)).code,"INVALID_REQUEST");
+  assert.deepEqual(readFileSync(f.databasePath),original);
+}
 
 const messageEvent = (id: string, parentId: string | null, content: string, timestamp?: number) => ({ type: "message", id, parentId, ...(timestamp === undefined ? {} : { timestamp }), message: { role: "user", content } });
 async function unitRequest(f: Awaited<ReturnType<typeof fixture>>, binding = native, batchMaxTokens = 1024) {

@@ -5,6 +5,7 @@ import type { CapturedRequest, Operation, RetireLocatorResult, ResetLocatorResul
 export type { DiscoverScopesRequest, DiscoverScopesResult, DiscoveredScope, ScopeDiscovery, RuntimeStore, ResetLocatorRequest, ResetLocatorResult, ProcessingCheckpoint, ProjectionState, RuntimeScope, NativeSessionLocator, AcquireRequest, RetireLocatorRequest, RetireLocatorResult, RuntimeFailure, ScopedStoreRequest, CaptureRequest, CaptureReadRequest, CapturePageRequest, CapturedTurn, CaptureSaved, CaptureRead, CapturePage, RuntimeResult, RuntimeErrorCode } from "./runtime-store-wire.ts";
 
 export type * from "./installed-intake-wire.ts";
+export type * from "./owner-memory-wire.ts";
 export type * from "./installed-stage-wire.ts";
 export type * from "./historical-store-wire.ts";
 export type * from "./historical-fragment-wire.ts";
@@ -60,6 +61,7 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     prepareOwnerReflector: input => invoke("prepare_owner_reflector", input),
     commitOwnerReflector: input => invoke("commit_owner_reflector", input),
     readOwnerRecordBound: input => invoke("read_owner_record_bound", input),
+    readOwnerActiveMemorySnapshot: input => invoke("read_owner_active_memory_snapshot", input),
     readMemoryOwnerBinding: input => invoke("read_memory_owner_binding", input),
     captureTurnWithBackfill: input => invoke("capture_turn_with_backfill", input),
     captureTurnInstalledLive: input => invoke("capture_turn_installed_live", input),

@@ -1,3 +1,5 @@
+import { parseOwnerReply } from "./owner-memory-wire.ts";
+import type { ReadOwnerActiveMemorySnapshotRequest, OwnerActiveMemorySnapshot } from "./owner-memory-wire.ts";
 import { isAbsolute } from "node:path";
 import { INSTALLED_STAGE_OPERATIONS, installedStageRequestFields, captureInstalledStageCommand, validateInstalledStageReply } from "./installed-stage-wire.ts";
 import type { InstalledStageOperation, InstalledStageReply, InstalledHistoricalProgressRequest, InstalledHistoricalDispositionsRequest, CommitInstalledHistoricalObserverRequest, CommitInstalledHistoricalObserverFragmentRequest, PrepareInstalledObserverRequest, CommitInstalledObserverRequest, PrepareOwnerReflectorRequest, CommitOwnerReflectorRequest, ReadOwnerRecordBoundRequest, InstalledHistoricalDisposition, InstalledObserverPreparation, OwnerReflectorPage, OwnerReflectorProgress, OwnerReflectorCommitResult, BoundOwnerRecord } from "./installed-stage-wire.ts";
@@ -78,6 +80,8 @@ export interface RuntimeStore {
   prepareOwnerReflector(input: PrepareOwnerReflectorRequest): Promise<RuntimeResult<OwnerReflectorPage>>;
   commitOwnerReflector(input: CommitOwnerReflectorRequest): Promise<RuntimeResult<OwnerReflectorCommitResult>>;
   readOwnerRecordBound(input: ReadOwnerRecordBoundRequest): Promise<RuntimeResult<BoundOwnerRecord | null>>;
+  /** Complete metadata only. Selected retained window is not the active binding. */
+  readOwnerActiveMemorySnapshot(input: ReadOwnerActiveMemorySnapshotRequest): Promise<RuntimeResult<OwnerActiveMemorySnapshot>>;
   readMemoryOwnerBinding(input: ScopedStoreRequest): Promise<RuntimeResult<MemoryOwnerBinding>>;
   captureTurnWithBackfill(input: InstalledCaptureRequest): Promise<RuntimeResult<BackfillCaptureOutcome>>;
   captureTurnInstalledLive(input: InstalledCaptureRequest): Promise<RuntimeResult<CaptureSaved>>;
@@ -262,7 +266,8 @@ function captured(input: unknown, s: RuntimeScope, revision: string, expectedId?
 }
 export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "error", code }; }
 export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | InstalledStageReply | InstalledReply | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
-  const parsed: unknown = JSON.parse(text(input, MAX_WIRE));
+  const encoded = text(input, MAX_WIRE);
+  const parsed: unknown = request.operation === "read_owner_active_memory_snapshot" ? parseOwnerReply(encoded) : JSON.parse(encoded);
   const p = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result", "code", "locator", "outcome"], ["operation", "scope", "result", "code", "locator", "outcome"]);
   if (p.wireVersion !== RUNTIME_STORE_WIRE_VERSION) invalid();
   if (p.status === "error") {

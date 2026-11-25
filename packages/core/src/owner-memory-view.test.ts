@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { loadNativeBinding } from "./bridge.ts";
+import { renderOwnerCurrentMemory, selectOwnerMemoryOrientation } from "./owner-memory-view.ts";
+import type { CapturedOwnerMemoryInput } from "./owner-memory-view.ts";
+import { compareOwnerPosition, ownerSnapshotDigest, parseOwnerReply } from "./owner-memory-wire.ts";
+const addon = fileURLToPath(new URL("../../../.native/om-node.node",import.meta.url));
+const native = loadNativeBinding(addon), raw = createRequire(import.meta.url)(addon) as { prepareMemoryView(s:string):Promise<string> };
+const empty = (): CapturedOwnerMemoryInput => ({ snapshot:{ owner:{ hostNamespace:"host",persistenceDomain:"domain",agentId:"agent",nativeStoreId:"store",sessionKey:"key",sessionId:"session",lineageId:"lineage",pluginScopeEpoch:"epoch" },window:"9223372036854775807",cut:"0",viewVersion:"0",active:[] },bodies:[] });
+const error = (code:string) => ({ wireVersion:1,status:"error",code });
+test("owner view: owner window is independent of graph cut; empty real-addon render and zero orientation have distinct protected identities",async()=>{
+  const c = empty(), r = await native.renderOwnerCurrentMemory(c), o = await native.selectOwnerMemoryOrientation({ ...c,maxRecords:0,maxTextBytes:0 });
+  assert.equal(r.status,"owner_rendered"); if (r.status !== "owner_rendered") assert.fail();
+  assert.equal(o.status,"owner_orientation"); if (o.status !== "owner_orientation") assert.fail();
+  assert.deepEqual(r.result.identity,{ owner:c.snapshot.owner,window:c.snapshot.window,cut:"0",viewVersion:"0",snapshotDigest:ownerSnapshotDigest(c.snapshot) });
+  assert.deepEqual(o.result.identity,r.result.identity); assert.deepEqual(r.result.selectedIds,[]); assert.deepEqual(o.result.selected,[]);
+  assert.equal(r.result.rendererVersion,"om-owner-memory-jsonl-v1"); assert.ok(!("scope" in r.result.identity));
+  assert.ok(!("estimatedTokens" in o.result)); assert.ok(Object.isFrozen(r.result.identity.owner));
+  const p = { window:"1",segment:"history" as const,item:"0",message:"0",fragment:null };
+  assert.equal(compareOwnerPosition(p,{ ...p,fragment:"0" }),-1);
+  assert.equal(compareOwnerPosition({ ...p,item:"99999" },{ ...p,segment:"accepted",item:"1" }),-1);
+});
+test("owner view: strict capture refuses synthetic scopes, proxies, getters, unknown keys and invalid decimals before native",async()=>{
+  let calls = 0; const noNative = ()=>{ calls++; throw Error("must not run"); };
+  const c = empty();
+  for (const bad of [null,new Proxy(c,{}),{ ...c,scope:{} },{ ...c,get bodies(){ throw Error("must not read"); } },{ ...c,snapshot:{ ...c.snapshot,owner:{ ...c.snapshot.owner,nativeGeneration:null } } },{ ...c,snapshot:{ ...c.snapshot,window:"0" } },{ ...c,snapshot:{ ...c.snapshot,window:"01" } },{ ...c,snapshot:{ ...c.snapshot,cut:"9223372036854775808" } },{ ...c,snapshot:{ ...c.snapshot,viewVersion:"1" } }]) assert.deepEqual(await renderOwnerCurrentMemory(noNative,bad as CapturedOwnerMemoryInput),error("INVALID_REQUEST"));
+  assert.deepEqual(await selectOwnerMemoryOrientation(noNative,{ ...c,maxRecords:0,maxTextBytes:Infinity }),error("INVALID_REQUEST"));
+  assert.equal(calls,0);
+});
+test("owner view: fixed native failures, wrong-operation replies, duplicate aliases and unknown fields refuse without payload leakage",async()=>{
+  const c = empty();
+  assert.deepEqual(await renderOwnerCurrentMemory(()=>{ throw Error("private path"); },c),error("NATIVE_FAILURE"));
+  assert.deepEqual(await renderOwnerCurrentMemory(()=>JSON.stringify(error("CANNOT_FIT")),c),error("CANNOT_FIT"));
+  for (const reply of ["{}",JSON.stringify({ ...error("CANNOT_FIT"),detail:"private" }),JSON.stringify(error("private")),"x".repeat(12*1024*1024+1)]) assert.deepEqual(await renderOwnerCurrentMemory(()=>reply,c),error("INVALID_REPLY"));
+  const wire = JSON.stringify({ wireVersion:1,operation:"owner_render",...c });
+  const rendered = await raw.prepareMemoryView(wire);
+  assert.deepEqual(await selectOwnerMemoryOrientation(()=>rendered,{ ...c,maxRecords:0,maxTextBytes:0 }),error("INVALID_REPLY"));
+  assert.throws(()=>parseOwnerReply('{"x":0,"\\u0078":1}'));
+  assert.deepEqual(parseOwnerReply(' {"a":[{"b":0}],"b":"{\\\"a\\\":1}"} '),{ a:[{ b:0 }],b:'{"a":1}' });
+  for (const bad of [wire.replace('"window":"9223372036854775807"','"window":9223372036854775807'),wire.replace('"bodies":[]','"bodies":[],"scope":{}'),wire.replace('"owner":{','"owner":{"nativeGeneration":null,')]) assert.deepEqual(JSON.parse(await raw.prepareMemoryView(bad)),error("INVALID_REQUEST"));
+});

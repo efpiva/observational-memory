@@ -13,6 +13,9 @@ export type * from "./projection-cost.ts";
 import { compareMaintenance } from "./maintenance-comparison.ts";
 import type { MaintenanceComparisonInput, CompareMaintenanceResult } from "./maintenance-comparison.ts";
 export type * from "./maintenance-comparison.ts";
+import { renderOwnerCurrentMemory, selectOwnerMemoryOrientation } from "./owner-memory-view.ts";
+import type { CapturedOwnerMemoryInput, RenderOwnerCurrentMemoryResult, SelectOwnerMemoryOrientationResult } from "./owner-memory-view.ts";
+export type * from "./owner-memory-view.ts";
 import { renderCurrentMemory, selectMemoryOrientation } from "./memory-view.ts";
 import type { CapturedMemoryInput, RenderCurrentMemoryResult, SelectMemoryOrientationResult } from "./memory-view.ts";
 export type * from "./memory-view.ts";
@@ -43,7 +46,7 @@ export type { AdmissionReadRequest, AdmissionReadResult, AdmissionDescriptor, Ad
 
 /** Development shape only. No authorization, native ACK or runnable work. */
 export interface BindingInfo {
-  apiVersion: 29;
+  apiVersion: 30;
   historicalFragmentWireVersion: 1;
   memoryViewWireVersion: 1;
   runtimeStoreWireVersion: 3;
@@ -52,7 +55,7 @@ export interface BindingInfo {
   sourceWireVersion: 1;
   jsonWireVersion: 1;
   coreVersion: string;
-  storeSchemaVersion: 19;
+  storeSchemaVersion: 20;
   admissionWireVersion: 1;
   recordingWireVersion: 1;
 }
@@ -67,6 +70,8 @@ export interface NativeBinding {
   prepareStageCandidate(request: StageCandidateRequest): Promise<StageCandidateResult>;
   prepareMaintenanceCandidate(request: MaintenanceCandidateRequest): Promise<MaintenanceCandidateResult>;
   renderCurrentMemory(input: CapturedMemoryInput): Promise<RenderCurrentMemoryResult>;
+  renderOwnerCurrentMemory(input: CapturedOwnerMemoryInput): Promise<RenderOwnerCurrentMemoryResult>;
+  selectOwnerMemoryOrientation(input: CapturedOwnerMemoryInput & { readonly maxRecords: number; readonly maxTextBytes: number }): Promise<SelectOwnerMemoryOrientationResult>;
   compareMaintenance(input: MaintenanceComparisonInput): Promise<CompareMaintenanceResult>;
   compareProjectionCost(input: ProjectionCostInput): Promise<CompareProjectionCostResult>;
   selectMemoryOrientation(input: CapturedMemoryInput & { readonly maxRecords: number; readonly maxTextBytes: number }): Promise<SelectMemoryOrientationResult>;
@@ -78,10 +83,10 @@ const require = createRequire(import.meta.url);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 function bindingInfo(value: unknown): BindingInfo {
   const info = plainData(value, ["apiVersion", "historicalFragmentWireVersion", "coreVersion", "storeSchemaVersion", "admissionWireVersion", "recordingWireVersion", "jsonWireVersion", "sourceWireVersion", "stageWireVersion", "runtimeStoreWireVersion", "workWireVersion", "memoryViewWireVersion"]);
-  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 29 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 1 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 19 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
+  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 30 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 1 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 20 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
     || typeof info.coreVersion !== "string" || info.coreVersion.length > 256
     || info.coreVersion.trim() !== info.coreVersion || !semver.test(info.coreVersion)) throw new Error("INCOMPATIBLE_BINDING");
-  return { apiVersion: 29, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 1, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 19, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+  return { apiVersion: 30, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 1, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 20, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 }
 
 /** Load only the explicit development addon. Never builds/downloads or falls back. */
@@ -144,6 +149,8 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
     prepareStageCandidate(input) { return prepareStageCandidate(stage, input); },
     prepareMaintenanceCandidate(input) { return prepareMaintenanceCandidate(memoryView, input); },
     renderCurrentMemory(input) { return renderCurrentMemory(memoryView, input); },
+    renderOwnerCurrentMemory(input) { return renderOwnerCurrentMemory(memoryView, input); },
+    selectOwnerMemoryOrientation(input) { return selectOwnerMemoryOrientation(memoryView, input); },
     compareMaintenance(input) { return compareMaintenance(memoryView, input); },
     compareProjectionCost(input) { return compareProjectionCost(memoryView, input); },
     selectMemoryOrientation(input) { return selectMemoryOrientation(memoryView, input); },

@@ -1,4 +1,6 @@
 // Installed checkpoint transport. No authorization, registration or source ordering in JS.
+import { ownerSnapshot } from "./owner-memory-wire.ts";
+import type { OwnerActiveMemorySnapshot } from "./owner-memory-wire.ts";
 import { createHash } from "node:crypto";
 import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, text } from "./admission-wire.ts";
 import { array, classification, invalid, same, source, timestamp } from "./recording-wire.ts";
@@ -7,7 +9,7 @@ import { memoryRecord, memoryRecords, coreRecord, coreRecordPayload, coreClassif
 import type { MemoryRecord } from "./memory-record-wire.ts";
 import { binding, bounded, compareCreation, coreBinding, coreTarget, digest, revision, stageProgress, verifyMessage } from "./stage-store-wire.ts";
 import type { AcceptedSourceBinding, CreationCoordinate, ObserverInput, StageProgress, StageCommitResult } from "./stage-store-wire.ts";
-import { memoryOwnerBinding } from "./installed-intake-wire.ts";
+import { memoryOwner, memoryOwnerBinding } from "./installed-intake-wire.ts";
 import type { MemoryOwner, MemoryOwnerBinding, InstalledOwnerRequest } from "./installed-intake-wire.ts";
 import { captureHistoricalCommand, historicalDescriptor, historicalObserverInput, historicalRecordSource, validateHistoricalReply, coreDescriptor, historicalCoreJson, numeric } from "./historical-store-wire.ts";
 import type { HistoricalDescriptor, HistoricalDescriptorRequest, HistoricalDispositionsRequest, HistoricalObserverInput, HistoricalStageProgress, HistoricalCommitResult } from "./historical-store-wire.ts";
@@ -33,22 +35,22 @@ export interface PrepareOwnerReflectorRequest extends InstalledOwnerRequest { li
 export interface CommitOwnerReflectorRequest extends ScopedStoreRequest { batchId: string; input: OwnerReflectorPage; records: readonly MemoryRecord[] }
 export interface ReadOwnerRecordBoundRequest extends ScopedStoreRequest { header: OwnerRecordHeader; upperRevision: string; maxBytes: number }
 export interface BoundOwnerRecord { readonly header: OwnerRecordHeader; readonly record: MemoryRecord }
-export const INSTALLED_STAGE_OPERATIONS = ["read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
+export const INSTALLED_STAGE_OPERATIONS = ["read_owner_active_memory_snapshot", "read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
 export type InstalledStageOperation = typeof INSTALLED_STAGE_OPERATIONS[number];
-export type InstalledStageReply = HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | null;
+export type InstalledStageReply = HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | OwnerActiveMemorySnapshot | null;
 type Data = Record<string, unknown>;
 const PAGE = 2 * 1024 * 1024;
 function equal(a: unknown, b: unknown): void { if (!same(a, b)) invalid(); }
 function coordinate(v: unknown): CreationCoordinate { const c = plainData(v, ["revision", "ordinal"]); return Object.freeze({ revision: revision(c.revision, true), ordinal: counter(c.ordinal, "63") }); }
 function kind(v: unknown): "observation" | "reflection" { if (v !== "observation" && v !== "reflection") invalid(); return v; }
-function owner(v: unknown, s: RuntimeScope): MemoryOwner { return memoryOwnerBinding({ owner: v, activeWindow: "1" }, s).owner; }
+const owner = memoryOwner;
 function disposition(v: unknown): InstalledHistoricalDisposition {
   const r = plainData(v, ["ordinal", "disposition"]), d = plainData(r.disposition, ["kind", "reason"], ["reason"]), ordinal = counter(r.ordinal, "99999");
   if (d.kind === "examined") { plainData(d, ["kind"]); return Object.freeze({ ordinal, disposition: Object.freeze({ kind: "examined" }) }); }
   plainData(d, ["kind", "reason"]); if (d.kind !== "excluded" || (d.reason !== "before_lookback" && d.reason !== "generated_summary")) invalid();
   return Object.freeze({ ordinal, disposition: Object.freeze({ kind: "excluded", reason: d.reason }) });
 }
-function edge(v: unknown, s: RuntimeScope): OwnerRecordEdge {
+function edge(v: unknown, s: MemoryOwner): OwnerRecordEdge {
   const e = plainData(v, ["kind", "reference", "id", "recordKind", "createdRevision", "appendOrdinal"], ["reference", "id", "recordKind", "createdRevision", "appendOrdinal"]);
   if (e.kind === "memory") { plainData(e, ["kind", "id", "recordKind", "createdRevision", "appendOrdinal"]); return Object.freeze({ kind: "memory", id: id(e.id), recordKind: kind(e.recordKind), createdRevision: revision(e.createdRevision, true), appendOrdinal: counter(e.appendOrdinal, "63") }); }
   plainData(e, ["kind", "reference"]); if (e.kind !== "terminal") invalid();
@@ -67,7 +69,7 @@ function edge(v: unknown, s: RuntimeScope): OwnerRecordEdge {
   }
   return Object.freeze({ kind: "terminal", reference: Object.freeze({ scope, source: src, origin: Object.freeze(origin) }) });
 }
-function header(v: unknown, s: RuntimeScope): OwnerRecordHeader {
+export function ownerHeader(v: unknown, s: MemoryOwner): OwnerRecordHeader {
   const h = plainData(v, ["owner", "birthWindow", "createdAtMs", "id", "kind", "createdRevision", "appendOrdinal", "admittedClassification", "payloadDigest", "lineage", "integrityDigest"]);
   const t = timestamp({ kind: "unix_millis", value: h.createdAtMs }); if (t.kind !== "unix_millis") invalid();
   if (typeof h.payloadDigest !== "string" || !/^om-record-payload-v1-sha256:[a-f0-9]{64}$/.test(h.payloadDigest)) invalid();
@@ -77,14 +79,15 @@ function header(v: unknown, s: RuntimeScope): OwnerRecordHeader {
   if (Buffer.byteLength(encoded) > 1024 * 1024 || createHash("sha256").update("om-owner-record-integrity-v1\0").update(encoded).digest("hex") !== r.integrityDigest) invalid();
   return r;
 }
-function coreOwner(o: MemoryOwner) { const { native_generation: _, ...r } = coreScope({ ...o, nativeGeneration: null }); return r; }
+export function coreOwner(o: MemoryOwner) { return { host_namespace: o.hostNamespace, persistence_domain: o.persistenceDomain, agent_id: o.agentId, native_store_id: o.nativeStoreId, session_key: o.sessionKey, session_id: o.sessionId, lineage_id: o.lineageId, plugin_scope_epoch: o.pluginScopeEpoch }; }
 function coreEdge(e: OwnerRecordEdge): unknown {
   if (e.kind === "memory") return { kind: e.kind, id: e.id, record_kind: e.recordKind === "observation" ? "Observation" : "Reflection", created_revision: numeric(e.createdRevision), append_ordinal: numeric(e.appendOrdinal) };
   const r = e.reference, o = r.origin;
   const origin = o.kind === "accepted" ? { kind: o.kind, delivery: { ...(coreBinding(o.delivery).origin), captured_revision: numeric(o.delivery.origin.capturedRevision), message_index: numeric(o.delivery.origin.messageIndex) } } : { kind: o.kind, import_id: o.importId, snapshot_digest: o.snapshotDigest, ordinal: numeric(o.ordinal), ...(o.kind === "historical_fragment" ? { manifest_digest: o.manifestDigest, fragment_index: numeric(o.fragmentIndex) } : {}) };
   return { kind: e.kind, reference: { scope: coreScope(r.scope), source: coreSource(r.source), origin } };
 }
-function coreHeader(h: OwnerRecordHeader) { return { owner: coreOwner(h.owner), birth_window: numeric(h.birthWindow), created_at_ms: numeric(h.createdAtMs), id: h.id, kind: h.kind === "observation" ? "Observation" : "Reflection", created_revision: numeric(h.createdRevision), append_ordinal: numeric(h.appendOrdinal), admitted_classification: coreClassification(h.admittedClassification), payload_digest: h.payloadDigest, lineage: h.lineage.map(coreEdge), integrity_digest: h.integrityDigest }; }
+export function coreOwnerHeader(h: OwnerRecordHeader) { return { owner: coreOwner(h.owner), birth_window: numeric(h.birthWindow), created_at_ms: numeric(h.createdAtMs), id: h.id, kind: h.kind === "observation" ? "Observation" : "Reflection", created_revision: numeric(h.createdRevision), append_ordinal: numeric(h.appendOrdinal), admitted_classification: coreClassification(h.admittedClassification), payload_digest: h.payloadDigest, lineage: h.lineage.map(coreEdge), integrity_digest: h.integrityDigest }; }
+const header = ownerHeader, coreHeader = coreOwnerHeader;
 function coreCoordinate(c: CreationCoordinate | null): unknown { return c === null ? null : { revision: numeric(c.revision), ordinal: numeric(c.ordinal) }; }
 function page(v: unknown, s: RuntimeScope): OwnerReflectorPage {
   const p = plainData(v, ["binding", "expectedRevision", "after", "upperGraphRevision", "sourceCut", "limit", "maxBytes", "headers", "frontier"]), b = memoryOwnerBinding(p.binding, s), expectedRevision = revision(p.expectedRevision), after = p.after === null ? null : coordinate(p.after), upperGraphRevision = revision(p.upperGraphRevision), limit = bounded(p.limit, 64), maxBytes = bounded(p.maxBytes, PAGE);
@@ -123,6 +126,22 @@ function reflectorResult(v: unknown): OwnerReflectorCommitResult {
   if (new Set(recordIds).size !== recordIds.length || BigInt(after.revision) > BigInt(graphRevision)) invalid();
   return Object.freeze({ reflectorRevision, graphRevision, after, recordIds });
 }
+export function captureOwnerBody(v: unknown, expected: OwnerRecordHeader, maxBytes = PAGE): BoundOwnerRecord {
+  const b = plainData(v, ["header", "record"]), h = ownerHeader(b.header, expected.owner), r = memoryRecord(b.record);
+  equal(h, expected);
+  if (r.id !== h.id || (r.derivation.kind !== h.kind && r.derivation.kind !== `consolidated_${h.kind}`)) invalid();
+  equal(r.metadata.admittedClassification, h.admittedClassification);
+  const d = r.derivation;
+  if (d.kind === "observation") equal(d.sources, h.lineage.map(e => { if (e.kind !== "terminal") invalid(); return e.reference.source; }));
+  else {
+    const ids = d.kind === "consolidated_reflection" ? d.reflectionIds : d.observationIds;
+    const kind = d.kind === "consolidated_reflection" ? "reflection" : "observation";
+    equal(ids, h.lineage.map(e => { if (e.kind !== "memory" || e.recordKind !== kind) invalid(); return e.id; }));
+  }
+  const payload = coreRecordPayload(r);
+  if (`om-record-payload-v1-sha256:${createHash("sha256").update("om-record-payload-v1\0").update(payload).digest("hex")}` !== h.payloadDigest || Buffer.byteLength(historicalCoreJson({ header: coreOwnerHeader(h), record: coreRecord(r) })) > maxBytes) invalid();
+  return Object.freeze({ header: h, record: r });
+}
 export function installedStageRequestFields(op: InstalledStageOperation): readonly string[] {
   switch (op) {
     case "read_installed_historical_observer_progress": return ["expected", "descriptor"];
@@ -132,11 +151,13 @@ export function installedStageRequestFields(op: InstalledStageOperation): readon
     case "prepare_installed_observer": return ["expected", "maxBytes"];
     case "prepare_owner_reflector": return ["expected", "limit", "maxBytes"];
     case "commit_owner_reflector": return ["batchId", "input", "records"];
+    case "read_owner_active_memory_snapshot": return ["owner", "window", "upperRevision"];
     case "read_owner_record_bound": return ["header", "upperRevision", "maxBytes"];
     default: return ["expected"];
   }
 }
 export function captureInstalledStageCommand(op: InstalledStageOperation, r: Data, s: RuntimeScope): Data {
+  if (op === "read_owner_active_memory_snapshot") return { owner: memoryOwner(r.owner, s), window: revision(r.window, true), upperRevision: r.upperRevision === null ? null : revision(r.upperRevision) };
   if (op === "read_owner_record_bound") { const h = header(r.header, s), upperRevision = revision(r.upperRevision); if (BigInt(h.createdRevision) > BigInt(upperRevision)) invalid(); return { header: h, upperRevision, maxBytes: bounded(r.maxBytes, PAGE) }; }
   if (op === "commit_owner_reflector") {
     const input = page(r.input, s), records = memoryRecords(r.records); if (!input.headers.length) invalid();
@@ -163,6 +184,7 @@ export function captureInstalledStageCommand(op: InstalledStageOperation, r: Dat
   return { expected };
 }
 export function validateInstalledStageReply(op: InstalledStageOperation, v: unknown, c: Data, s: RuntimeScope): InstalledStageReply {
+  if (op === "read_owner_active_memory_snapshot") { const result = ownerSnapshot(v, c.owner as MemoryOwner); if (result.window !== c.window || (c.upperRevision !== null && result.cut !== c.upperRevision)) invalid(); return result; }
   if (op === "read_installed_historical_observer_progress") return validateHistoricalReply("read_historical_stage_progress", v, { ...c, stage: "observer" }, s) as HistoricalStageProgress;
   if (op === "commit_installed_historical_observer" || op === "commit_installed_historical_observer_fragment") return validateHistoricalReply(op === "commit_installed_historical_observer" ? "commit_historical_observer" : "commit_historical_observer_fragment", v, c, s) as HistoricalCommitResult;
   if (op === "read_installed_historical_dispositions") return Object.freeze(array(v, c.limit as number).map((v, i) => { const d = disposition(v); if (d.ordinal !== (BigInt(c.startOrdinal as string) + BigInt(i)).toString() || BigInt(d.ordinal) >= BigInt((c.descriptor as HistoricalDescriptor).expectedEventCount)) invalid(); return d; }));
@@ -182,7 +204,7 @@ export function validateInstalledStageReply(op: InstalledStageOperation, v: unkn
     if (r.limit !== c.limit || r.maxBytes !== c.maxBytes) invalid(); return r;
   }
   if (op === "commit_owner_reflector") { const r = reflectorResult(v), i = c.input as OwnerReflectorPage, h = i.headers[i.headers.length - 1]; if (r.reflectorRevision !== (BigInt(i.expectedRevision) + 1n).toString()) invalid(); equal(r.after, { revision: h.createdRevision, ordinal: h.appendOrdinal }); equal(r.recordIds, (c.records as readonly MemoryRecord[]).map(r => r.id)); return r; }
-  if (op === "read_owner_record_bound") { if (v === null) return null; const b = plainData(v, ["header", "record"]), h = header(b.header, s), r = memoryRecord(b.record); equal(h, c.header); if (r.id !== h.id || (r.derivation.kind !== h.kind && r.derivation.kind !== `consolidated_${h.kind}`)) invalid(); equal(r.metadata.admittedClassification, h.admittedClassification); const payload = coreRecordPayload(r); if (`om-record-payload-v1-sha256:${createHash("sha256").update("om-record-payload-v1\0").update(payload).digest("hex")}` !== h.payloadDigest || Buffer.byteLength(historicalCoreJson({ header: coreHeader(h), record: coreRecord(r) })) > (c.maxBytes as number)) invalid(); return Object.freeze({ header: h, record: r }); }
+  if (op === "read_owner_record_bound") return v === null ? null : captureOwnerBody(v, c.header as OwnerRecordHeader, c.maxBytes as number);
   const p = plainData(v, ["revision", "after", "lastBatchId", "lastBatchDigest", "lastResult"]), rev = revision(p.revision), after = p.after === null ? null : coordinate(p.after), lastBatchId = optionalId(p.lastBatchId), lastBatchDigest = p.lastBatchDigest === null ? null : digest(p.lastBatchDigest), lastResult = p.lastResult === null ? null : reflectorResult(p.lastResult);
   if ((rev === "0") !== (after === null) || (rev === "0" ? lastBatchId !== null || lastBatchDigest !== null || lastResult !== null : lastBatchId === null || lastBatchDigest === null || lastResult === null || lastResult.reflectorRevision !== rev || !same(lastResult.after, after))) invalid();
   return Object.freeze({ revision: rev, after, lastBatchId, lastBatchDigest, lastResult });

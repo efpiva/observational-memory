@@ -23,7 +23,7 @@ test("internal registration drive uses the existing service/workers for sealed h
   let mismatch: "nativeGeneration" | "pluginScopeEpoch" | undefined;
   const store = native.runtimeStore;
   try {
-    assert.equal(native.getBindingInfo().apiVersion, 29); assert.equal(native.getBindingInfo().storeSchemaVersion, 19);
+    assert.equal(native.getBindingInfo().apiVersion, 30); assert.equal(native.getBindingInfo().storeSchemaVersion, 20);
     const seed = f.consumer(); await seed.commitTurn(f.turn()); await seed.dispose();
     f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: true };
     f.api.logger = { warn(code: string) { warnings.push(code); } };
