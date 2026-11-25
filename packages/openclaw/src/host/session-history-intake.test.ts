@@ -21,6 +21,9 @@ import type { SessionHistoricalObserverResult } from "./session-history-observer
 import { parseOmConfig } from "../config.ts";
 import { createPolicyBoundary } from "../policy/boundary.ts";
 import type { GuardRequest, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
+import { createInstalledExtractionDriver } from "../installed-extraction-driver.ts";
+import type { ServiceDriveContext } from "../service.ts";
+import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store";
 
 function ok<T>(reply: RuntimeResult<T>): T { assert.equal(reply.status, "ok", JSON.stringify(reply)); if (reply.status !== "ok") assert.fail(); return reply.result; }
 async function fixture(enabled = true, count = 20, installedLive = false, preparedSources = false) {
@@ -59,6 +62,22 @@ async function fixture(enabled = true, count = 20, installedLive = false, prepar
     return { access, scope: scopes[0] };
   }
   return { f, store, state, sdk, events, attach };
+}
+
+/** A separate Rust-owned dispatch per pass, not an extraction loop or scheduler. */
+async function extractionPass(binding: SessionAccess, scope: RuntimeScope) {
+  const created = loadNativeBinding(addonPath).createWorkCoordinator(1);
+  assert.equal(created.status, "ok"); if (created.status !== "ok") assert.fail();
+  const owner = created.coordinator;
+  try {
+    const wake = owner.wake(scope); assert.equal(wake.status, "ok"); if (wake.status !== "ok") assert.fail();
+    const dispatch = wake.dispatches[0]; assert.ok(dispatch);
+    const context: ServiceDriveContext = { dispatch, binding, access: binding.forScope(scope), signal: binding.signal,
+      refresh() { const r = owner.refresh(dispatch.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch; } };
+    const result = await createInstalledExtractionDriver()(context);
+    const finished = owner.finish(dispatch.attempt, result); assert.equal(finished.status, "ok");
+    return result;
+  } finally { owner.close(); }
 }
 
 test("installed access prepares the stored cutoff/current soft target, resumes a confirmed whole checkpoint without native reload, and ends read-only", async () => {
@@ -371,7 +390,7 @@ test("off and foreground have no intake capability; stale identity, reset window
         return reply;
       } };
       const bound = await x.attach(forged, { ...executionLoaders, ...(mode === "actor" ? { assertActorInvocationCurrent() {} } : mode === "projection" ? { assertProjectionInvocationCurrent() {} } : {}) }); access = bound.access;
-      if (mode === "actor" || mode === "projection") { assert.equal(access.intakeHistory, undefined); assert.equal(access.prepareHistoricalObserver, undefined); assert.equal(access.prepareInstalledObserverExecution, undefined); }
+      if (mode === "actor" || mode === "projection") { assert.equal(access.verifyInstalledExtraction, undefined); assert.equal(access.intakeHistory, undefined); assert.equal(access.prepareHistoricalObserver, undefined); assert.equal(access.prepareInstalledObserverExecution, undefined); }
       else {
         if (mode === "identity") x.f.setSession("replacement");
         if (mode === "reset") assert.equal((await x.store.resetLocator({ databasePath: access.identity.databasePath, locator: access.locator })).status, "ok");
@@ -1517,6 +1536,192 @@ test("common Reflector: unfinished fragments block, while a preceding frozen pre
   } finally { await access?.dispose(); await x.f.clean(); }
 });
 
+for (const history of [true, false]) test(`installed extraction callback ${history ? "history-first" : "live-only"}: bounded passes, source order, receipts and metadata-only reopen`, async () => {
+  const x = await fixture(history, 2, true, true), runner = installedWorker(x);
+  let access: SessionAccess | undefined;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    const options = { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker };
+    const a = await x.attach(x.store, options); access = a.access;
+    assert.equal(await extractionPass(access, a.scope), "yield");
+    assert.equal(runner.calls.length, 2, "one Observer and one Reflector inference at most");
+    const firstObserver = JSON.parse(runner.calls[0].prompt), firstReflector = JSON.parse(runner.calls[1].prompt);
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    const firstProgress = ok(await x.store.readOwnerReflectorProgress(owned));
+    assert.equal(firstProgress.revision, "1"); assert.ok(firstProgress.lastResult);
+    const firstReflection = firstProgress.lastResult.recordIds[0], firstId = firstReflector.observations[0].id;
+    assert.deepEqual(firstReflector.orientation, [], "citable overlap is not duplicated as orientation");
+    if (history) {
+      assert.match(runner.calls[0].prompt, /invented old 0/);
+      assert.doesNotMatch(runner.calls[0].prompt, /invented complete accepted answer/);
+      assert.equal(x.state.reads, 1);
+    } else {
+      assert.match(runner.calls[0].prompt, /invented complete accepted answer/);
+      assert.equal(x.state.reads, 0); assert.equal(x.state.loads, 0);
+    }
+    assert.deepEqual(firstObserver.orientation, []);
+    await access.dispose();
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const b = await x.attach(reopened, { ...options, loadHistoryIntakeModule: async () => assert.fail("sealed/live-only passes must not reload native history") }); access = b.access;
+    if (!history) {
+      // A new contiguous accepted source wakes the same installed-live route.
+      const turn = x.f.turn("successor");
+      delete (turn.messages[0] as { opaque?: unknown }).opaque;
+      Object.assign(turn.messages[1], { content: [{ type: "text", text: "invented complete accepted answer successor" }] });
+      Object.assign(turn.admission, { entryId: "successor-user", rawSeq: 4, activeMessagePosition: 4, effectiveParentId: "terminal", logicalTurnId: "successor" });
+      Object.assign(turn.terminal, { entryId: "successor-end", rawSeq: 5, activeMessagePosition: 5, effectiveParentId: "successor-user" });
+      const captured = ownTurn(turn);
+      ok(await reopened.capture({ ...scoped, target: descriptor(captured, b.scope.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: captured.messagesJson }));
+    }
+    {
+      assert.equal(await extractionPass(access, b.scope), "yield");
+      assert.equal(runner.calls.length, 4);
+      const accepted = JSON.parse(runner.calls[2].prompt), reflected = JSON.parse(runner.calls[3].prompt);
+      assert.match(runner.calls[2].prompt, /invented complete accepted answer/);
+      assert.deepEqual(new Set(accepted.orientation.map((v: { id: string }) => v.id)), new Set([firstId, firstReflection]));
+      assert.deepEqual(new Set(reflected.orientation.map((v: { id: string }) => v.id)), new Set([firstId, firstReflection]));
+      const progress = ok(await reopened.readOwnerReflectorProgress(owned));
+      assert.equal(progress.revision, "2"); assert.ok(progress.lastBatchId); assert.match(progress.lastBatchDigest!, /^[a-f0-9]{64}$/);
+      const snapshot = ok(await reopened.readOwnerActiveMemorySnapshot({ ...scoped, owner: expected.owner, window: expected.activeWindow, upperRevision: null }));
+      const header = snapshot.active.find(v => v.header.id === progress.lastResult!.recordIds[0])!.header;
+      assert.deepEqual(header.lineage.map(v => v.kind === "memory" ? v.id : null), reflected.observations.map((v: { id: string }) => v.id));
+    }
+    const calls = runner.calls.length, before = await readFile(scoped.databasePath);
+    assert.equal(await extractionPass(access, b.scope), "caught_up");
+    assert.equal(await extractionPass(access, b.scope), "caught_up");
+    assert.equal(runner.calls.length, calls); assert.deepEqual(await readFile(scoped.databasePath), before);
+    assert.equal(x.state.reads, history ? 1 : 0);
+    const observer = ok(await reopened.readInstalledObserverProgress(owned));
+    assert.equal(observer.revision, history ? "1" : "2"); assert.ok(observer.lastBatchId); assert.ok(observer.lastBatchDigest);
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+test("installed extraction callback: reopen resumes interrupted Reflector before admitting another Observer", async () => {
+  const x = await fixture(true, 2, true, true), runner = installedWorker(x);
+  let access: SessionAccess | undefined;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    const options = { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker };
+    const a = await x.attach(x.store, options); access = a.access;
+    await access.intakeHistory!(a.scope);
+    const observed = await access.publishInstalledObserver!(a.scope); assert.equal(observed.status, "saved");
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    const association = ok(await x.store.readBackfillImport(owned)); assert.ok(association);
+    const historical = { ...owned, scope: association.storage.descriptor.scope, descriptor: association.storage.descriptor };
+    const checkpoint = ok(await x.store.readInstalledHistoricalObserverProgress(historical));
+    await access.dispose();
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const b = await x.attach(reopened, { ...options, loadHistoryIntakeModule: async () => assert.fail("sealed restart") }); access = b.access;
+    assert.equal(await extractionPass(access, b.scope), "yield");
+    assert.equal(runner.calls.length, 2, "prior ready Reflector page consumes this pass alone");
+    assert.ok(JSON.parse(runner.calls[1].prompt).observations);
+    assert.deepEqual(ok(await reopened.readInstalledHistoricalObserverProgress(historical)), checkpoint);
+    assert.equal(ok(await reopened.readInstalledObserverProgress(owned)).revision, "0");
+    assert.equal(await extractionPass(access, b.scope), "yield");
+    assert.equal(runner.calls.length, 4);
+    const orientation = JSON.parse(runner.calls[2].prompt).orientation;
+    assert.equal(orientation.length, 2, "next Observer sees the resumed reflection");
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+for (const mode of ["alternate", "null", "disabled-history", "paused", "uninstalled", "gap"] as const)
+test(`installed extraction callback ${mode}: no owner-wide Reflector effects without exact enabled route`, async () => {
+  const history = mode !== "uninstalled" && mode !== "gap";
+  const x = await fixture(history, 2, mode !== "uninstalled", true), runner = installedWorker(x);
+  let access: SessionAccess | undefined, pages = 0;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    const options = { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker };
+    const a = await x.attach(x.store, options); access = a.access;
+    if (history) {
+      await access.intakeHistory!(a.scope);
+      assert.equal((await access.publishInstalledObserver!(a.scope)).status, "saved", "leave owner-wide reflection eligible");
+    }
+    let scope = a.scope;
+    if (mode === "alternate") {
+      const acquired = await x.store.acquire({ databasePath: access.identity.databasePath, locator: access.locator, nativeGeneration: "alternate" });
+      assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail(); scope = acquired.scope;
+    }
+    if (mode === "gap") {
+      const turn = x.f.turn("gap");
+      Object.assign(turn.admission, { entryId: "future-user", rawSeq: 20, activeMessagePosition: 20, effectiveParentId: "unfilled-gap", logicalTurnId: "future" });
+      Object.assign(turn.terminal, { entryId: "future-end", rawSeq: 21, activeMessagePosition: 21, effectiveParentId: "future-user" });
+      const captured = ownTurn(turn);
+      ok(await x.store.capture({ databasePath: access.identity.databasePath, scope, target: descriptor(captured, scope.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: captured.messagesJson }));
+      assert.equal((await access.publishInstalledObserver!(scope)).status, "saved");
+    }
+    await access.dispose();
+    let config = x.f.config;
+    if (mode === "disabled-history") {
+      x.f.cfg.plugins.entries["observational-memory"].config.backfill.enabled = false;
+      const parsed = parseOmConfig(x.f.cfg.plugins.entries["observational-memory"].config); if (parsed.status !== "enabled") assert.fail(); config = parsed.config;
+    }
+    const b = await x.attach({ ...x.store,
+      async selectInstalledObserver(r) {
+        const selected = await x.store.selectInstalledObserver(r);
+        if (mode === "paused") x.f.cfg.plugins.entries["observational-memory"].config.enabled = false;
+        return selected;
+      },
+      async prepareOwnerReflector(r) { pages++; return x.store.prepareOwnerReflector(r); },
+      read: async () => assert.fail("route choice must not read capture bodies"),
+      prepareInstalledObserverBound: async () => assert.fail("route choice must not read accepted bodies"),
+      readHistoricalEntriesBound: async () => assert.fail("route choice must not read history bodies"),
+    }, { ...options, config }); access = b.access;
+    const scopes = await access.discoverScopes();
+    if (mode === "null") scope = scopes.find(s => s.nativeGeneration === null)!;
+    assert.ok(scope);
+    const calls = runner.calls.length, before = await readFile(access.identity.databasePath);
+    assert.equal(await extractionPass(access, scope), "failed");
+    assert.equal(pages, 0); assert.equal(runner.calls.length, calls);
+    assert.deepEqual(await readFile(access.identity.databasePath), before);
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+for (const mode of ["observer-refused", "observer-lost", "reflector-refused", "reflector-lost"] as const)
+test(`installed extraction callback ${mode}: stops without self-rearm and retains independent durable receipts`, async () => {
+  const x = await fixture(false, 2, true, true), runner = installedWorker(x);
+  let access: SessionAccess | undefined, observerWrites = 0, reflectorWrites = 0;
+  try {
+    const a = await x.attach({ ...x.store,
+      async commitInstalledObserver(r) {
+        observerWrites++; const result = await x.store.commitInstalledObserver(r);
+        if (mode === "observer-lost") throw Error("synthetic lost Observer reply");
+        return result;
+      },
+      async commitOwnerReflector(r) {
+        reflectorWrites++; const result = await x.store.commitOwnerReflector(r);
+        if (mode === "reflector-lost") throw Error("synthetic lost Reflector reply");
+        return result;
+      },
+    }, { ...executionLoaders,
+      installedObserverWorkers: { async runInstalledObserver(ticket) {
+        if (mode === "observer-refused") { ticket.dispose(); return { status: "error", code: "POLICY_REFUSED" }; }
+        return runner.worker.runInstalledObserver(ticket);
+      } },
+      installedReflectorWorkers: { async runInstalledReflector(ticket) {
+        if (mode === "reflector-refused") { ticket.dispose(); return { status: "error", code: "POLICY_REFUSED" }; }
+        return runner.worker.runInstalledReflector(ticket);
+      } },
+    }); access = a.access;
+    assert.equal(await extractionPass(access, a.scope), "failed");
+    assert.equal(observerWrites, mode === "observer-refused" ? 0 : 1);
+    assert.equal(reflectorWrites, mode === "reflector-lost" ? 1 : 0);
+    const reopened = loadNativeBinding(addonPath).runtimeStore, scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await reopened.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    assert.equal(ok(await reopened.readInstalledObserverProgress(owned)).revision, mode === "observer-refused" ? "0" : "1");
+    assert.equal(ok(await reopened.readOwnerReflectorProgress(owned)).revision, mode === "reflector-lost" ? "1" : "0");
+    assert.equal(runner.calls.length, mode === "observer-refused" ? 0 : mode === "reflector-lost" ? 2 : 1);
+    if (mode === "reflector-lost" || mode === "observer-lost") {
+      await access.dispose();
+      const b = await x.attach(reopened, { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker }); access = b.access;
+      if (mode === "observer-lost") assert.equal(await extractionPass(access, b.scope), "yield", "a later dispatch resumes only the eligible Reflector");
+      assert.equal(await extractionPass(access, b.scope), "caught_up"); assert.equal(runner.calls.length, 2, "lost confirmed-on-disk work is not replayed after reopen");
+    }
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
 test("common installed Reflector: real shared Observer handoff, noncitable orientation, lineage and durable witnesses", async () => {
   const x = await fixture(true, 2, true, true), runner = installedWorker(x);
   let access: SessionAccess | undefined, pages = 0, writes = 0;
@@ -1657,6 +1862,15 @@ test("common installed Reflector: processes one eligible prefix, never passes an
     const association = ok(await x.store.readBackfillImport({ ...scoped, expected })); assert.ok(association);
     const progress = ok(await x.store.readInstalledHistoricalObserverProgress({ ...scoped, expected, scope: association.storage.descriptor.scope, descriptor: association.storage.descriptor }));
     assert.deepEqual(progress.lastResult, partial.progress);
+    // The finite extraction callback must not mistake this barrier for drained
+    // work or stop the next fragment behind an empty Reflector page.
+    assert.equal(await extractionPass(access, a.scope), "yield");
+    assert.equal(runner.calls.length, 5, "one final Observer fragment then one newly eligible Reflector inference");
+    assert.ok(JSON.parse(runner.calls[3].prompt).sourceFields);
+    assert.ok(JSON.parse(runner.calls[4].prompt).observations);
+    assert.equal(writes, 2);
+    const advanced = ok(await x.store.readInstalledHistoricalObserverProgress({ ...scoped, expected, scope: association.storage.descriptor.scope, descriptor: association.storage.descriptor }));
+    assert.equal(BigInt(advanced.revision), BigInt(progress.revision) + 1n);
   } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
 

@@ -42,6 +42,7 @@ import { createHistoricalScopeAccess } from "./historical-access.ts";
 import type { HistoricalScopeAccess } from "./historical-access.ts";
 import type { HistoricalDescriptor } from "@efpiva/observational-memory/runtime-store";
 import { intakeSessionHistory } from "./session-history-intake.ts";
+import { verifySessionInstalledExtraction } from "./session-installed-extraction.ts";
 import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
 import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
 import { prepareSessionInstalledObserver } from "./installed-observer-execution.ts";
@@ -108,6 +109,8 @@ export interface SessionAccess {
   readonly signal: AbortSignal;
   discoverScopes(): Promise<readonly Readonly<RuntimeScope>[]>;
   forScope(scope: RuntimeScope): SessionScopeAccess;
+  /** Background-only exact installed activation/mode proof. Metadata only. */
+  verifyInstalledExtraction?(scope: RuntimeScope): Promise<"history_first" | "live_only">;
   /** Trusted background-only intake. No body return, stage execution or public route. */
   intakeHistory?(scope: RuntimeScope): Promise<SessionHistoryIntakeResult>;
   /** Trusted source preparation only. No model, publication or advancement grant. */
@@ -953,6 +956,12 @@ export async function createSessionAccess(activation: SessionActivation, options
     const binding: SessionAccess = Object.freeze({ locator, identity, signal: controller.signal,
       discoverScopes: () => supervise(discoverScopes),
       ...(!foregroundCurrent ? {
+        verifyInstalledExtraction(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => verifySessionInstalledExtraction({ scope, identity, store, revision: env.revision,
+            historyEnabled: options.config.backfill.enabled, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe }));
+        },
         prepareInstalledAcceptedDelivery(value: RuntimeScope) {
           const scope = historyScope(value);
           return supervise(() => prepareSessionAcceptedDelivery({ scope, identity, store, revision: env.revision,
