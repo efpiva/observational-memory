@@ -4,6 +4,7 @@ import type { DiagnosticSink, RuntimeCommand } from "./diagnostics.ts";
 import type { CapturedRequest, Operation, RetireLocatorResult, ResetLocatorResult, DiscoverScopesResult, RuntimeResult, RuntimeStore } from "./runtime-store-wire.ts";
 export type { DiscoverScopesRequest, DiscoverScopesResult, DiscoveredScope, ScopeDiscovery, RuntimeStore, ResetLocatorRequest, ResetLocatorResult, ProcessingCheckpoint, ProjectionState, RuntimeScope, NativeSessionLocator, AcquireRequest, RetireLocatorRequest, RetireLocatorResult, RuntimeFailure, ScopedStoreRequest, CaptureRequest, CaptureReadRequest, CapturePageRequest, CapturedTurn, CaptureSaved, CaptureRead, CapturePage, RuntimeResult, RuntimeErrorCode } from "./runtime-store-wire.ts";
 
+export type * from "./accepted-receipts-wire.ts";
 export type * from "./installed-intake-wire.ts";
 export type * from "./owner-memory-wire.ts";
 export type * from "./owner-maintenance-wire.ts";
@@ -54,6 +55,7 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     } catch { return runtimeFailure("INVALID_REPLY"); }
   }
   return {
+    readAcceptedReceipts: input => invoke("read_accepted_receipts", input),
     readOwnerMemberships: input => invoke("read_owner_memberships", input),
     beginOwnerMaintenance: input => invoke("begin_owner_maintenance", input),
     readOwnerMaintenanceAttempt: input => invoke("read_owner_maintenance_attempt", input),

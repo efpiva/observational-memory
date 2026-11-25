@@ -1,4 +1,6 @@
 use super::*;
+#[path = "receipt_source.rs"]
+mod receipt_source;
 
 // Native endpoints span variable raw ranges. Neither range size nor the join
 // claims that each opaque delivered array element is one native event.

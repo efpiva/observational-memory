@@ -1,3 +1,4 @@
+import type { AcceptedReceiptsRequest, AcceptedReceiptSource } from "./accepted-receipts-wire.ts";
 import type { ReadOwnerRecordHeaderRequest, OwnerRecordLookup } from "./installed-stage-wire.ts";
 import type { ReadTerminalSourceHeaderRequest, ReadTerminalSourceBoundRequest, TerminalSourceHeader, BoundTerminalSource } from "./terminal-source-wire.ts";
 import { OWNER_VECTOR_OPERATIONS, ownerVectorRequestFields, captureOwnerVectorCommand, validateOwnerVectorReply } from "./owner-vector-wire.ts";
@@ -33,6 +34,7 @@ import type { WindowMemoryRequest, WindowMemory, StageOperation, StageProgressRe
 import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, text } from "./admission-wire.ts";
 import type { AdmissionDescriptor } from "./admission-wire.ts";
 
+export { acceptedReceiptSource } from "./accepted-receipts-wire.ts";
 export { backfillBoundary, memoryOwner, memoryOwnerBinding } from "./installed-intake-wire.ts";
 export { ownerHeader } from "./installed-stage-wire.ts";
 /** Current outer runtime-store envelope, independent of operation-specific formats. */
@@ -74,6 +76,8 @@ export type RuntimeResult<T> = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION;
 export type RetireLocatorResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
 export type ResetLocatorResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
 export interface RuntimeStore {
+  /** Complete bounded examination metadata before separately authorized bodies. */
+  readAcceptedReceipts(input: AcceptedReceiptsRequest): Promise<RuntimeResult<AcceptedReceiptSource>>;
   /** Structural storage only. Caller owns pressure, policy and semantic acceptance. */
   readOwnerMemberships(input: ReadOwnerMembershipsRequest): Promise<RuntimeResult<readonly OwnerRecordMembership[]>>;
   beginOwnerMaintenance(input: BeginOwnerMaintenanceRequest): Promise<RuntimeResult<OwnerMaintenanceAttempt>>;

@@ -10,6 +10,7 @@ pub(in crate::store) use frontier::record_delivery;
 pub(super) use receipts::{
     arrival_frontier, read_receipt, reconcile_receipt, save_receipt, source_ordinal,
 };
+pub use receipts::{AcceptedReceiptMetadata, AcceptedReceiptSource};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstalledObserverPreparation {
