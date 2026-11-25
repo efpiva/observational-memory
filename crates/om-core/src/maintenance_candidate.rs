@@ -250,6 +250,7 @@ pub fn prepare_maintenance_candidate(
         recorder_request: json!({"wireVersion":1,"scope":scope_wire(&input.snapshot.scope),"stage":stage,"references":references}),
         input_inventory,
         excluded: vec![],
+        owner_orientation_binding: None,
     };
     encode_bounded(&candidate, MAX_WIRE_BYTES)?;
     Ok(candidate)

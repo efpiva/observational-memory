@@ -113,6 +113,18 @@ function finished(r: Awaited<ReturnType<ReturnType<typeof fixture>["runner"]["ru
   assert.equal(Object.isFrozen(r.preparedInput.budget), true);
   return r.result;
 }
+test("source-only worker refuses a real owner candidate before policy, recorder or host, including empty selections", async () => {
+  const r=await request(); if(r.stage!=="observer") assert.fail();
+  const {nativeGeneration:_generation,...owner}=scope;
+  const candidate=await binding.prepareInstalledObserverCandidate({stage:"installed_observer",expected:{owner,activeWindow:"1"},scope,sources:r.sources,classificationMode:"not_configured",maxOutputBytes:2*1024*1024,
+    ownerOrientation:{purpose:"bounded_orientation",identity:{owner,window:"1",cut:"0",viewVersion:"0",snapshotDigest:"a".repeat(64)},selected:[]}});
+  assert.equal(candidate.status,"candidate"); if(candidate.status!=="candidate") assert.fail();
+  for(const wireVersion of [2,1]) {
+    const f=fixture({binding:{async prepareStageCandidate(){return JSON.parse(JSON.stringify({...candidate,wireVersion}));},async createRecorder(){assert.fail("no recorder before separate owner disclosure grant");}}});
+    try {assert.deepEqual(await f.runner.runStage(r,f.policy),{status:"error",code:"CANDIDATE_REFUSED"});assert.equal(f.calls.length,0);assert.equal(f.manifests.length,0);}
+    finally {await f.runner.dispose();}
+  }
+});
 for (const stage of ["observer", "reflector"] as const) test(`actual-addon ${stage}: fixed schemas, full orientation policy, detached fresh identity and draft-only return`, async () => {
   const f = fixture({ native: async (p, tools) => {
     const candidate = await binding.prepareStageCandidate(await request(stage)); assert.equal(candidate.status, "candidate"); if (candidate.status !== "candidate") assert.fail();

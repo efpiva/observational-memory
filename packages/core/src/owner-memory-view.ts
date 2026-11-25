@@ -10,6 +10,17 @@ import type { OwnerActiveMemorySnapshot, PositionedOwnerRecord } from "./owner-m
 import { PREAMBLE, REFLECTIONS, fit, failure, ownCode, limit, counts, count, validateRenderedText } from "./memory-view.ts";
 import type { CurrentMemoryRendering, MemoryOrientationSelection, MemoryViewFailure } from "./memory-view.ts";
 import { historicalCoreJson, numeric } from "./historical-store-wire.ts";
+export interface OwnerPriorMemory {
+  readonly id: string; readonly recordKind: "observation" | "reflection"; readonly text: string;
+  readonly sourceTime: import("./recording-wire.ts").EvidenceTimestamp; readonly eventTime: import("./recording-wire.ts").EvidenceTimestamp;
+  readonly importance: "critical" | "high" | "medium" | "low"; readonly classification: import("./policy/types.ts").Classification;
+  /** Captured full-header commitment, not a freshness or membership receipt. */
+  readonly headerBinding: Readonly<Pick<import("./installed-stage-wire.ts").OwnerRecordHeader, "integrityDigest" | "payloadDigest" | "birthWindow" | "createdRevision" | "appendOrdinal">>;
+}
+/** Protected data only, not a model disclosure grant or citable evidence. */
+export interface ProtectedOwnerOrientation {
+  readonly purpose: "bounded_orientation"; readonly identity: CapturedOwnerMemoryIdentity; readonly selected: readonly OwnerPriorMemory[];
+}
 export interface CapturedOwnerMemoryInput { readonly snapshot: OwnerActiveMemorySnapshot; readonly bodies: readonly BoundOwnerRecord[] }
 export interface CapturedOwnerMemoryIdentity { readonly owner: OwnerActiveMemorySnapshot["owner"]; readonly window: string; readonly cut: string; readonly viewVersion: string; readonly snapshotDigest: string }
 export interface CurrentOwnerMemoryRendering extends Omit<CurrentMemoryRendering, "identity" | "rendererVersion"> { readonly identity: CapturedOwnerMemoryIdentity; readonly rendererVersion: "om-owner-memory-jsonl-v1" }

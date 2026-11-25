@@ -1,10 +1,11 @@
 //! Protected constructed candidates only. Caller metadata is not authenticated evidence.
 use crate::{
+    memory_render::CapturedOwnerMemoryIdentity,
     recording::{DraftRecorder, RecordingError, ReferenceInput, Stage},
     records::*,
     source_json::JsonError,
     source_prepare::{prepare_source_fields, ExcludedPaths, SourceFields},
-    store::{scope_key, valid_id},
+    store::{scope_key, valid_id, MemoryOwnerBinding},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -83,6 +84,38 @@ pub struct CandidateInput {
     pub orientation: Vec<MemoryView>,
     pub max_output_bytes: usize,
 }
+/// Protected selected views. Bindings are structural, not storage/freshness receipts.
+#[derive(Serialize)]
+pub struct OwnerPriorMemory {
+    pub id: String,
+    pub record_kind: RecordKind,
+    pub text: String,
+    pub source_time: EvidenceTime,
+    pub event_time: EvidenceTime,
+    pub importance: Importance,
+    pub classification: Classification,
+    pub birth_window: MemoryWindowId,
+    pub created_revision: u64,
+    pub append_ordinal: usize,
+    pub payload_digest: String,
+    pub integrity_digest: String,
+}
+#[derive(Serialize)]
+pub struct OwnerOrientation {
+    pub purpose: String,
+    pub identity: CapturedOwnerMemoryIdentity,
+    pub selected: Vec<OwnerPriorMemory>,
+}
+#[derive(Serialize)]
+pub struct InstalledObserverInput {
+    pub expected: MemoryOwnerBinding,
+    pub scope: ScopeIdentity,
+    pub provenance: Option<CandidateProvenance>,
+    pub classification_mode: ClassificationMode,
+    pub sources: Vec<SourceInput>,
+    pub owner_orientation: OwnerOrientation,
+    pub max_output_bytes: usize,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateError {
     InvalidRequest,
@@ -124,6 +157,8 @@ pub struct StageCandidate {
     pub recorder_request: Value,
     pub input_inventory: Vec<Value>,
     pub excluded: Vec<ExcludedPaths>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_orientation_binding: Option<Value>,
 }
 // All protected input/output types intentionally omit Debug.
 struct Writer {
@@ -217,8 +252,117 @@ fn check_view<'a>(
     }
     Ok(())
 }
+fn owner_view_wire(v: &OwnerPriorMemory) -> Value {
+    json!({"id":v.id,"recordKind":kind(v.record_kind),"text":v.text,"contentDigest":v.payload_digest,
+        "sourceTime":time_wire(&v.source_time),"eventTime":time_wire(&v.event_time),
+        "importance":match v.importance {Importance::Critical=>"critical",Importance::High=>"high",Importance::Medium=>"medium",Importance::Low=>"low"},
+        "classification":{"kind":"not_configured"}})
+}
+fn hex_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+fn validate_owner_orientation(input: &InstalledObserverInput) -> Result<Value> {
+    let o = &input.owner_orientation;
+    let i = &o.identity;
+    input
+        .expected
+        .owner
+        .validate()
+        .map_err(|_| CandidateError::InvalidRequest)?;
+    let s = &input.scope;
+    let expected_owner = MemoryOwnerIdentity {
+        host_namespace: s.host_namespace.clone(),
+        persistence_domain: s.persistence_domain.clone(),
+        agent_id: s.agent_id.clone(),
+        native_store_id: s.native_store_id.clone(),
+        session_key: s.session_key.clone(),
+        session_id: s.session_id.clone(),
+        lineage_id: s.lineage_id.clone(),
+        plugin_scope_epoch: s.plugin_scope_epoch.clone(),
+    };
+    if input.expected.owner != expected_owner
+        || input.expected.owner != i.owner
+        || input.expected.active_window != i.window
+    {
+        return Err(CandidateError::ForeignScope);
+    }
+    if o.purpose != "bounded_orientation"
+        || i.view_version > i.cut
+        || i.cut > i64::MAX as u64
+        || !hex_digest(&i.snapshot_digest)
+        || (s.native_generation.is_none() && input.provenance.is_none())
+    {
+        return Err(CandidateError::InvalidRequest);
+    }
+    if o.selected.len() > 64 {
+        return Err(CandidateError::CannotFit);
+    }
+    let mut ids = HashSet::new();
+    for src in &input.sources {
+        check_id(&mut ids, &src.source.entry_id)?;
+    }
+    let mut bytes = 0usize;
+    let mut coordinates = HashSet::new();
+    for v in &o.selected {
+        check_id(&mut ids, &v.id)?;
+        bare(&v.classification)?;
+        if v.created_revision == 0
+            || v.created_revision > i.cut
+            || v.birth_window > i.window
+            || v.append_ordinal >= 64
+            || !coordinates.insert((v.created_revision, v.append_ordinal))
+            || v.text.trim().is_empty()
+            || !hex_digest(&v.integrity_digest)
+            || !v
+                .payload_digest
+                .strip_prefix("om-record-payload-v1-sha256:")
+                .is_some_and(hex_digest)
+        {
+            return Err(CandidateError::InvalidReference);
+        }
+        bytes = bytes
+            .checked_add(v.text.len())
+            .ok_or(CandidateError::CannotFit)?;
+        if bytes > 65536 {
+            return Err(CandidateError::CannotFit);
+        }
+    }
+    // These are captured commitments only. Full headers/ancestry and derivations
+    // are intentionally absent, so neither integrity nor membership is recomputed.
+    let owner = &i.owner;
+    Ok(json!({"purpose":"bounded_orientation","identity":{
+        "owner":{"hostNamespace":owner.host_namespace,"persistenceDomain":owner.persistence_domain,"agentId":owner.agent_id,"nativeStoreId":owner.native_store_id,"sessionKey":owner.session_key,"sessionId":owner.session_id,"lineageId":owner.lineage_id,"pluginScopeEpoch":owner.plugin_scope_epoch},
+        "window":i.window.get().to_string(),"cut":i.cut.to_string(),"viewVersion":i.view_version.to_string(),"snapshotDigest":i.snapshot_digest},
+        "selected":o.selected.iter().map(|v| json!({"role":"owner_orientation","citable":false,"id":v.id,"recordKind":kind(v.record_kind),"headerBinding":{
+            "birthWindow":v.birth_window.get().to_string(),"createdRevision":v.created_revision.to_string(),"appendOrdinal":v.append_ordinal.to_string(),"payloadDigest":v.payload_digest,"integrityDigest":v.integrity_digest},"classification":{"kind":"not_configured"}})).collect::<Vec<_>>() }))
+}
 /// No store access or retained recorder. Byte fit is not model-token fit.
 pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> {
+    construct_candidate(input, None)
+}
+pub fn prepare_installed_observer_candidate(
+    input: InstalledObserverInput,
+) -> Result<StageCandidate> {
+    encode_bounded(&input, MAX_WIRE_BYTES)?;
+    let binding = validate_owner_orientation(&input)?;
+    construct_candidate(
+        CandidateInput {
+            scope: input.scope,
+            provenance: input.provenance,
+            classification_mode: input.classification_mode,
+            evidence: Evidence::Observer(input.sources),
+            orientation: Vec::new(),
+            max_output_bytes: input.max_output_bytes,
+        },
+        Some((input.owner_orientation, binding)),
+    )
+}
+fn construct_candidate(
+    input: CandidateInput,
+    owner: Option<(OwnerOrientation, Value)>,
+) -> Result<StageCandidate> {
     encode_bounded(&input, MAX_WIRE_BYTES)?;
     scope_key(&input.scope).map_err(|_| CandidateError::InvalidRequest)?;
     if input.classification_mode != ClassificationMode::NotConfigured {
@@ -285,7 +429,10 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
     let mut input_inventory = Vec::new();
     let mut references = Vec::new();
     let mut excluded = Vec::new();
-    let orientation: Vec<_> = input.orientation.iter().map(view_wire).collect();
+    let orientation: Vec<_> = match &owner {
+        Some((o, _)) => o.selected.iter().map(owner_view_wire).collect(),
+        None => input.orientation.iter().map(view_wire).collect(),
+    };
     let body = match input.evidence {
         Evidence::Observer(sources) => {
             let mut fields = Vec::new();
@@ -362,7 +509,7 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
         return Err(CandidateError::CannotFit);
     }
     let candidate = StageCandidate {
-        wire_version: 1,
+        wire_version: if owner.is_some() { 2 } else { 1 },
         status: "candidate",
         completeness: "unassessed",
         input_accounting: "constructed_candidate_only",
@@ -376,6 +523,7 @@ pub fn prepare_stage_candidate(input: CandidateInput) -> Result<StageCandidate> 
         recorder_request: json!({"wireVersion":1,"scope":scope_wire(&input.scope),"stage":name,"references":references}),
         input_inventory,
         excluded,
+        owner_orientation_binding: owner.map(|(_, binding)| binding),
     };
     encode_bounded(&candidate, MAX_WIRE_BYTES)?;
     Ok(candidate)

@@ -48,6 +48,162 @@ fn request(observer: bool) -> CandidateInput {
         max_output_bytes: MAX_REQUEST_BYTES,
     }
 }
+fn installed() -> InstalledObserverInput {
+    let s = scope();
+    let owner = MemoryOwnerIdentity {
+        host_namespace: s.host_namespace.clone(),
+        persistence_domain: s.persistence_domain.clone(),
+        agent_id: s.agent_id.clone(),
+        native_store_id: s.native_store_id.clone(),
+        session_key: s.session_key.clone(),
+        session_id: s.session_id.clone(),
+        lineage_id: s.lineage_id.clone(),
+        plugin_scope_epoch: s.plugin_scope_epoch.clone(),
+    };
+    InstalledObserverInput {
+        expected: om_core::store::MemoryOwnerBinding {
+            owner: owner.clone(),
+            active_window: MemoryWindowId::try_from(2).unwrap(),
+        },
+        scope: s,
+        provenance: Some(CandidateProvenance::HistoricalSnapshot {
+            acceptance: HistoricalAcceptance::AcceptanceUnknown,
+        }),
+        classification_mode: ClassificationMode::NotConfigured,
+        sources: vec![source("source")],
+        max_output_bytes: MAX_REQUEST_BYTES,
+        owner_orientation: OwnerOrientation {
+            purpose: "bounded_orientation".into(),
+            identity: om_core::memory_render::CapturedOwnerMemoryIdentity {
+                owner,
+                window: MemoryWindowId::try_from(2).unwrap(),
+                cut: 4,
+                view_version: 3,
+                snapshot_digest: "a".repeat(64),
+            },
+            selected: vec![OwnerPriorMemory {
+                id: "owner-prior".into(),
+                record_kind: RecordKind::Reflection,
+                text: " Whole restored earlier-window prior\n ".into(),
+                source_time: EvidenceTime::Unknown,
+                event_time: EvidenceTime::UnixMillis(i64::MAX),
+                importance: Importance::Critical,
+                classification: Classification::NotConfigured,
+                birth_window: MemoryWindowId::INITIAL,
+                created_revision: 2,
+                append_ordinal: 0,
+                payload_digest: format!("om-record-payload-v1-sha256:{}", "b".repeat(64)),
+                integrity_digest: "c".repeat(64),
+            }],
+        },
+    }
+}
+#[test]
+fn installed_observer_uses_common_constructor_with_non_citable_owner_memory() {
+    let historical = prepare_installed_observer_candidate(installed()).unwrap();
+    let mut accepted = installed();
+    accepted.scope.native_generation = Some("new-generation".into());
+    accepted.sources[0].scope = accepted.scope.clone();
+    accepted.provenance = None;
+    let accepted = prepare_installed_observer_candidate(accepted).unwrap();
+    assert_eq!(historical.wire_version, 2);
+    assert_eq!(historical.system_prompt, accepted.system_prompt);
+    assert_eq!(historical.tools, accepted.tools);
+    assert_eq!(
+        historical.system_prompt,
+        prepare_stage_candidate(request(true))
+            .unwrap()
+            .system_prompt
+    );
+    assert_eq!(
+        historical.owner_orientation_binding,
+        accepted.owner_orientation_binding
+    );
+    assert_eq!(historical.input_inventory.len(), 1);
+    assert_eq!(
+        historical.recorder_request["references"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let body: Value = serde_json::from_str(&historical.body).unwrap();
+    assert_eq!(
+        body["orientation"][0]["text"],
+        " Whole restored earlier-window prior\n "
+    );
+    assert!(!historical.body.contains("birthWindow"));
+    assert!(!historical.body.contains("hostNamespace"));
+    let mut empty = installed();
+    empty.owner_orientation.selected.clear();
+    assert!(prepare_installed_observer_candidate(empty)
+        .unwrap()
+        .owner_orientation_binding
+        .is_some());
+}
+#[test]
+fn installed_owner_bindings_are_structural_finite_and_fail_closed() {
+    for field in 0..8 {
+        let mut r = installed();
+        let s = &mut r.scope;
+        let value = match field {
+            0 => &mut s.host_namespace,
+            1 => &mut s.persistence_domain,
+            2 => &mut s.agent_id,
+            3 => &mut s.native_store_id,
+            4 => &mut s.session_key,
+            5 => &mut s.session_id,
+            6 => &mut s.lineage_id,
+            _ => &mut s.plugin_scope_epoch,
+        };
+        *value = "foreign".into();
+        assert!(matches!(
+            prepare_installed_observer_candidate(r),
+            Err(CandidateError::ForeignScope)
+        ));
+    }
+    let mut r = installed();
+    r.expected.active_window = MemoryWindowId::INITIAL;
+    assert!(matches!(
+        prepare_installed_observer_candidate(r),
+        Err(CandidateError::ForeignScope)
+    ));
+    let mut r = installed();
+    r.provenance = None;
+    assert!(matches!(
+        prepare_installed_observer_candidate(r),
+        Err(CandidateError::InvalidRequest)
+    ));
+    for change in 0..7 {
+        let mut r = installed();
+        let v = &mut r.owner_orientation.selected[0];
+        match change {
+            0 => v.id = "source".into(),
+            1 => v.created_revision = 5,
+            2 => v.birth_window = MemoryWindowId::try_from(3).unwrap(),
+            3 => v.payload_digest = "claim".into(),
+            4 => v.integrity_digest = "claim".into(),
+            5 => v.text = " ".into(),
+            _ => v.append_ordinal = 64,
+        };
+        assert!(matches!(
+            prepare_installed_observer_candidate(r),
+            Err(CandidateError::InvalidReference) | Err(CandidateError::DuplicateReference)
+        ));
+    }
+    let mut r = installed();
+    r.owner_orientation.identity.view_version = 5;
+    assert!(matches!(
+        prepare_installed_observer_candidate(r),
+        Err(CandidateError::InvalidRequest)
+    ));
+    let mut r = installed();
+    r.max_output_bytes = 1;
+    assert!(matches!(
+        prepare_installed_observer_candidate(r),
+        Err(CandidateError::CannotFit)
+    ));
+}
 fn refused(r: CandidateInput, expected: CandidateError) {
     match prepare_stage_candidate(r) {
         Err(e) => assert_eq!(e, expected),

@@ -1,28 +1,12 @@
 import type { NativeBinding } from "@efpiva/observational-memory/bridge";
 import { ownerMemoryInputBudget } from "@efpiva/observational-memory/owner-memory-view";
-import type { CapturedOwnerMemoryIdentity } from "@efpiva/observational-memory/owner-memory-view";
+import type { ProtectedOwnerOrientation } from "@efpiva/observational-memory/owner-memory-view";
+export type { OwnerPriorMemory, ProtectedOwnerOrientation } from "@efpiva/observational-memory/owner-memory-view";
 import { captureRuntimeRequest, memoryOwnerBinding, validateRuntimeReply } from "@efpiva/observational-memory/runtime-store-wire";
-import type { BoundOwnerRecord, MemoryOwnerBinding, MemoryRecord, OwnerActiveMemorySnapshot, OwnerRecordHeader, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
+import type { BoundOwnerRecord, MemoryOwnerBinding, OwnerActiveMemorySnapshot, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { Placement, StorageIdentity } from "./storage-identity.ts";
 import { createSessionHistoryPolicy } from "./session-history-policy.ts";
 
-export interface OwnerPriorMemory {
-  readonly id: string;
-  readonly recordKind: OwnerRecordHeader["kind"];
-  readonly text: string;
-  readonly sourceTime: MemoryRecord["metadata"]["sourceTime"];
-  readonly eventTime: MemoryRecord["metadata"]["eventTime"];
-  readonly importance: MemoryRecord["metadata"]["importance"];
-  readonly classification: OwnerRecordHeader["admittedClassification"];
-  /** Commits the full header without returning its ancestry. */
-  readonly headerBinding: Readonly<Pick<OwnerRecordHeader, "integrityDigest" | "payloadDigest" | "birthWindow" | "createdRevision" | "appendOrdinal">>;
-}
-/** Protected orientation only. Neither citable evidence nor provider authorization. */
-export interface ProtectedOwnerOrientation {
-  readonly purpose: "bounded_orientation";
-  readonly identity: CapturedOwnerMemoryIdentity;
-  readonly selected: readonly OwnerPriorMemory[];
-}
 const refuse = (): never => { throw Error("OM_OWNER_ORIENTATION_REFUSED"); };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 

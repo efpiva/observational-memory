@@ -56,7 +56,7 @@ pub fn get_binding_info() -> BindingInfo {
         recording_wire_version: 1,
         json_wire_version: 1,
         source_wire_version: 1,
-        stage_wire_version: 1,
+        stage_wire_version: 2,
         runtime_store_wire_version: 3,
         work_wire_version: 1,
         memory_view_wire_version: 1,

@@ -27,9 +27,9 @@ export type { WorkCoordinator, WorkDispatch, WorkOutcome, WorkCode, WorkFailure,
 import type { RuntimeStore } from "./runtime-store.ts";
 export type * from "./runtime-store.ts";
 import { inspectJson } from "./source-json.ts";
-import { prepareStageCandidate } from "./stage-candidate.ts";
-import type { StageCandidateRequest, StageCandidateResult } from "./stage-candidate.ts";
-export type { StageCandidateRequest, StageCandidateResult, MemoryView, CandidateSource, CandidateInventory, StageTool, StageCode } from "./stage-candidate.ts";
+import { prepareInstalledObserverCandidate, prepareStageCandidate } from "./stage-candidate.ts";
+import type { InstalledObserverCandidateRequest, InstalledObserverCandidateResult, StageCandidateRequest, StageCandidateResult } from "./stage-candidate.ts";
+export type { InstalledObserverCandidateRequest, InstalledObserverCandidateResult, OwnerOrientationBinding, StageCandidateRequest, StageCandidateResult, MemoryView, CandidateSource, CandidateInventory, StageTool, StageCode } from "./stage-candidate.ts";
 import { prepareSourceFields } from "./source-prepare.ts";
 import type { SourcePrepareRequest, SourcePrepareResult } from "./source-prepare.ts";
 export type { SourceFields, SourcePrepareRequest, SourcePrepareResult, ExcludedPaths } from "./source-prepare.ts";
@@ -51,7 +51,7 @@ export interface BindingInfo {
   memoryViewWireVersion: 1;
   runtimeStoreWireVersion: 3;
   workWireVersion: 1;
-  stageWireVersion: 1;
+  stageWireVersion: 2;
   sourceWireVersion: 1;
   jsonWireVersion: 1;
   coreVersion: string;
@@ -68,6 +68,7 @@ export interface NativeBinding {
   inspectJson(request: JsonInspectRequest): Promise<JsonInspectResult>;
   prepareSourceFields(request: SourcePrepareRequest): Promise<SourcePrepareResult>;
   prepareStageCandidate(request: StageCandidateRequest): Promise<StageCandidateResult>;
+  prepareInstalledObserverCandidate(request: InstalledObserverCandidateRequest): Promise<InstalledObserverCandidateResult>;
   prepareMaintenanceCandidate(request: MaintenanceCandidateRequest): Promise<MaintenanceCandidateResult>;
   renderCurrentMemory(input: CapturedMemoryInput): Promise<RenderCurrentMemoryResult>;
   renderOwnerCurrentMemory(input: CapturedOwnerMemoryInput): Promise<RenderOwnerCurrentMemoryResult>;
@@ -83,10 +84,10 @@ const require = createRequire(import.meta.url);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 function bindingInfo(value: unknown): BindingInfo {
   const info = plainData(value, ["apiVersion", "historicalFragmentWireVersion", "coreVersion", "storeSchemaVersion", "admissionWireVersion", "recordingWireVersion", "jsonWireVersion", "sourceWireVersion", "stageWireVersion", "runtimeStoreWireVersion", "workWireVersion", "memoryViewWireVersion"]);
-  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 30 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 1 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 20 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
+  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 30 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 2 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 20 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
     || typeof info.coreVersion !== "string" || info.coreVersion.length > 256
     || info.coreVersion.trim() !== info.coreVersion || !semver.test(info.coreVersion)) throw new Error("INCOMPATIBLE_BINDING");
-  return { apiVersion: 30, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 1, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 20, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+  return { apiVersion: 30, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 2, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 20, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 }
 
 /** Load only the explicit development addon. Never builds/downloads or falls back. */
@@ -147,6 +148,7 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
     inspectJson(input) { return inspectJson(inspect, input); },
     prepareSourceFields(input) { return prepareSourceFields(prepare, input); },
     prepareStageCandidate(input) { return prepareStageCandidate(stage, input); },
+    prepareInstalledObserverCandidate(input) { return prepareInstalledObserverCandidate(stage, input, inspect); },
     prepareMaintenanceCandidate(input) { return prepareMaintenanceCandidate(memoryView, input); },
     renderCurrentMemory(input) { return renderCurrentMemory(memoryView, input); },
     renderOwnerCurrentMemory(input) { return renderOwnerCurrentMemory(memoryView, input); },

@@ -332,6 +332,9 @@ export function createNativeStageWorkers(input: {
       const candidate = await candidatePending;
       if (inv.reason) return failure(inv.reason);
       if (candidate.status !== "candidate") return failure("CANDIDATE_REFUSED");
+      // Owner prior memory needs a separate disclosure grant. The existing
+      // source-only manifest cannot authorize it, even for an empty selection.
+      if (candidate.wireVersion !== 1 || "ownerOrientationBinding" in candidate) return failure("CANDIDATE_REFUSED");
       inv.candidate = candidate;
       const boundScope = policyScope(scope(candidate.recorderRequest.scope, false));
       const stageConfig = config[candidate.stage === "observation_maintenance" ? "observationMaintenance" : candidate.stage === "reflection_maintenance" ? "reflectionMaintenance" : candidate.stage];

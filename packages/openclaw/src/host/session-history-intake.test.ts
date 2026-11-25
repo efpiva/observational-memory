@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { prepareInstalledObserverCandidate, prepareStageCandidate } from "@efpiva/observational-memory/stage-candidate";
+import type { CandidateSource, InstalledObserverCandidateRequest } from "@efpiva/observational-memory/stage-candidate";
+import { ACCEPTED_MESSAGE_PROFILE } from "./source-content.ts";
+import { selectAcceptedBatchFields } from "./source-prepare.ts";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import type { MemoryRecord, RuntimeResult, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
@@ -13,9 +18,13 @@ import { createPolicyBoundary } from "../policy/boundary.ts";
 import type { GuardRequest, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
 
 function ok<T>(reply: RuntimeResult<T>): T { assert.equal(reply.status, "ok", JSON.stringify(reply)); if (reply.status !== "ok") assert.fail(); return reply.result; }
-async function fixture(enabled = true, count = 20, installedLive = false) {
+async function fixture(enabled = true, count = 20, installedLive = false, preparedSources = false) {
   const f = await captureFixture({ enabled, lookbackDays: 0.25 }), store = actualStore();
   const baseTurn = f.turn(), turn = { ...baseTurn, admission: { ...baseTurn.admission, effectiveParentId: `old-${count - 1}`, rawSeq: count, activeMessagePosition: count } };
+  if (preparedSources) {
+    delete (turn.messages[0] as { opaque?: unknown }).opaque;
+    Object.assign(turn.messages[1], { content: [{ type:"text", text:"invented complete accepted answer" }] });
+  }
   turn.terminal.rawSeq = count + 1; turn.terminal.activeMessagePosition = count + 1;
   const events = [...Array.from({ length: count }, (_, i) => ({ type: "message", id: `old-${i}`, parentId: i ? `old-${i - 1}` : null,
     timestamp: i, message: { role: "user", content: `invented old ${i}` } })),
@@ -106,17 +115,27 @@ test("installed access resumes an actual synthetic fragment checkpoint using one
     const unit = await access.prepareHistoricalObserver!(first.scope); assert.equal(unit.kind, "fragment"); if (unit.kind !== "fragment") assert.fail();
     const expected = ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: first.scope }));
     ok(await x.store.commitInstalledHistoricalObserverFragment({ databasePath: access.identity.databasePath, scope: unit.input.descriptor.scope,
-      expected, batchId: "synthetic-fragment", input: unit.input, records: [] }));
+      expected, batchId: "synthetic-fragment", input: unit.input,
+      records: [priorRecord("fragment-prior", "whole prior from first fragment", {kind:"observation",sources:[unit.sources[0].source]})] }));
     await access.dispose();
     let headers = 0, plans = 0;
     const runtime: RuntimeStore = { ...x.store, async readHistoricalSourceHeaders(r) { headers++; assert.equal(r.limit, 1); assert.equal(r.startOrdinal, "0"); return x.store.readHistoricalSourceHeaders(r); },
       async readHistoricalFragmentPlan(r) { plans++; assert.equal(r.ordinal, "0"); return x.store.readHistoricalFragmentPlan(r); } };
-    const next = await x.attach(runtime); access = next.access;
+    const next = await x.attach(runtime,{loadOwnerMemorySelection:async()=>orientationNative}); access = next.access;
     const before = await readFile(access.identity.databasePath), resumed = await access.prepareHistoricalObserver!(next.scope);
     assert.equal(resumed.kind, "fragment"); if (resumed.kind !== "fragment") assert.fail();
     assert.equal(resumed.input.fragmentIndex, "1"); assert.equal(resumed.input.expectedStageRevision, "1");
     assert.deepEqual(resumed.input.plan, unit.input.plan); assert.deepEqual(resumed.input.entry, unit.input.entry);
     assert.equal(headers, 1); assert.equal(plans, 1); assert.equal(x.state.reads, 1);
+    const prior=await access.prepareOwnerOrientation!(next.scope);
+    assert.deepEqual(prior.selected.map(v=>[v.id,v.text]),[["fragment-prior","whole prior from first fragment"]]);
+    const candidate=await orientationNative.prepareInstalledObserverCandidate({stage:"installed_observer",expected,scope:resumed.sources[0].scope,sources:resumed.sources,ownerOrientation:prior,
+      provenance:{kind:"historical_snapshot",acceptance:"acceptance_unknown"},classificationMode:"not_configured",maxOutputBytes:2*1024*1024});
+    assert.equal(candidate.status,"candidate"); if(candidate.status!=="candidate") assert.fail(JSON.stringify(candidate));
+    assert.deepEqual(candidate.ownerOrientationBinding.identity,prior.identity);
+    assert.equal(JSON.parse(candidate.body).orientation[0].text,"whole prior from first fragment");
+    assert.deepEqual(candidate.recorderRequest.references.map(v=>v.kind==="source"?v.source.entryId:null),resumed.sources.map(v=>v.source.entryId));
+    assert.equal(candidate.recorderRequest.references.some(v=>v.kind==="memory"),false);
     assert.deepEqual(await readFile(access.identity.databasePath), before);
   } finally { await access?.dispose(); await x.f.clean(); }
 });
@@ -371,10 +390,12 @@ async function ownerSeed(x: Awaited<ReturnType<typeof fixture>>, history = false
   const { access, scope } = initial, scoped = { databasePath: access.identity.databasePath, scope };
   try {
     const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    let historicalSources: readonly CandidateSource[] = [];
     if (history) {
       for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
       await access.intakeHistory!(scope);
       const unit = await access.prepareHistoricalObserver!(scope); assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
+      historicalSources = unit.sources;
       ok(await x.store.commitInstalledHistoricalObserver({ ...owned, scope: unit.input.descriptor.scope, batchId: "seed-history", input: unit.input,
         dispositions: unit.dispositions, records: [priorRecord("history-prior", "whole historical prior", { kind: "observation", sources: [unit.input.entries[0].source] })] }));
       const page = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
@@ -385,9 +406,72 @@ async function ownerSeed(x: Awaited<ReturnType<typeof fixture>>, history = false
     assert.equal(prep.status, "ready"); if (prep.status !== "ready") assert.fail();
     ok(await x.store.commitInstalledObserver({ ...owned, batchId: "seed-live", input: prep.input,
       records: texts.map((text, i) => priorRecord(`live-prior-${i}`, text, { kind: "observation", sources: [prep.input.messages[0].binding.source] }, labeled)) }));
-    return { ...scoped, expected };
+    return { ...scoped, expected, historicalSources, acceptedInput:prep.input };
   } finally { await access.dispose(); }
 }
+
+test("owner orientation feeds the actual shared Observer constructor without granting disclosure or citations", async () => {
+  const x = await fixture(true,2,true,true); let access:SessionAccess | undefined;
+  try {
+    const owned = await ownerSeed(x,true,false,[" accepted whole\n", "second accepted whole"]);
+    const a = await x.attach(x.store,{loadOwnerMemorySelection:async()=>orientationNative}); access=a.access;
+    const prior = await access.prepareOwnerOrientation!(a.scope), before = await readFile(owned.databasePath);
+    const acceptedMessages=owned.acceptedInput.messages;
+    const selection = await selectAcceptedBatchFields(orientationNative,ACCEPTED_MESSAGE_PROFILE,acceptedMessages.map(m=>({sourceId:m.binding.source.entryId,rawJson:m.rawJson})));
+    assert.equal(selection.status,"selected_fields"); if(selection.status!=="selected_fields") assert.fail();
+    const acceptedSources = selection.sources.map((fields,i):CandidateSource=>({fields,scope:{...owned.acceptedInput.scope,nativeGeneration:owned.acceptedInput.scope.nativeGeneration??undefined},source:acceptedMessages[i].binding.source,classification:{kind:"not_configured"}}));
+    const raw = createRequire(import.meta.url)(addonPath) as {prepareStageCandidate(wire:string):Promise<string>;inspectJson(wire:string):Promise<string>};
+    let previous:Extract<Awaited<ReturnType<typeof orientationNative.prepareInstalledObserverCandidate>>,{status:"candidate"}> | undefined;
+    for (const sources of [owned.historicalSources,acceptedSources]) {
+      const historical=sources[0].scope.nativeGeneration===undefined;
+      const request:InstalledObserverCandidateRequest = {stage:"installed_observer",expected:owned.expected,scope:sources[0].scope,sources,ownerOrientation:prior,classificationMode:"not_configured",maxOutputBytes:ownerBytes,
+        ...(historical ? {provenance:{kind:"historical_snapshot",acceptance:"acceptance_unknown"}} : {})};
+      let wire="";
+      const candidate=await prepareInstalledObserverCandidate(w=>{wire=w;return raw.prepareStageCandidate(w);},request,w=>raw.inspectJson(w));
+      assert.equal(candidate.status,"candidate"); if(candidate.status!=="candidate") assert.fail(JSON.stringify(candidate));
+      assert.equal(candidate.wireVersion,2); assert.equal(candidate.inputAccounting,"constructed_candidate_only");
+      assert.deepEqual(candidate.ownerOrientationBinding.identity,prior.identity);
+      assert.deepEqual(candidate.ownerOrientationBinding.selected.map(v=>v.headerBinding),prior.selected.map(v=>v.headerBinding));
+      assert.ok(candidate.ownerOrientationBinding.selected.every(v=>v.role==="owner_orientation"&&!v.citable));
+      const body=JSON.parse(candidate.body);
+      assert.deepEqual(body.orientation,prior.selected.map(v=>({id:v.id,recordKind:v.recordKind,text:v.text,contentDigest:v.headerBinding.payloadDigest,sourceTime:v.sourceTime,eventTime:v.eventTime,importance:v.importance,classification:v.classification})));
+      assert.equal(candidate.body.includes("hostNamespace"),false); assert.equal(candidate.body.includes("headerBinding"),false);
+      assert.deepEqual(candidate.inputInventory.map(v=>[v.role,v.id,v.scope.nativeGeneration]),sources.map(s=>["source",s.source.entryId,s.scope.nativeGeneration]));
+      assert.deepEqual(candidate.recorderRequest.references.map(v=>v.kind==="source"?v.source.entryId:null),sources.map(s=>s.source.entryId));
+      const recorder=await orientationNative.createRecorder(candidate.recorderRequest); assert.equal(recorder.status,"created"); if(recorder.status!=="created") assert.fail();
+      try { assert.equal((await recorder.recorder.preflight(sources.map(s=>s.source.entryId))).status,"ok"); assert.equal((await recorder.recorder.preflight(prior.selected.map(v=>v.id))).status,"error"); }
+      finally { recorder.recorder.abandon(); }
+      const legacy={stage:"observer" as const,scope:request.scope,sources,orientation:[],classificationMode:request.classificationMode,maxOutputBytes:ownerBytes,...(request.provenance?{provenance:request.provenance}:{})};
+      const base=await orientationNative.prepareStageCandidate(legacy); assert.equal(base.status,"candidate"); if(base.status!=="candidate") assert.fail();
+      assert.equal(candidate.systemPrompt,base.systemPrompt); assert.deepEqual(candidate.tools,base.tools);
+      if(previous) {assert.equal(candidate.systemPrompt,previous.systemPrompt);assert.deepEqual(candidate.tools,previous.tools);assert.deepEqual(candidate.ownerOrientationBinding,previous.ownerOrientationBinding);} previous=candidate;
+      const empty=await orientationNative.prepareInstalledObserverCandidate({...request,ownerOrientation:{...prior,selected:[]}}); assert.equal(empty.status,"candidate"); if(empty.status!=="candidate") assert.fail();
+      assert.deepEqual(empty.ownerOrientationBinding,{purpose:"bounded_orientation",identity:prior.identity,selected:[]});
+      const emptyReply=JSON.parse(JSON.stringify(empty)); delete emptyReply.ownerOrientationBinding;
+      assert.deepEqual(await prepareInstalledObserverCandidate(()=>JSON.stringify(emptyReply),{...request,ownerOrientation:{...prior,selected:[]}},w=>raw.inspectJson(w)),{wireVersion:1,status:"error",code:"INVALID_REPLY"});
+      assert.deepEqual(await orientationNative.prepareInstalledObserverCandidate({...request,ownerOrientation:{...prior,selected:[...prior.selected,prior.selected[0]]}}),{wireVersion:1,status:"error",code:"DUPLICATE_REFERENCE"});
+      assert.deepEqual(await orientationNative.prepareInstalledObserverCandidate({...request,ownerOrientation:{...prior,selected:[{...prior.selected[0],id:sources[0].source.entryId}]}}),{wireVersion:1,status:"error",code:"DUPLICATE_REFERENCE"});
+      assert.deepEqual(await orientationNative.prepareInstalledObserverCandidate({...request,classificationMode:"required"}),{wireVersion:1,status:"error",code:"UNSUPPORTED_POLICY"});
+      assert.deepEqual(await orientationNative.prepareInstalledObserverCandidate({...request,expected:{...owned.expected,activeWindow:"2"}}),{wireVersion:1,status:"error",code:"FOREIGN_SCOPE"});
+      assert.deepEqual(await orientationNative.prepareInstalledObserverCandidate({...request,scope:{...request.scope,lineageId:"foreign"}}),{wireVersion:1,status:"error",code:"FOREIGN_SCOPE"});
+      const valid=JSON.parse(await raw.prepareStageCandidate(wire));
+      for(const mutate of [
+        (r:any)=>{r.ownerOrientationBinding.identity.cut="0";},(r:any)=>{r.ownerOrientationBinding.selected.reverse();},
+        (r:any)=>{r.ownerOrientationBinding.selected[0].headerBinding.integrityDigest="a".repeat(64);},
+        (r:any)=>{const b=JSON.parse(r.body);b.orientation[0].text="changed";r.body=JSON.stringify(b);},
+        (r:any)=>{const b=JSON.parse(r.body);b.sourceFields.sources[0].fields[0].valueJson='"substituted"';r.body=JSON.stringify(b);},
+        (r:any)=>{r.inputInventory.reverse();}, (r:any)=>{r.inputInventory[0].contentDigest="substituted";}, (r:any)=>{r.recorderRequest.references.push({kind:"memory",id:prior.selected[0].id,scope:r.recorderRequest.scope,recordKind:"observation"});},
+      ]) { const changed=structuredClone(valid);mutate(changed);changed.requestBytes=Buffer.byteLength(changed.systemPrompt)+Buffer.byteLength(changed.body)+Buffer.byteLength(JSON.stringify(changed.tools));
+        assert.deepEqual(await prepareInstalledObserverCandidate(()=>JSON.stringify(changed),request,w=>raw.inspectJson(w)),{wireVersion:1,status:"error",code:"INVALID_REPLY"}); }
+      assert.deepEqual(await prepareStageCandidate(()=>JSON.stringify(valid),legacy),{wireVersion:1,status:"error",code:"INVALID_REPLY"});
+      const mixed={...JSON.parse(wire),orientation:[]}; assert.equal(JSON.parse(await raw.prepareStageCandidate(JSON.stringify(mixed))).code,"INVALID_REQUEST");
+      const downgrade={...JSON.parse(wire),wireVersion:1}; assert.equal(JSON.parse(await raw.prepareStageCandidate(JSON.stringify(downgrade))).code,"INCOMPATIBLE_WIRE");
+      if(historical) {const missing=JSON.parse(wire);delete missing.provenance;assert.equal(JSON.parse(await raw.prepareStageCandidate(JSON.stringify(missing))).code,"INVALID_REQUEST");}
+      if(historical) assert.deepEqual(await orientationNative.prepareInstalledObserverCandidate({...request,provenance:undefined} as any),{wireVersion:1,status:"error",code:"INVALID_REQUEST"});
+    }
+    assert.deepEqual(await readFile(owned.databasePath),before);
+  } finally {await access?.dispose();await x.f.clean();}
+});
 
 test("owner orientation: real shared historical and accepted prior memory is whole, ordered, protected and read-only; live-only works with backfill off", async () => {
   for (const history of [true, false]) {
