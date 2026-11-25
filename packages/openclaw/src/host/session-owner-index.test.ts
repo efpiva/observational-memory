@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { DatabaseSync } from "../../../../core/src/test-fixtures/sqlite-subprocess.ts";
+import { DatabaseSync } from "../../../core/src/test-fixtures/sqlite-subprocess.ts";
 import { test } from "node:test";
 import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import type { MemoryRecord, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
@@ -332,10 +332,13 @@ for (const fault of ["abandoned-begin", "absent-begin", "failed", "absent-publis
 
 for (const mutation of ["UPDATE maintenance_attempts SET outcome='failed',batch_id=NULL", "DELETE FROM maintenance_attempts"]) {
   test(`installed publication: actual addon refuses inconsistent committed receipt reclaim: ${mutation}`, async () => {
-    let writes = 0;
+    let writes = 0, begins = 0, beginCode: string | undefined;
     const f = await installedWorker("reflection", async c => {
       await c.call("record_reflection_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
-    }, store => ({ ...store, async publishOwnerMaintenance(args) { writes++; return store.publishOwnerMaintenance(args); } }), false, {});
+    }, store => ({ ...store,
+      async beginOwnerMaintenance(args) { begins++; const r = await store.beginOwnerMaintenance(args); if (r.status === "error") beginCode = r.code; return r; },
+      async publishOwnerMaintenance(args) { writes++; return store.publishOwnerMaintenance(args); },
+    }), false, {});
     try {
       const first = await f.a.access.publishInstalledMaintenance!(f.a.scope, "reflection");
       assert.equal(first.status, "no_progress"); if (first.status !== "no_progress") assert.fail();
@@ -348,8 +351,11 @@ for (const mutation of ["UPDATE maintenance_attempts SET outcome='failed',batch_
       assert.deepEqual(await reopened.access.publishInstalledMaintenance!(reopened.scope, "reflection"), { status: "unconfirmed" });
       assert.equal(f.calls(), 1, "inconsistent committed receipt cannot grant another worker");
       assert.equal(writes, 1, "inconsistent committed receipt cannot publish again");
-      assert.deepEqual(ok(await f.f.store.readOwnerMaintenanceBatch({ ...f.f.scoped, owner: f.f.expected.owner, window: f.f.expected.activeWindow,
-        batchId: first.batch.batchId, expectedDigest: first.batch.digest })), first.batch);
+      assert.equal(begins, 2); assert.equal(beginCode, "INVALID_STORED_DATA");
+      // Owner readback joins the exact terminal attempt. A missing matching row
+      // is a storage refusal, never permission to replay the preserved batch.
+      assert.deepEqual(await f.f.store.readOwnerMaintenanceBatch({ ...f.f.scoped, owner: f.f.expected.owner, window: f.f.expected.activeWindow,
+        batchId: first.batch.batchId, expectedDigest: first.batch.digest }), { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" });
       assert.deepEqual(await readFile(f.f.scoped.databasePath), before);
       const after = new DatabaseSync(f.f.scoped.databasePath);
       assert.deepEqual(after.prepare("SELECT result FROM maintenance_batches").all(), original); after.close();
