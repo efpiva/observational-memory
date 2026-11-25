@@ -11,12 +11,16 @@ import { descriptor, ownTurn } from "./capture-data.ts";
 import { selectAcceptedBatchFields } from "./source-prepare.ts";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import type { MemoryRecord, RuntimeResult, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
+import type { MemoryRecord, RuntimeResult, RuntimeStore, TerminalSourceContainer } from "@efpiva/observational-memory/runtime-store";
 import { actualStore, addonPath, captureFixture, gate, target } from "./capture-test-fixture.ts";
 import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import { createSessionAccess } from "./session-access.ts";
 import { prepareSessionOwnerMaintenance } from "./session-owner-maintenance.ts";
 import { collectSessionOwnerMemory } from "./session-owner-memory.ts";
+import { ownerTerminalManifest } from "./session-owner-lineage.ts";
+import type { OwnerMemoryNode, OwnerTerminalNode } from "./session-owner-lineage.ts";
+import { createSessionHistoryPolicy } from "./session-history-policy.ts";
+import { createHash } from "node:crypto";
 import type { SessionAccess, SessionAccessOptions } from "./session-access.ts";
 import type { HistoryIntakeSdk } from "./history-intake.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
@@ -2063,6 +2067,9 @@ test("private owner maintenance: fixed-cut membership gates exact reads, inactiv
     const active = await prepared.readKnown(snapshot.active[0].header); assert.equal(active.membership.state, "active");
     const read = await prepared.readKnown(removed.header); assert.equal(read.membership.state, "removed"); assert.deepEqual(read.body, bodies[1]);
     assert.equal(memberships, 2); assert.equal(bodyReads, initialReads + 2);
+    const inactiveNode = await prepared.readNode(removed.header.id); assert.ok(inactiveNode);
+    assert.equal(inactiveNode.membership.state, "removed"); assert.deepEqual(inactiveNode.record, read.body.record);
+    assert.equal("body" in inactiveNode, false, "inspection never adopts the citable-support shape");
     const mismatched: RuntimeStore = { ...runtime, async readOwnerMemberships(r) {
       const reply = await x.store.readOwnerMemberships(r);
       return reply.status === "ok" ? { ...reply, result: reply.result.map(m => ({ ...m, state: "removed" as const, event: read.membership.event })) } : reply;
@@ -2090,7 +2097,8 @@ test("private owner maintenance: fixed-cut membership gates exact reads, inactiv
     ok(await x.store.commitInstalledObserver({ ...scoped, expected: owned.expected, input: next.input, batchId: "future-original",
       records: [priorRecord("future-original", "future memory", { kind: "observation", sources: [next.input.messages[0].binding.source] })] }));
     const future = ok(await x.store.readOwnerActiveMemorySnapshot({ ...scoped, owner: owned.expected.owner, window: owned.expected.activeWindow, upperRevision: null })).active.find(p => p.header.id === "future-original")!;
-    const readsBeforeFuture = bodyReads; await assert.rejects(prepared.readKnown(future.header)); assert.equal(bodyReads, readsBeforeFuture, "future headers never authorize reads at the frozen cut");
+    const readsBeforeFuture = bodyReads; assert.equal(await prepared.readNode(future.header.id), null, "newer roots are absent at the frozen cut");
+    await assert.rejects(prepared.readKnown(future.header)); assert.equal(bodyReads, readsBeforeFuture, "future headers never authorize reads at the frozen cut");
     prepared.dispose();
   } finally { await access?.dispose(); await x.f.clean(); }
 });
@@ -2139,6 +2147,156 @@ test("private owner maintenance: mismatched digest, kind or stage abandons the c
       assert.equal(abandoned, 1);
     }
     assert.deepEqual(await readFile(access.identity.databasePath), before);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("private exact lineage: invocation-only dispose between metadata and body prevents every subsequent native read", async () => {
+  for (const phase of ["known", "node", "terminal"] as const) {
+    const x = await fixture(false, 2, true); let access: SessionAccess | undefined;
+    try {
+      const owned = await ownerSeed(x), config = maintenanceConfig(x), entered = gate(), release = gate();
+      let held = false; const calls: string[] = [];
+      const runtime = Object.fromEntries(Object.entries(x.store).map(([name, method]) => [name, async (...args: unknown[]) => {
+        calls.push(name); const result = await (method as (...args: unknown[]) => Promise<unknown>)(...args);
+        if (held && name === (phase === "known" ? "readOwnerMemberships" : phase === "node" ? "readOwnerRecordHeader" : "readTerminalSourceHeader")) { entered.release(); await release.promise; }
+        return result;
+      }])) as unknown as RuntimeStore;
+      const a = await x.attach(runtime, { config }); access = a.access;
+      const prepared = await prepareSessionOwnerMaintenance(maintenanceInput(x, a, config, "observation", runtime)); if (prepared.status !== "prepared") assert.fail();
+      const header = ok(await x.store.readOwnerActiveMemorySnapshot({ databasePath: owned.databasePath, scope: a.scope, owner: owned.expected.owner, window: "1", upperRevision: prepared.pressure.identity.cut })).active[0].header;
+      const node = phase === "terminal" ? await prepared.readNode(header.id) : null; if (phase === "terminal" && !node) assert.fail();
+      const before = await readFile(owned.databasePath); held = true;
+      const pending = phase === "known" ? prepared.readKnown(header) : phase === "node" ? prepared.readNode(header.id) : prepared.readEdge(node!, 0);
+      const rejected = assert.rejects(pending); await entered.promise;
+      prepared.dispose(); assert.equal(access.signal.aborted, false, "outer session remains live"); const atDispose = calls.length;
+      release.release(); await rejected;
+      assert.equal(calls.length, atDispose, "no native call after invocation disposal, not merely a withheld late result");
+      assert.deepEqual(await prepared.candidate.recorder.preflight([]), { wireVersion: 1, status: "error", code: "CLOSED" });
+      assert.deepEqual(await readFile(owned.databasePath), before);
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("private exact lineage: frozen mixed-origin roots and verified edges inspect both kinds without proposal support or raw siblings", async () => {
+  const x = await fixture(true, 2, true, true); let access: SessionAccess | undefined;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    x.events[1].message.content = "fragment-only protected synthetic content ".repeat(4000);
+    const initial = await x.attach(); access = initial.access;
+    const scoped = { databasePath: access.identity.databasePath, scope: initial.scope }, expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    await access.intakeHistory!(initial.scope);
+    const whole = await access.prepareHistoricalObserver!(initial.scope); if (whole.kind !== "whole") assert.fail();
+    const eventRaw = whole.input.entries[0].rawJson;
+    ok(await x.store.commitInstalledHistoricalObserver({ ...owned, scope: whole.input.descriptor.scope, batchId: "lineage-event", input: whole.input, dispositions: whole.dispositions,
+      records: [priorRecord("lineage-event", "event observation", { kind: "observation", sources: [whole.input.entries[0].source] })] }));
+    let parentRaw = "", fragmentId = "";
+    for (let i = 0; ; i++) {
+      const unit = await access.prepareHistoricalObserver!(initial.scope); if (unit.kind !== "fragment") assert.fail();
+      parentRaw = unit.input.entry.rawJson; fragmentId = "lineage-fragment";
+      ok(await x.store.commitInstalledHistoricalObserverFragment({ ...owned, scope: unit.input.descriptor.scope, batchId: `lineage-fragment-${i}`, input: unit.input,
+        records: i === 0 ? [priorRecord(fragmentId, "fragment observation", { kind: "observation", sources: [unit.sources[0].source] })] : [] }));
+      if (i === unit.input.plan.fragments.length - 1) break;
+    }
+    const history = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
+    ok(await x.store.commitOwnerReflector({ ...scoped, batchId: "lineage-history-reflection", input: history,
+      records: [priorRecord("lineage-history-reflection", "history reflection", { kind: "reflection", observationIds: ["lineage-event", fragmentId] })] }));
+    const accepted = ok(await x.store.prepareInstalledObserver({ ...owned, maxBytes: ownerBytes })); if (accepted.status !== "ready") assert.fail();
+    ok(await x.store.commitInstalledObserver({ ...owned, batchId: "lineage-live", input: accepted.input,
+      records: [priorRecord("lineage-live", "accepted observation", { kind: "observation", sources: [accepted.input.messages[0].binding.source] })] }));
+    const livePage = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
+    ok(await x.store.commitOwnerReflector({ ...scoped, batchId: "lineage-live-reflection", input: livePage,
+      records: [priorRecord("lineage-live-reflection", "accepted reflection", { kind: "reflection", observationIds: ["lineage-live"] })] }));
+    await access.dispose();
+    const config = maintenanceConfig(x); let snapshots = 0, recordBodies = 0, terminalBodies = 0;
+    const runtime: RuntimeStore = { ...x.store,
+      async readOwnerActiveMemorySnapshot(r) { snapshots++; return x.store.readOwnerActiveMemorySnapshot(r); },
+      async readOwnerRecordBound(r) { recordBodies++; return x.store.readOwnerRecordBound(r); },
+      async readTerminalSourceBound(r) { terminalBodies++; return x.store.readTerminalSourceBound(r); },
+      page: async () => assert.fail("no owner graph scan"), readOwnerRecordHeaders: async () => assert.fail("no owner index scan") };
+    const a = await x.attach(runtime, { config }); access = a.access;
+    const input = maintenanceInput(x, a, config, "reflection", runtime), prepared = await prepareSessionOwnerMaintenance(input); if (prepared.status !== "prepared") assert.fail();
+    const before = await readFile(scoped.databasePath), checkpoints = await Promise.all([x.store.readCheckpoint(scoped), x.store.readOwnerReflectorProgress(owned), x.store.readInstalledObserverProgress(owned)]);
+    assert.equal(snapshots, 1);
+    assert.equal(await prepared.readNode("absent"), null);
+    const liveRoot = await prepared.readNode("lineage-live-reflection"); assert.ok(liveRoot);
+    const live = await prepared.readEdge(liveRoot, 0); if (live.kind !== "memory") assert.fail();
+    assert.equal(live.header.kind, "observation"); assert.equal(live.membership.state, "active"); assert.equal("body" in live, false);
+    const message = await prepared.readEdge(live, 0); if (message.kind !== "terminal") assert.fail();
+    assert.equal(message.body, accepted.input.messages[0].rawJson); assert.equal(message.body.includes("invented complete accepted answer"), false);
+    assert.equal(message.header.reference.scope.nativeGeneration, initial.scope.nativeGeneration);
+    assert.deepEqual(message.integrityManifest.slice(0, 2).map(v => [v.kind, v.id]), [["read", accepted.input.target.advancementId], ["source", accepted.input.messages[0].binding.source.entryId]]);
+    const root = await prepared.readNode("lineage-history-reflection"); assert.ok(root);
+    for (const slot of [0, 1]) {
+      const record = await prepared.readEdge(root, slot); if (record.kind !== "memory") assert.fail();
+      const terminal: OwnerMemoryNode | OwnerTerminalNode = await prepared.readEdge(record, 0); if (terminal.kind !== "terminal") assert.fail();
+      assert.equal(terminal.header.reference.scope.nativeGeneration, null);
+      const c: TerminalSourceContainer = terminal.header.container;
+      if (slot === 0) { assert.equal(c.kind, "historical_event"); assert.equal(terminal.body, eventRaw); }
+      else {
+        if (c.kind !== "historical_fragment") assert.fail();
+        assert.notEqual(terminal.body, parentRaw); assert.ok(terminal.body.length < parentRaw.length);
+        assert.equal(createHash("sha256").update("om-historical-fragment-body-v1\0").update(terminal.body).digest("hex"), terminal.header.reference.source.contentDigest);
+        assert.deepEqual(terminal.integrityManifest.slice(0, 3).map(v => v.id), [`historical-import:${c.descriptor.importId}`, c.plan.manifest.parent.source.entryId, terminal.header.reference.source.entryId]);
+        assert.equal(c.plan.manifest.parent.origin.acceptance, "acceptance_unknown");
+      }
+      const sourcePolicy = createSessionHistoryPolicy({ ...input, scope: terminal.header.reference.scope });
+      const binding: Parameters<typeof ownerTerminalManifest>[1] = { owner: prepared.pressure.identity.owner, window: prepared.pressure.identity.window, cut: prepared.pressure.identity.cut, parent: record.header.id, parentIntegrity: record.header.integrityDigest, slot: 0 };
+      assert.deepEqual(ownerTerminalManifest(terminal.header, binding, sourcePolicy), terminal.integrityManifest);
+      assert.notDeepEqual(ownerTerminalManifest(terminal.header, { ...binding, slot: 1 }, sourcePolicy), terminal.integrityManifest);
+      const malformed = structuredClone(terminal.header); malformed.reference.scope.sessionId = "foreign";
+      assert.throws(() => ownerTerminalManifest(malformed, binding, sourcePolicy));
+    }
+    assert.equal(terminalBodies, 3); assert.equal(snapshots, 1, "exact lookups never rehydrate the active view");
+    assert.equal((await prepared.candidate.recorder.preflight([live.header.id])).status, "error", "inspection is not implicit full-read registration or opposite-kind support");
+    assert.deepEqual(await readFile(scoped.databasePath), before);
+    assert.deepEqual(await Promise.all([x.store.readCheckpoint(scoped), x.store.readOwnerReflectorProgress(owned), x.store.readInstalledObserverProgress(owned)]), checkpoints);
+    // No new public actor, worker or session capability.
+    assert.equal("readNode" in access, false); assert.equal("readEdge" in access.forScope(a.scope), false);
+    const count = recordBodies + terminalBodies;
+    await assert.rejects(prepared.readEdge({ ...liveRoot }, 0)); assert.equal(recordBodies + terminalBodies, count, "copied/forged parent handles convey no authority");
+    const next = await prepareSessionOwnerMaintenance(input); if (next.status !== "prepared") assert.fail();
+    const parent = await next.readNode("lineage-live-reflection"); assert.ok(parent);
+    const count2 = recordBodies + terminalBodies; await assert.rejects(next.readEdge(parent, 99)); assert.equal(recordBodies + terminalBodies, count2);
+    prepared.dispose(); next.dispose();
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("private exact lineage: foreign/denied metadata, source-owner drift and stale placement refuse before protected bodies", async () => {
+  const x = await fixture(false, 2, true); let access: SessionAccess | undefined;
+  try {
+    const owned = await ownerSeed(x), config = maintenanceConfig(x);
+    for (const mode of ["foreign_record", "denied_record", "foreign_terminal", "source_owner", "placement"] as const) {
+      let armed = false, sourceSeen = false, bodies = 0;
+      const runtime: RuntimeStore = { ...x.store,
+        async readOwnerRecordBound(r) { bodies++; return x.store.readOwnerRecordBound(r); },
+        async readTerminalSourceBound(r) { bodies++; return x.store.readTerminalSourceBound(r); },
+        async readOwnerRecordHeader(r) {
+          const result = await x.store.readOwnerRecordHeader(r);
+          if (armed && mode === "denied_record") return { wireVersion: 3, status: "error", code: "READ_BINDING_MISMATCH" };
+          if (armed && mode === "foreign_record" && result.status === "ok" && result.result.header) return { ...result, result: { ...result.result, header: { ...result.result.header, owner: { ...result.result.header.owner, sessionId: "foreign" } } } };
+          return result;
+        },
+        async readMemoryOwnerBinding(r) {
+          const result = await x.store.readMemoryOwnerBinding(r);
+          return armed && sourceSeen && mode === "source_owner" && result.status === "ok" ? { ...result, result: { ...result.result, activeWindow: "2" } } : result;
+        },
+        async readTerminalSourceHeader(r) {
+          const sibling = owned.acceptedInput.messages[1].binding;
+          const result = await x.store.readTerminalSourceHeader(armed && mode === "foreign_terminal" ? { ...r, reference: { ...r.reference, source: sibling.source, origin: { kind: "accepted", delivery: sibling } } } : r);
+          sourceSeen = true; return result;
+        } };
+      const a = await x.attach(runtime, { config }); access = a.access;
+      const input = maintenanceInput(x, a, config, "observation", runtime), prepared = await prepareSessionOwnerMaintenance({ ...input,
+        async current() { const now = await input.current(); return armed && sourceSeen && mode === "placement" ? { ...now, storePath: "changed-placement" } : now; } });
+      if (prepared.status !== "prepared") assert.fail();
+      const node = await prepared.readNode("live-prior-0"); assert.ok(node);
+      const before = await readFile(owned.databasePath), count = bodies; armed = true;
+      await assert.rejects(mode === "foreign_record" || mode === "denied_record" ? prepared.readNode("live-prior-0") : prepared.readEdge(node, 0));
+      assert.equal(bodies, count); assert.equal(access.signal.aborted, false);
+      assert.deepEqual(await prepared.candidate.recorder.preflight([]), { wireVersion: 1, status: "error", code: "CLOSED" });
+      assert.deepEqual(await readFile(owned.databasePath), before);
+      prepared.dispose(); await access.dispose();
+    }
   } finally { await access?.dispose(); await x.f.clean(); }
 });
 

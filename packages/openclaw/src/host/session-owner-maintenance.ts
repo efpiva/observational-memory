@@ -18,10 +18,14 @@ export async function prepareSessionOwnerMaintenance(input: OwnerMemoryReadInput
   loadCandidate(): Promise<Pick<NativeBinding, "prepareInstalledMaintenanceCandidate">>;
 }) {
   const kind = input.recordKind, { pressureTokens, targetTokens } = input.config.memory;
+  let disposed = false;
+  function live() { input.live(); if (disposed) return refuse(); }
+  // The retained reader must fence this invocation, not only its outer session.
+  const local = { ...input, live };
   if (kind !== "observation" && kind !== "reflection") return refuse();
-  const mode = await verifySessionInstalledExtraction({ ...input, historyEnabled: input.config.backfill.enabled });
-  input.live();
-  const { memory, pressure } = await collectSessionOwnerPressure(input);
+  const mode = await verifySessionInstalledExtraction({ ...local, historyEnabled: input.config.backfill.enabled });
+  live();
+  const { memory, pressure } = await collectSessionOwnerPressure(local);
   if (pressure.pressureTokens !== pressureTokens || pressure.targetTokens !== targetTokens) return refuse();
   if (!pressure.underPressure) return Object.freeze({ status: "skipped" as const, pressure });
   const native = await input.loadCandidate();
@@ -32,17 +36,17 @@ export async function prepareSessionOwnerMaintenance(input: OwnerMemoryReadInput
     maxCandidates: 64, maxCandidateTextBytes: 65536, maxOrientationRecords: 64, maxOrientationTextBytes: 65536, maxOutputBytes: 2 * 1024 * 1024 });
   if (candidate.status !== "candidate") return refuse();
   const { recorder } = candidate;
-  let disposed = false, unsubscribe = () => {};
+  let unsubscribe = () => {};
   function dispose() { if (!disposed) { disposed = true; recorder.abandon(); } unsubscribe(); }
   async function renew() {
     if (disposed) return refuse();
-    await memory.renew(); input.live();
-    if (mode !== await verifySessionInstalledExtraction({ ...input, historyEnabled: input.config.backfill.enabled })) return refuse();
-    input.live();
+    await memory.renew(); live();
+    if (mode !== await verifySessionInstalledExtraction({ ...local, historyEnabled: input.config.backfill.enabled })) return refuse();
+    live();
     if (disposed || input.config.memory.pressureTokens !== pressureTokens || input.config.memory.targetTokens !== targetTokens) return refuse();
   }
   async function guarded<T>(effect: () => Promise<T>) {
-    try { await renew(); input.live(); const result = await effect(); await renew(); input.live(); return result; }
+    try { await renew(); live(); const result = await effect(); await renew(); live(); return result; }
     catch (error) { dispose(); throw error; }
   }
   try {
@@ -52,6 +56,10 @@ export async function prepareSessionOwnerMaintenance(input: OwnerMemoryReadInput
       || candidate.stage !== `${kind}_maintenance`) return refuse();
     return Object.freeze({ status: "prepared" as const, pressure, candidate, renew: () => guarded(async () => {}), dispose,
       // Complete protected evidence, not implicit registerFullReads or egress.
-      readKnown: (header: OwnerRecordHeader) => guarded(() => memory.readKnown(header, kind)) });
+      readKnown: (header: OwnerRecordHeader) => guarded(() => memory.readKnown(header, kind)),
+      // Private inspection only. Neither opposite-kind nodes nor terminal bytes
+      // have readKnown's citable support shape. Handles never leave this caller.
+      readNode: (recordId: string) => guarded(() => memory.readNode(recordId, kind)),
+      readEdge: (parent: Parameters<typeof memory.readEdge>[0], slot: number) => guarded(() => memory.readEdge(parent, slot)) });
   } catch (error) { dispose(); throw error; }
 }

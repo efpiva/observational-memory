@@ -1,3 +1,4 @@
+import { createOwnerLineageReader } from "./session-owner-lineage.ts";
 import { ownerMemoryInputBudget } from "@efpiva/observational-memory/owner-memory-view";
 import type { CapturedOwnerMemoryInput } from "@efpiva/observational-memory/owner-memory-view";
 import { captureRuntimeRequest, memoryOwnerBinding, ownerHeader, validateRuntimeReply } from "@efpiva/observational-memory/runtime-store-wire";
@@ -18,6 +19,7 @@ export async function collectSessionOwnerMemory(input: OwnerMemoryReadInput) {
   const { scope, store } = input, scoped = Object.freeze({ databasePath: input.identity.databasePath, scope });
   const policy = createSessionHistoryPolicy(input), placement = await input.current(); input.live();
   async function current() {
+    input.live();
     const now = await input.current(); input.live();
     if (!same(placement, now)) return refuse();
   }
@@ -61,9 +63,9 @@ export async function collectSessionOwnerMemory(input: OwnerMemoryReadInput) {
   const captured: CapturedOwnerMemoryInput = Object.freeze({ snapshot, bodies: Object.freeze(bodies) });
   /** Known headers are hints only. Fixed-cut membership precedes protected body I/O.
    * This does not register a full read with an orientation or maintenance recorder. */
-  async function readKnown(header: OwnerRecordHeader, kind: "observation" | "reflection") {
+  async function readRecord(header: OwnerRecordHeader, kind?: "observation" | "reflection") {
     const h = ownerHeader(header, snapshot.owner);
-    if (h.kind !== kind || BigInt(h.birthWindow) > BigInt(snapshot.window) || BigInt(h.createdRevision) > BigInt(snapshot.cut)) return refuse();
+    if ((kind !== undefined && h.kind !== kind) || BigInt(h.birthWindow) > BigInt(snapshot.window) || BigInt(h.createdRevision) > BigInt(snapshot.cut)) return refuse();
     const membershipArgs = Object.freeze({ ...scoped, owner: snapshot.owner, window: snapshot.window, cut: snapshot.cut, headers: Object.freeze([h]) });
     const memberships = await policy.metadata("om-owner-maintenance-membership-v1", membershipArgs, async () => {
       await renew(); input.live();
@@ -83,7 +85,8 @@ export async function collectSessionOwnerMemory(input: OwnerMemoryReadInput) {
     if (!body || body.record.metadata.proposedClassification.kind !== "not_configured") return refuse();
     return Object.freeze({ membership, body });
   }
-  return Object.freeze({ expected: owner, captured, renew, readKnown, async renewSelected(selectedHeaders: readonly BoundOwnerRecord["header"][]) {
+  const lineage = createOwnerLineageReader({ input, snapshot, expected: owner, renew, read, readRecord });
+  return Object.freeze({ expected: owner, captured, renew, readKnown: (header: OwnerRecordHeader, kind: "observation" | "reflection") => readRecord(header, kind), ...lineage, async renewSelected(selectedHeaders: readonly BoundOwnerRecord["header"][]) {
     // Compare only the selected active headers/classifications. Unrelated new
     // memory or accepted-source revisions do not revoke this finite cut.
     const now = await policy.metadata("om-owner-orientation-renew-v1", args, async () => {
