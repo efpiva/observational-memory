@@ -777,7 +777,7 @@ test("owner maintenance store: actual membership-only, no-progress, exact failur
 test("actual addon: exact evidence transport preserves mixed-origin identity, frozen cuts and selected payloads", async () => {
   const f = await fixture(false, true, undefined, true);
   try {
-    assert.equal(native.getBindingInfo().apiVersion, 35);
+    assert.equal(native.getBindingInfo().apiVersion, 36);
     const first = await f.historyInput("0", 1);
     ok(await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned, batchId: "exact-event", input: first, dispositions: [{ ordinal: "0", disposition: { kind: "examined" } }], records: [record("exact-event", { kind: "observation", sources: [first.entries[0].source] })] }));
     const input = await f.historyInput("1", 1), e = input.entries[0];

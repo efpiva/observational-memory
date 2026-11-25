@@ -17,9 +17,9 @@ function boundary(scope: PolicyScope, expected: unknown, hostOptions: Partial<Po
   const made = createPolicyBoundary(scope, host, factory); if (made.status !== "allowed") assert.fail(JSON.stringify(made)); return made.value;
 }
 
-// API34 qualification remains recorded in 5acebf2. This combined checkout is API35.
-test("initial maintenance disclosure: real API35 candidates bind exact bytes, identity, ordered roles and dedicated route", async () => {
-  assert.equal(native.getBindingInfo().apiVersion, 35);
+// Prior API34 qualification remains recorded in 5acebf2. The current checked pair is API36.
+test("initial maintenance disclosure: real API36 candidates bind exact bytes, identity, ordered roles and dedicated route", async () => {
+  assert.equal(native.getBindingInfo().apiVersion, 36);
   for (const kind of ["observation", "reflection"] as const) {
     const { c, scope } = await candidate(kind);
     try {

@@ -420,6 +420,11 @@ pub(crate) struct Disposition {
     deny_unknown_fields
 )]
 pub(crate) enum Command {
+    ReadAcceptedReceipts {
+        scope: ScopeWire,
+        expected: BindingIn,
+        max_bytes: u32,
+    },
     ReadInstalledHistoricalObserverProgress {
         scope: ScopeWire,
         expected: BindingIn,
@@ -624,6 +629,29 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
                 "commit_installed_historical_observer_fragment",
                 scope_value(s.scope()),
                 historical::result(&v),
+            )
+        }
+        Command::ReadAcceptedReceipts {
+            scope,
+            expected,
+            max_bytes,
+        } => {
+            let s = read!(scope);
+            let source = s
+                .read_accepted_receipts(&expected.core()?, max_bytes as usize)
+                .map_err(stage_code)?;
+            let receipts: Vec<_> = source.receipts.into_iter().map(|r| {
+                let target = crate::admission_read::recorded(om_core::admission::RecordedAdmissionTarget {
+                    target: r.target, recorded_revision: r.captured_revision,
+                });
+                json!({"ordinal":Decimal(r.ordinal),"capturedRevision":Decimal(r.captured_revision),
+                    "committedRevision":Decimal(r.committed_revision),"target":target["target"]})
+            }).collect();
+            (
+                "read_accepted_receipts",
+                scope_value(s.scope()),
+                json!({"processingStart":Decimal(source.processing_start),
+                "scopeCut":Decimal(source.scope_cut),"receipts":receipts}),
             )
         }
         Command::SelectInstalledObserver { scope, expected } => {

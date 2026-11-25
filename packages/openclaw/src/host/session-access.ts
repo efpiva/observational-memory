@@ -13,6 +13,9 @@ import type { ProjectionScopeAccess } from "./projection-access.ts";
 import { captureProjectionCommand, validateProjectionReply } from "@efpiva/observational-memory/projection-store-wire";
 import type { ProjectionSaveReceipt, SavedProjection } from "@efpiva/observational-memory/projection-store-wire";
 import { prepareNativeProjectionSource } from "./projection-native-source.ts";
+import { prepareCommonProjectionSource } from "./projection-receipt-source.ts";
+import { historyHash } from "./session-history-policy.ts";
+import type { AcceptedReceiptSource, CapturedTurn } from "@efpiva/observational-memory/runtime-store";
 import type { ProjectionSdk } from "./projection-native-source.ts";
 import { ProjectionJsonBudget } from "./projection-source.ts";
 import type { CapturedMemoryInput, CurrentMemoryRendering, MemoryOrientationSelection } from "@efpiva/observational-memory/memory-view";
@@ -704,20 +707,35 @@ export async function createSessionAccess(activation: SessionActivation, options
           }
         });
       }
+      const receiptSources = new WeakMap<object, AcceptedReceiptSource>();
+      async function ownStoreRead<T>(operation: Parameters<typeof captureRuntimeRequest>[0], args: object, effect: () => Promise<RuntimeResult<T>>): Promise<T> {
+        const captured = captureRuntimeRequest(operation, args);
+        const raw = new ProjectionJsonBudget().copy(await effect(), 4 * 1024 * 1024);
+        const r = plainData(raw, ["wireVersion", "status", "scope", "result", "code"], ["scope", "result", "code"]);
+        const reply = validateRuntimeReply(JSON.stringify(r.status === "ok" ? { ...r, operation } : r), captured);
+        if (reply.status !== "ok" || !("result" in reply)) return refuse();
+        return new ProjectionJsonBudget().copy(reply.result, 4 * 1024 * 1024) as T;
+      }
       if (projectionCurrent) return createProjectionScopeAccess({
         scope, revision: env.revision, live, supervise, capturedMemoryInput, prepareProjectionMemory, noteFailure: projectionNote,
         legacyReplacement: !options.config.backfill.enabled,
         ...(options.config.backfill.enabled && options.loadOwnerMemoryRendering ? {
           async prepareOwnerContext() {
-            // Capture coverage before the owner cut. A later Observer may add
-            // memory, but cannot make this earlier source boundary overclaim it.
-            // Coverage is optional removal authority, not additive-access eligibility.
+            // Capture the window and immutable examination metadata before the
+            // complete owner cut. Later Observer work cannot widen this prefix
+            // or renumber captures. Coverage grants removal only, not additive access.
             const covered = await checkpoint(scope);
+            const scoped = { databasePath: identity!.databasePath, scope };
+            const expected = await protectedRead("record_access", [], () => ownStoreRead("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped)));
+            const args = { ...scoped, expected, maxBytes: 1024 * 1024 };
+            const receipts = await protectedRead("record_access", [], () => ownStoreRead("read_accepted_receipts", args, () => store.readAcceptedReceipts(args)));
             const prepared = await prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
               live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
               loadRendering: options.loadOwnerMemoryRendering! });
             if (!prepared) return undefined;
-            return Object.freeze({ ...prepared, checkpoint: covered });
+            const result = Object.freeze({ ...prepared, checkpoint: covered });
+            receiptSources.set(result, receipts);
+            return result;
           },
         } : {}),
         checkWindow: start => projectionGuard(projectionNote, "WINDOW", async () => {
@@ -726,7 +744,8 @@ export async function createSessionAccess(activation: SessionActivation, options
         async prepareSource(memory, state, saved, check, selectedTurnCount) {
           let loaded: ProjectionSdk | undefined, fence: Error | undefined;
           try {
-            return await prepareNativeProjectionSource({ memory, state, saved, scope, check, selectedTurnCount, noteFailure: projectionNote,
+            const common = typeof memory === "object" && memory !== null ? receiptSources.get(memory) : undefined;
+            const hooks = { memory, state, saved, scope, check, selectedTurnCount, noteFailure: projectionNote,
               async captures() {
                 const request = { databasePath: identity!.databasePath, scope, afterRevision: state.checkpoint.start,
                   upperRevision: state.checkpoint.current, limit: 64, maxBytes: 1024 * 1024 };
@@ -742,7 +761,7 @@ export async function createSessionAccess(activation: SessionActivation, options
                   return new ProjectionJsonBudget().copy(reply.result, 4 * 1024 * 1024) as import("@efpiva/observational-memory/runtime-store").CapturePage;
                 }));
               },
-              async read(cursor, maxMessages, ownResult) {
+              async read<T>(cursor: string | undefined, maxMessages: number, ownResult: (raw: unknown) => T): Promise<T> {
                 if (!loaded) {
                   const publicSubpath = "openclaw/plugin-sdk/context-engine-transcript-runtime";
                   const sdk: ProjectionSdk = await (options.loadProjectionSdk ? options.loadProjectionSdk() : import(publicSubpath));
@@ -772,7 +791,23 @@ export async function createSessionAccess(activation: SessionActivation, options
                   return refuse();
                 }
               },
-            });
+            };
+            if (common) {
+              if (saved || selectedTurnCount !== undefined) return refuse();
+              return await prepareCommonProjectionSource({ memory, scope, source: common, check, read: hooks.read, noteFailure: projectionNote,
+                async capture(receipt) {
+                  const args = { databasePath: identity!.databasePath, scope, advancementId: receipt.target.advancementId };
+                  const manifest = ownedManifest([
+                    { kind: "read", id: receipt.target.advancementId, scope: bound, contentDigest: receipt.target.deliveredMessagesDigest.value, classification: { kind: "not_configured" } },
+                    { kind: "read", id: "om-projection-receipt-container-v1", scope: bound, contentDigest: historyHash("om-projection-receipt-container-v1", receipt), classification: { kind: "not_configured" } },
+                  ], bound);
+                  const body = await protectedRead("source_read", manifest, () => ownStoreRead("read", args, () => store.read(args)));
+                  if (!body.target) return refuse();
+                  return body.target as CapturedTurn;
+                },
+              });
+            }
+            return await prepareNativeProjectionSource(hooks);
           } catch (error) {
             if (fence !== undefined && error === fence) throw fence;
             throw new Error("OM_PROJECTION_UNAVAILABLE");

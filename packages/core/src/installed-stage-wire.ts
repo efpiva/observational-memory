@@ -1,4 +1,6 @@
 // Installed checkpoint transport. No authorization, registration or source ordering in JS.
+import { acceptedReceiptSource } from "./accepted-receipts-wire.ts";
+import type { AcceptedReceiptSource } from "./accepted-receipts-wire.ts";
 import { captureTerminalCommand, terminalRequestFields, validateTerminalReply } from "./terminal-source-wire.ts";
 import type { TerminalSourceHeader, BoundTerminalSource } from "./terminal-source-wire.ts";
 import { ownerSnapshot } from "./owner-memory-wire.ts";
@@ -49,9 +51,9 @@ export interface ReadOwnerRecordHeaderRequest extends ScopedStoreRequest { owner
 export interface OwnerRecordLookup { readonly upperRevision: string; readonly header: OwnerRecordHeader | null }
 export interface ReadOwnerRecordBoundRequest extends ScopedStoreRequest { header: OwnerRecordHeader; upperRevision: string; maxBytes: number }
 export interface BoundOwnerRecord { readonly header: OwnerRecordHeader; readonly record: MemoryRecord }
-export const INSTALLED_STAGE_OPERATIONS = ["read_owner_record_header", "read_terminal_source_header", "read_terminal_source_bound", "read_owner_active_memory_snapshot", "read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "select_installed_observer", "prepare_installed_observer_bound", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
+export const INSTALLED_STAGE_OPERATIONS = ["read_accepted_receipts", "read_owner_record_header", "read_terminal_source_header", "read_terminal_source_bound", "read_owner_active_memory_snapshot", "read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "select_installed_observer", "prepare_installed_observer_bound", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
 export type InstalledStageOperation = typeof INSTALLED_STAGE_OPERATIONS[number];
-export type InstalledStageReply = HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | InstalledObserverSelection | ObserverInput | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | OwnerRecordLookup | TerminalSourceHeader | BoundTerminalSource | OwnerActiveMemorySnapshot | null;
+export type InstalledStageReply = AcceptedReceiptSource | HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | InstalledObserverSelection | ObserverInput | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | OwnerRecordLookup | TerminalSourceHeader | BoundTerminalSource | OwnerActiveMemorySnapshot | null;
 type Data = Record<string, unknown>;
 const PAGE = 2 * 1024 * 1024;
 function equal(a: unknown, b: unknown): void { if (!same(a, b)) invalid(); }
@@ -200,7 +202,7 @@ export function installedStageRequestFields(op: InstalledStageOperation): readon
     case "read_installed_historical_dispositions": return ["expected", "descriptor", "startOrdinal", "limit"];
     case "commit_installed_historical_observer": return ["expected", "batchId", "input", "dispositions", "records"];
     case "commit_installed_historical_observer_fragment": case "commit_installed_observer": return ["expected", "batchId", "input", "records"];
-    case "prepare_installed_observer": return ["expected", "maxBytes"];
+    case "read_accepted_receipts": case "prepare_installed_observer": return ["expected", "maxBytes"];
     case "prepare_installed_observer_bound": return ["binding", "maxBytes"];
     case "prepare_owner_reflector": return ["expected", "limit", "maxBytes"];
     case "commit_owner_reflector": return ["batchId", "input", "records"];
@@ -221,7 +223,8 @@ export function captureInstalledStageCommand(op: InstalledStageOperation, r: Dat
   }
   if (op === "prepare_installed_observer_bound") return { binding: observerBinding(r.binding, s), maxBytes: bounded(r.maxBytes, 8 * 1024 * 1024) };
   const expected = memoryOwnerBinding(r.expected, s);
-  if (op === "select_installed_observer" && expected.activeWindow !== "1") invalid();
+  if ((op === "select_installed_observer" || op === "read_accepted_receipts") && expected.activeWindow !== "1") invalid();
+  if (op === "read_accepted_receipts") return { expected, maxBytes: bounded(r.maxBytes, 1024 * 1024) };
   if (op === "prepare_installed_observer") return { expected, maxBytes: bounded(r.maxBytes, 8 * 1024 * 1024) };
   if (op === "prepare_owner_reflector") return { expected, limit: bounded(r.limit, 64), maxBytes: bounded(r.maxBytes, PAGE) };
   if (op === "commit_installed_observer") {
@@ -255,6 +258,13 @@ export function validateInstalledStageReply(op: InstalledStageOperation, v: unkn
   if (op === "read_installed_historical_observer_progress") return validateHistoricalReply("read_historical_stage_progress", v, { ...c, stage: "observer" }, s) as HistoricalStageProgress;
   if (op === "commit_installed_historical_observer" || op === "commit_installed_historical_observer_fragment") return validateHistoricalReply(op === "commit_installed_historical_observer" ? "commit_historical_observer" : "commit_historical_observer_fragment", v, c, s) as HistoricalCommitResult;
   if (op === "read_installed_historical_dispositions") return Object.freeze(array(v, c.limit as number).map((v, i) => { const d = disposition(v); if (d.ordinal !== (BigInt(c.startOrdinal as string) + BigInt(i)).toString() || BigInt(d.ordinal) >= BigInt((c.descriptor as HistoricalDescriptor).expectedEventCount)) invalid(); return d; }));
+  if (op === "read_accepted_receipts") {
+    const result = acceptedReceiptSource(v, s);
+    // Core uses numeric coordinates and snake_case keys. This conservative
+    // wire bound is additional to the native whole-result byte limit.
+    if (Buffer.byteLength(JSON.stringify(result)) > (c.maxBytes as number)) invalid();
+    return result;
+  }
   if (op === "read_installed_observer_progress") return stageProgress(v, "0", "observer");
   if (op === "select_installed_observer") {
     const r = plainData(v, ["status", "binding"], ["binding"]);

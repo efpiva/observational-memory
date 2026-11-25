@@ -10,7 +10,8 @@ pub const MAX_REFLECTOR_RECORDS: usize = 64;
 const MAX_PROGRESS_BYTES: usize = MAX_APPEND_ENCODED_BYTES;
 pub(super) mod installed;
 pub use installed::{
-    InstalledObserverBinding, InstalledObserverPreparation, InstalledObserverSelection,
+    AcceptedReceiptMetadata, AcceptedReceiptSource, InstalledObserverBinding,
+    InstalledObserverPreparation, InstalledObserverSelection,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,63 @@
 //! Immutable per-delivery examination results. No source or record body copies.
 use super::*;
 
+/// Complete bounded examination prefix at one scope cut. Metadata only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AcceptedReceiptSource {
+    pub processing_start: u64,
+    pub scope_cut: u64,
+    pub receipts: Vec<AcceptedReceiptMetadata>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AcceptedReceiptMetadata {
+    pub ordinal: u64,
+    pub captured_revision: u64,
+    pub committed_revision: u64,
+    pub target: AdmissionTarget,
+}
+impl MemoryStore {
+    /// Existing immutable receipts, never arrival order or protected payloads.
+    /// Refuse oversized prefixes rather than claiming partial coverage.
+    pub fn read_accepted_receipts(
+        &self,
+        expected: &MemoryOwnerBinding,
+        max_bytes: usize,
+    ) -> Result<AcceptedReceiptSource> {
+        self.require_managed()?;
+        input_bytes(max_bytes, 1024 * 1024)?;
+        let tx = self.connection.unchecked_transaction()?;
+        route(&tx, &self.scope, &self.scope_key, expected, 0)?;
+        let progress = read_progress(&tx, &self.scope_key, 0, Stage::Observer)?;
+        if progress.revision > 64 {
+            return Err(invalid(ValidationError::RequestTooLarge));
+        }
+        let mut out = AcceptedReceiptSource {
+            processing_start: 0,
+            scope_cut: revision(&tx, &self.scope_key)?,
+            receipts: Vec::new(),
+        };
+        let mut previous = 0;
+        for ordinal in 1..=progress.revision {
+            let receipt = read_receipt(&tx, &self.scope_key, ordinal)?;
+            validate_outputs(&tx, &self.scope_key, &receipt.result, ordinal)?;
+            if receipt.result.scope_revision <= previous {
+                return Err(StoreError::InvalidStoredData);
+            }
+            previous = receipt.result.scope_revision;
+            out.receipts.push(AcceptedReceiptMetadata {
+                ordinal,
+                captured_revision: receipt.captured_revision,
+                committed_revision: previous,
+                target: receipt.target,
+            });
+            bounded_encoding(&out, max_bytes)?;
+        }
+        bounded_encoding(&out, max_bytes)?;
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
 pub(in crate::store) struct Receipt {
     pub captured_revision: u64,
     pub target: AdmissionTarget,
