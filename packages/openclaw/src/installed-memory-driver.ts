@@ -12,11 +12,11 @@ export function createInstalledMemoryDriver(): (context: ServiceDriveContext) =>
     let route: "history_first" | "live_only" | undefined;
     const verify = async () => {
       if (context.signal.aborted || binding.signal.aborted) throw Error("OM_INSTALLED_MEMORY_CANCELLED");
-      context.refresh();
+      context.check();
       if (!binding.verifyInstalledExtraction || !binding.publishInstalledMaintenance) throw Error("OM_INSTALLED_MEMORY_UNSUPPORTED");
       const current = await binding.verifyInstalledExtraction(scope);
       if (context.signal.aborted || binding.signal.aborted) throw Error("OM_INSTALLED_MEMORY_CANCELLED");
-      context.refresh();
+      context.check();
       if ((current !== "history_first" && current !== "live_only") || (route !== undefined && current !== route)) throw Error("OM_INSTALLED_MEMORY_UNSUPPORTED");
       route = current;
     };

@@ -38,6 +38,7 @@ function fixture(origin: "history_first" | "live_only" = "live_only") {
     expectedScope = d.scope;
     return { dispatch: d, binding: binding as unknown as ServiceDriveContext["binding"],
       access: {} as ServiceDriveContext["access"], signal: controller.signal,
+      check() { assert.equal(controller.signal.aborted || bindingController.signal.aborted, false); },
       refresh() { const r = owner.refresh(d.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch; } };
   }
   function finish(outcome: WorkOutcome, d = dispatch) {
@@ -96,6 +97,41 @@ for (const phase of ["observer", "observation", "reflection"] as const) test(`ne
     assert.equal(await driver(f.context(next)), "caught_up");
     assert.equal(f.finish("caught_up", next).pendingCount, 0);
   } finally { f.owner.close(); }
+});
+
+for (const kind of ["observation", "reflection"] as const) for (const failure of ["unconfirmed", "throw"] as const) for (const newerWake of [false, true]) test(`${kind} route await then ${failure}: ${newerWake ? "new wake dispatches" : "unchanged failure parks"}`, async () => {
+  const f = fixture(), entered = gate(), release = gate();
+  let nextKind: "observation" | "reflection" | undefined, armed = true, fail = true;
+  f.binding.publishInstalledObserver = async () => { f.order.push("observer"); nextKind = "observation"; return { status: "no_work", reason: "drained" }; };
+  f.binding.verifyInstalledExtraction = async () => {
+    if (armed && nextKind === kind) { armed = false; entered.release(); await release.promise; }
+    return "live_only";
+  };
+  f.binding.publishInstalledMaintenance = async (_s, current) => {
+    f.order.push(current); nextKind = "reflection";
+    if (fail && current === kind) {
+      fail = false;
+      if (failure === "throw") throw Error("synthetic lost reply after route await");
+      return { status: "unconfirmed" };
+    }
+    return skipped;
+  };
+  try {
+    const driver = createInstalledMemoryDriver(), running = driver(f.context());
+    await entered.promise;
+    assert.deepEqual(f.order, ["reflector", "observer", ...(kind === "reflection" ? ["observation"] : [])]);
+    if (newerWake) assert.deepEqual(f.wake().dispatches, [], "the exact attempt still owns the slot");
+    release.release();
+    const result = await running; assert.equal(result, "failed", "uncertainty still stops this pass, not yield");
+    assert.deepEqual(f.order, ["reflector", "observer", "observation", ...(kind === "reflection" ? ["reflection"] : [])]);
+    const done = f.finish(result); assert.equal(done.pendingCount, 1);
+    assert.equal(done.dispatches.length, newerWake ? 1 : 0);
+    if (newerWake) {
+      const next = done.dispatches[0]; assert.notEqual(next.attempt, f.dispatch.attempt); assert.notEqual(next.wake, f.dispatch.wake);
+      assert.equal(await driver(f.context(next)), "caught_up");
+      const settled = f.finish("caught_up", next); assert.equal(settled.pendingCount, 0); assert.deepEqual(settled.dispatches, []);
+    }
+  } finally { release.release(); f.owner.close(); }
 });
 
 for (const status of ["refused", "failed"] as const) test(`known ${status} maintenance preserves independent-kind handling without self-retry`, async () => {

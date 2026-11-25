@@ -25,7 +25,10 @@ export function createMemoryDriver(options: {
       if (extracted === "failed") return "failed";
       let refused = false;
       for (const kind of ["observation", "reflection"] as const) {
-        refresh();
+        if (context.signal.aborted) throw new Error("OM_MEMORY_DRIVER_CANCELLED");
+        // Maintenance does not read new source input. Leave its wake unobserved
+        // so an uncertain exit cannot park input that extraction never read.
+        context.check();
         const result = await maintenance({ access: context.binding, scope: context.dispatch.scope, kind, signal: context.signal });
         if (result.status === "unconfirmed") return "failed";
         refused ||= result.status === "refused";

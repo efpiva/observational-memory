@@ -32,7 +32,9 @@ export interface ServiceDriveContext {
   readonly access: SessionScopeAccess;
   readonly binding: SessionAccess;
   readonly signal: AbortSignal;
-  /** Call immediately before each finite prepare/read boundary. Not publication proof. */
+  /** Check attachment/abort/exact-attempt ownership without observing a new wake. */
+  check(): void;
+  /** Observe the input frontier immediately before a finite source read. Not publication proof. */
   refresh(): WorkDispatch;
 }
 export interface ServiceOptions extends SessionAccessOptions {
@@ -208,13 +210,16 @@ export class MemoryService {
       if (!scopes.some(scope => sameScope(scope, s))) return;
       if (this.stopped || task.controller.signal.aborted || result.binding.signal.aborted) return;
       const access = result.binding.forScope(s);
-      const refresh = (): WorkDispatch => {
+      const check = (): void => {
         if (this.stopped || task.controller.signal.aborted || result.binding.signal.aborted || this.attempts.get(task.dispatch.attempt) !== task) return refused();
+      };
+      const refresh = (): WorkDispatch => {
+        check();
         const refreshed = this.observe(this.owner!.refresh(task.dispatch.attempt));
         if (refreshed.status !== "ok" || refreshed.dispatch.attempt !== task.dispatch.attempt || !sameScope(refreshed.dispatch.scope, s)) { this.hold(); return refused(); }
         return refreshed.dispatch;
       };
-      const returned = await this.options.drive(Object.freeze({ dispatch: task.dispatch, access, binding: result.binding, signal: result.binding.signal, refresh }));
+      const returned = await this.options.drive(Object.freeze({ dispatch: task.dispatch, access, binding: result.binding, signal: result.binding.signal, check, refresh }));
       if (!["caught_up", "yield", "failed"].includes(returned)) { this.hold(); return; }
       if (!result.binding.signal.aborted) outcome = returned;
     } catch { if (!this.stopped && !task.controller.signal.aborted) this.diagnostic("OM_SERVICE_DRIVE_FAILED"); }

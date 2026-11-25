@@ -283,6 +283,24 @@ test("actual owner defaults to four with a fifth pending, and configured six is 
   }
 });
 
+test("liveness checks preserve a new wake without refreshing and reject closed attempts", async () => {
+  const f = await captureFixture(); await save(f); const h = harness(f);
+  try {
+    h.service.start(); h.service.wake(activation()); await h.drives.until(items => items.length === 1);
+    const first = h.drives.items[0]; first.context.check();
+    h.service.wake(activation()); await h.wakes.until(items => items.length === 2);
+    first.context.check();
+    first.done("failed"); await h.drives.until(items => items.length === 2);
+    const second = h.drives.items[1];
+    assert.notEqual(second.context.dispatch.attempt, first.context.dispatch.attempt);
+    assert.notEqual(second.context.dispatch.wake, first.context.dispatch.wake);
+    assert.throws(first.context.check); second.context.check();
+    const invalidating = h.service.invalidate(activation());
+    assert.throws(second.context.check);
+    second.done("failed"); await invalidating;
+  } finally { for (const drive of h.drives.items) drive.done("failed"); await h.service.dispose(); await f.clean(); }
+});
+
 test("repeated arrivals coalesce, refresh retains cleanup wake, stale finish cannot remove next attempt", async () => {
   const f = await captureFixture(); await save(f); const h = harness(f);
   try {
