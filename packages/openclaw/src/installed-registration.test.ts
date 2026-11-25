@@ -18,15 +18,24 @@ function ok<T>(reply: RuntimeResult<T>): T {
   return reply.result;
 }
 const activation = { agentId: "main", sessionKey: "agent:main:main", sessionId: "old" };
+function assertAdditiveContext(result: { messages: readonly unknown[]; estimatedTokens: number; systemPromptAddition?: string }, raw: readonly unknown[]) {
+  const messages = JSON.parse(JSON.stringify(result.messages));
+  assert.equal(messages.length, raw.length + 1, "one additive carrier, no raw removal");
+  assert.deepEqual(messages.slice(1), raw, "all raw/current messages retain their content and order");
+  const carrier = messages[0].content[0].text as string;
+  assert.ok(carrier.startsWith("<om-context-v2>")); assert.ok(carrier.endsWith("</om-context-v2>"));
+  assert.equal(result.estimatedTokens, projectionAssemblyEstimate(result.messages, result.systemPromptAddition));
+  return carrier;
+}
 
 // Public entrypoint, real addon/store and registered service/worker composition.
 // Only the public host/SDK and model transport are synthetic.
-for (const conversationAccess of [false, true]) test(`installed public registration: ${conversationAccess ? "restart after Observer, ordered stages, pressure and proven replacement" : "model policy denial preserves captured input"}`, async () => {
+for (const conversationAccess of [false, true]) test(`installed public registration: ${conversationAccess ? "restart after Observer, ordered stages, pressure and proven replacement" : "model policy denial preserves captured input"}`, async t => {
   const f = await captureFixture({ enabled: true }), native = loadNativeBinding(addonPath), store = native.runtimeStore;
   const warnings: string[] = [], stages: string[] = [], orientations: number[] = [], pressureKinds: string[] = [];
   let historyReads = 0, legacyWrites = 0, observerWrites = 0, reflectorWrites = 0, comparisons = 0, coordinators = 0, legacyProjectionReads = 0;
   let registering = false, refuseOwnerRead = false, refuseExposureCheckpoint = false, refuseSelectionRead = false;
-  let interruptReflector = conversationAccess, refuseCorrespondence = false, retainedNativePrefix = false, reflectorHeld = false;
+  let interruptReflector = conversationAccess, refuseCorrespondence = false, invalidCorrespondence = false, retainedNativePrefix = false, reflectorHeld = false;
   const reflectorEntered = gate(), reflectorRelease = gate();
   let holdRendering: { entered: ReturnType<typeof gate>; release: ReturnType<typeof gate> } | undefined;
   let afterRendering: (() => void) | undefined;
@@ -145,6 +154,7 @@ for (const conversationAccess of [false, true]) test(`installed public registrat
             SessionTranscriptReadFenceError: class extends Error {},
             async readSessionTranscriptVisibleMessageDelta(r) {
               assert.equal(r.sessionId, activation.sessionId); assert.equal(r.storePath, f.legacyStore);
+              if (invalidCorrespondence) return { kind: "invalid" };
               if (refuseCorrespondence) return { kind: "missing" };
               const accepted = visibleTurns.flatMap(t => t.messages.map((message, i) => ({
                 entryId: i === 0 ? t.admission.entryId : t.terminal.entryId,
@@ -195,8 +205,13 @@ for (const conversationAccess of [false, true]) test(`installed public registrat
       assert.equal(reflectorHeld, true, JSON.stringify({ stages, warnings, observerWrites, reflectorWrites, transportErrors }));
       assert.equal(observerWrites, 1); assert.equal(reflectorWrites, 0); assert.equal(historyReads, 1);
       assert.deepEqual(stages, ["observer"], "historical Observer is durable before interrupted handoff");
-      const rawContext = { ...first, tokenBudget: 100000 };
-      assert.equal((await engine.assemble(rawContext)).messages, first.messages, "history-only progress cannot remove unexamined activation");
+      await t.test("historical owner memory is additive before any accepted checkpoint", async () => {
+        const rawContext = { ...first, messages: [...events.map(e => e.message), { role: "user", content: "current before live examination" }], tokenBudget: 100000 };
+        const snapshot = structuredClone(rawContext.messages);
+        const result = await engine.assemble(rawContext);
+        assert.ok(assertAdditiveContext(result, snapshot).includes("Synthetic registered observer evidence"));
+        assert.deepEqual(rawContext.messages, snapshot, "history-only assembly does not mutate caller input");
+      });
       const interrupted = await createSessionAccess(activation, { host: f.host, config, environment: target,
         loadSdk: async () => f.sdk, loadStore: async () => store });
       if (interrupted.status !== "attached") assert.fail();
@@ -277,10 +292,12 @@ for (const conversationAccess of [false, true]) test(`installed public registrat
       ], tokenBudget: 100000 };
       const snapshot = structuredClone(params.messages), result = await engine.assemble(params);
       if (conversationAccess) {
-        assert.equal(result.messages.length, 4, "positive replacement removes only the two independently proven accepted turns");
-        assert.deepEqual(JSON.parse(JSON.stringify(result.messages.filter((m: any) => !JSON.stringify(m).includes("<om-context-v2>")))), [snapshot[0], ...snapshot.slice(-2)], "unmatched leading, pending call and current input retain order and content");
-        assert.deepEqual(params.messages, snapshot, "caller input is not mutated");
-        assert.equal(result.systemPromptAddition, "native workspace guidance");
+        await t.test("positive replacement removes only independently proven accepted turns", () => {
+          assert.equal(result.messages.length, 4, "positive replacement removes only the two independently proven accepted turns");
+          assert.deepEqual(JSON.parse(JSON.stringify(result.messages.filter((m: any) => !JSON.stringify(m).includes("<om-context-v2>")))), [snapshot[0], ...snapshot.slice(-2)], "unmatched leading, pending call and current input retain order and content");
+          assert.deepEqual(params.messages, snapshot, "caller input is not mutated");
+          assert.equal(result.systemPromptAddition, "native workspace guidance");
+        });
         const carrier = result.messages[1].content[0].text;
         assert.ok(carrier.startsWith("<om-context-v2>")); assert.ok(carrier.endsWith("</om-context-v2>"));
         assert.ok(carrier.includes("Synthetic registered observer evidence")); assert.ok(carrier.includes("Synthetic registered reflector evidence"));
@@ -302,16 +319,45 @@ for (const conversationAccess of [false, true]) test(`installed public registrat
           }
         } finally { await secondEngine.dispose(); }
         const again = await engine.assemble(params); assert.equal(again.messages.length, result.messages.length);
-        refuseCorrespondence = true;
-        assert.equal((await engine.assemble(params)).messages, params.messages, "missing fresh transcript proof is raw fallback, not positive replacement");
-        refuseCorrespondence = false;
-        retainedNativePrefix = true;
-        assert.equal((await engine.assemble(params)).messages, params.messages, "uncaptured native prefix is unsupported correspondence: raw fallback, not positive replacement");
-        retainedNativePrefix = false;
+        await t.test("missing replacement proof still permits authorized additive context", async () => {
+          refuseCorrespondence = true;
+          try { assert.equal(assertAdditiveContext(await engine.assemble(params), snapshot), carrier); }
+          finally { refuseCorrespondence = false; }
+        });
+        await t.test("ordinary retained-history prefix is additive, not positive replacement", async () => {
+          retainedNativePrefix = true;
+          try {
+            const rawParams = { ...params, messages: [...events.slice(0, 2).map(e => e.message), ...params.messages] };
+            const rawSnapshot = structuredClone(rawParams.messages), additive = await engine.assemble(rawParams);
+            assert.equal(assertAdditiveContext(additive, rawSnapshot), carrier);
+            assert.deepEqual(rawParams.messages, rawSnapshot, "additive assembly does not mutate caller input");
+            const repeated = await engine.assemble({ ...rawParams, messages: structuredClone(additive.messages) });
+            assert.equal(JSON.stringify(repeated.messages), JSON.stringify(additive.messages), "additive reassembly adds no second carrier");
+            for (const tokenBudget of [undefined, 0, additive.estimatedTokens - 1]) {
+              assert.equal((await engine.assemble({ ...rawParams, tokenBudget })).messages, rawParams.messages, "additive context must fit the complete actual budget");
+            }
+            const orphaned = { ...rawParams, messages: [...rawParams.messages, { role: "toolResult", toolCallId: "orphan", toolName: "missing", content: "unmatched result" }] };
+            assert.equal((await engine.assemble(orphaned)).messages, orphaned.messages, "additive context cannot bypass invalid tool continuation");
+            invalidCorrespondence = true;
+            assert.equal((await engine.assemble(rawParams)).messages, rawParams.messages, "invalid source state is not known absence of replacement proof");
+            invalidCorrespondence = false;
+            refuseOwnerRead = true;
+            assert.equal((await engine.assemble(rawParams)).messages, rawParams.messages, "additive context cannot bypass a protected read failure");
+            refuseOwnerRead = false;
+            afterRendering = () => { refuseExposureCheckpoint = true; };
+            assert.equal((await engine.assemble(rawParams)).messages, rawParams.messages, "additive context still requires current exposure authority");
+          } finally { retainedNativePrefix = false; invalidCorrespondence = false; refuseOwnerRead = false; afterRendering = undefined; refuseExposureCheckpoint = false; }
+        });
+        await t.test("absent assembly prefix remains additive despite valid source correspondence", async () => {
+          const unrelated = { ...params, messages: [snapshot[0], ...snapshot.slice(-2)] };
+          assert.equal(assertAdditiveContext(await engine.assemble(unrelated), unrelated.messages), carrier);
+        });
         const ambiguous = { ...params, messages: [...params.messages, first.messages[0]] };
         assert.equal((await engine.assemble(ambiguous)).messages, ambiguous.messages, "duplicate/current values confer no removal authority");
         const noCurrent = { ...params, messages: visibleTurns.flatMap(t => t.messages) };
-        assert.equal((await engine.assemble(noCurrent)).messages, noCurrent.messages, "last callback message is always retained as current input");
+        await t.test("a mapped current last input is retained with additive context", async () => {
+          assert.equal(assertAdditiveContext(await engine.assemble(noCurrent), noCurrent.messages), carrier);
+        });
         assert.equal(ok(await store.readSelectedProjection(scoped)).selected, null, "positive assembly persists no recomputable selection");
         assert.equal(legacyProjectionReads, 0);
         for (const tokenBudget of [undefined, 0, NaN, 1.5, result.estimatedTokens - 1]) {

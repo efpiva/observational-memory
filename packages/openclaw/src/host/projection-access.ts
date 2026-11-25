@@ -18,8 +18,9 @@ import type { PreparedProjectionSource, ProjectionSourcePreparation } from "./pr
 
 export interface PreparedOwnerContext {
   readonly identity: CapturedOwnerMemoryIdentity;
-  /** Fresh source correspondence, bounded by the committed accepted checkpoint. */
-  readonly correspondence: ProjectionCorrespondence;
+  /** Optional removal proof, bounded by the committed accepted checkpoint.
+   * Absence does not withhold independently authorized additive owner context. */
+  readonly correspondence?: ProjectionCorrespondence;
   /** Inert assembly only. No persisted replacement selection. */
   expose<T>(consumer: (text: string) => T): Promise<T>;
 }
@@ -85,18 +86,22 @@ export function createProjectionScopeAccess(hooks: {
   const ownerContext = hooks.prepareOwnerContext ? {
     prepareOwnerContext: () => hooks.supervise(async (): Promise<PreparedOwnerContext | undefined> => {
       const prepared = await hooks.prepareOwnerContext!(); hooks.live();
-      if (!prepared || prepared.checkpoint.current === prepared.checkpoint.start) return undefined;
+      if (!prepared) return undefined;
       const check = async () => { await hooks.checkWindow(prepared.checkpoint.start); await prepared.renew(); hooks.live(); };
-      const source = await hooks.prepareSource(prepared, { checkpoint: prepared.checkpoint }, undefined, check);
-      hooks.live();
-      if (source.status !== "prepared") return undefined;
-      return Object.freeze({ identity: prepared.identity, correspondence: source.bundle.correspondence, expose: <T>(consumer: (text: string) => T) => hooks.supervise(async () => {
-        await prepared.renew(); hooks.live();
-        const result = await hooks.expose(prepared.manifest, prepared.digest, prepared.renew, () => {
-          hooks.live(); return consumer(prepared.text);
-        });
-        await prepared.renew(); hooks.live(); return result;
-      }) });
+      // Empty accepted coverage or known source incompatibility means no removal
+      // proof, not no owner context. Invalid/denied reads still throw and fail raw.
+      const source = prepared.checkpoint.current === prepared.checkpoint.start ? undefined
+        : await hooks.prepareSource(prepared, { checkpoint: prepared.checkpoint }, undefined, check);
+      await check(); hooks.live();
+      return Object.freeze({ identity: prepared.identity,
+        ...(source?.status === "prepared" ? { correspondence: source.bundle.correspondence } : {}),
+        expose: <T>(consumer: (text: string) => T) => hooks.supervise(async () => {
+          await check(); hooks.live();
+          const result = await hooks.expose(prepared.manifest, prepared.digest, check, () => {
+            hooks.live(); return consumer(prepared.text);
+          });
+          await check(); hooks.live(); return result;
+        }) });
     }),
   } : {};
   // Object identity belongs to this one scope invocation, not to the stored archive.

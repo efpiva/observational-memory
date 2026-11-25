@@ -29,27 +29,43 @@ outcome handling, not semantic consolidation or a token reduction.
 
 The foreground path reads the existing accepted checkpoint before collecting a
 complete protected owner cut. It reuses the existing authorized native transcript
-reader, capture correspondence, continuation checks and exposure guard. Assembly
-removes only uniquely mapped, independently examined accepted positions. The
-current last input and unmatched input remain raw and ordered. The carrier equals
-the complete canonical owner rendering, not bounded worker orientation. No
-selection, journal, store, migration, lease or application lock was added.
-Compaction still delegates the original request to the native host.
+reader, capture correspondence, continuation checks and exposure guard. Positive
+correspondence is optional authority for **removal**, not a prerequisite for
+additive access. The observable outcomes are distinct:
 
-Positive replacement is asserted separately from raw fallback. Missing budget,
-missing transcript proof, ambiguous/current values, unsupported content, protected
-read failures, stale sessions and disposal cannot be counted as positive
-replacement. Repeated assembly recomputes from durable input and fresh authorized
-reads; retained-history **intake** is not repeated.
+- **Positive replacement:** uniquely mapped, independently examined accepted
+  positions are replaced by one carrier. Unmatched messages stay raw and ordered.
+  The current last input is never removed.
+- **Additive context:** when no eligible accepted prefix exists, one authorized
+  carrier is prepended and **all** raw/current messages remain unchanged and
+  ordered. This includes historical owner memory before any live accepted
+  checkpoint, known missing transcript proof, an absent assembly prefix, and a
+  prefix whose replacement would remove the current last input.
+- **Raw fallback:** invalid or ambiguous state, unsupported content, unknown or
+  insufficient budget, failed protected reads/exposure, stale sessions and
+  disposal grant no additive or removal bypass.
+
+Commit `b488b06` accidentally removed the additive branch present in `6b5fdd9`.
+The localized repair restores `additiveProjectionMessageSnapshot`, makes fresh
+correspondence optional, and keeps complete owner-cut, continuation, actual
+callback-budget, policy and liveness checks. Attachments to the same owner cut
+produce one carrier; different cuts or conflicting positive proofs remain
+ambiguous. A positive proof stays paired with its own attachment's exposure guard.
+The carrier equals the complete canonical owner rendering, not bounded worker
+orientation. No matcher, selection, schema, journal, store, migration, lease or
+application lock was added. Compaction still delegates the original request to
+the native host.
 
 The positive synthetic visible transcript is the complete accepted native prefix.
-The retained preactivation events come from the separate history-intake facade.
-A visible native transcript with leading uncaptured retained entries is explicitly
-tested as raw fallback: the existing complete-prefix reconciler cannot prove its
-accepted correspondence. Positive replacement for that shape is **not qualified**.
-The smallest follow-up, if required, is bounded fresh correspondence that locates
-accepted captures after those unmatched entries while retaining the unmatched
-entries, not a saved selection or additional persistence.
+The ordinary real-history shape, with uncaptured retained entries before the first
+capture, is tested separately as additive context with every raw/current message
+preserved. The existing complete-prefix reconciler still cannot authorize removal
+for that shape. This repair neither broadens removal nor qualifies positive
+replacement for it.
+
+Repeated assembly recomputes from durable input and fresh authorized reads;
+retained-history **intake** is not repeated. Both positive and additive reassembly
+preserve an existing carrier without inserting a second one.
 
 Worker model-visible synthetic prompts are checked for historical-first ordering,
 no historical redispatch, ordered live input and accumulated orientation. The
@@ -68,14 +84,20 @@ node --conditions=development --input-type=module -e \
   "import {loadNativeBinding} from '@efpiva/observational-memory/bridge'; console.log(loadNativeBinding(process.cwd()+'/../../.native/om-node.node').getBindingInfo())"
 cd ../..
 node --conditions=development --test \
-  --test-name-pattern='installed public registration|live-only default|backfill opt-in|disabled nested|disabled and unsupported|opt-in common memory never hydrates' \
-  packages/openclaw/src/installed-registration.test.ts packages/openclaw/src/index.test.ts \
-  packages/openclaw/src/host/projection-access.test.ts
+  --test-name-pattern='installed public registration|opt-in common memory never hydrates|assembly refuses ambiguous mapping|complete catalog scanning|true public fence' \
+  packages/openclaw/src/installed-registration.test.ts \
+  packages/openclaw/src/host/projection-access.test.ts \
+  packages/openclaw/src/projection-engine.test.ts
 (cd packages/openclaw && ./node_modules/.bin/tsc --noEmit)
 ```
 
-Result: 7 selected tests passed; the OpenClaw package typecheck and
-`git diff --check` passed. No full-suite or package-build result is claimed.
+The additive regressions were run before implementation: all five new additive
+cases failed because the carrier was absent, while the existing policy-denial
+case and positive replacement assertions passed. After repair, the focused
+command above passed all 12 tests, including legacy-selection refusal,
+ambiguous-catalog/mapping and public-fence checks. The OpenClaw package typecheck
+and `git diff --check` also passed. No full-suite or package-build result is
+claimed.
 
 No network, credential resolution, real model, host install, public release or
 Beacon mutation is part of these checks.

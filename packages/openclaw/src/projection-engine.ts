@@ -8,7 +8,7 @@ import type { SessionAccess, SessionAccessOptions, SessionActivation, ProtectedP
 import type { PreparedOwnerContext, ProjectionScopeAccess, SelectedProjectionPreparation, PreparedSelectedProjection } from "./host/projection-access.ts";
 import type { PreparedProjectionSource, ProjectionSdk } from "./host/projection-native-source.ts";
 import { ProjectionJsonBudget, mapProjectionAssembly } from "./host/projection-source.ts";
-import { assertProjectionContinuation, projectionAssemblyEstimate, projectionCarrier, projectionContent, projectionMessageSnapshot, recentProjectionTurnCount } from "./host/projection-content.ts";
+import { additiveProjectionMessageSnapshot, assertProjectionContinuation, projectionAssemblyEstimate, projectionCarrier, projectionContent, projectionMessageSnapshot, recentProjectionTurnCount } from "./host/projection-content.ts";
 import { createSourceEnvironment } from "./host/source-environment.ts";
 
 export interface MemoryPromptContext { readonly availableTools: unknown; readonly citationsMode: unknown; readonly agentSessionKey: string }
@@ -237,22 +237,28 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
             if (!scope.prepareOwnerContext) return undefined;
             const prepared = await scope.prepareOwnerContext(); current();
             if (!prepared) continue;
-            // Multiple source generations may attach the same common owner. A
-            // different owner/window/cut or source proof is ambiguous, not a
-            // second carrier or permission to borrow another scope's coverage.
-            if (owner && (!same(owner.identity, prepared.identity) || !same(owner.correspondence, prepared.correspondence))) return unavailable();
-            owner ??= prepared;
+            // Multiple source generations may attach the same common owner.
+            // Different owner cuts or conflicting positive proofs are ambiguous.
+            // A proofless attachment adds no removal authority: when available,
+            // retain the proof-bearing attachment AND its own exposure guard.
+            if (owner && (!same(owner.identity, prepared.identity)
+              || (owner.correspondence && prepared.correspondence && !same(owner.correspondence, prepared.correspondence)))) return unavailable();
+            if (!owner || prepared.correspondence) owner = prepared;
           }
           if (!owner) return undefined;
-          const mapped = mapProjectionAssembly({ correspondence: owner.correspondence, assembly: frozen });
-          // No proof, no removal. The last callback message is always retained
-          // as current input, even if its value also occurs in captured history.
-          if (mapped.status !== "ok" || mapped.value.selectedIndices.includes(frozen.length - 1)) return undefined;
-          assertProjectionContinuation(frozen, mapped.value.selectedIndices);
+          const mapped = owner.correspondence ? mapProjectionAssembly({ correspondence: owner.correspondence, assembly: frozen }) : undefined;
+          // Positive correspondence authorizes removal only. Known absence of an
+          // eligible prefix keeps ALL raw input alongside the authorized carrier.
+          // Ambiguous/invalid mapping remains a refusal, never an additive bypass.
+          if (mapped?.status === "refused" && mapped.code !== "SOURCE_MISMATCH") return unavailable();
+          // The last callback message is always current input, even if captured.
+          const indices = mapped?.status === "ok" && !mapped.value.selectedIndices.includes(frozen.length - 1)
+            ? mapped.value.selectedIndices : undefined;
+          assertProjectionContinuation(frozen, indices ?? []);
           phase = "EXPOSURE";
           const result = await owner.expose(text => {
             current();
-            const messages = projectionMessageSnapshot(frozen!, mapped.value.selectedIndices, text);
+            const messages = indices ? projectionMessageSnapshot(frozen!, indices, text) : additiveProjectionMessageSnapshot(frozen!, text);
             if (projectionAssemblyEstimate(messages, addition) > (tokenBudget as number)) return unavailable();
             return { messages };
           });

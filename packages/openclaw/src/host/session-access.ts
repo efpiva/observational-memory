@@ -711,6 +711,7 @@ export async function createSessionAccess(activation: SessionActivation, options
           async prepareOwnerContext() {
             // Capture coverage before the owner cut. A later Observer may add
             // memory, but cannot make this earlier source boundary overclaim it.
+            // Coverage is optional removal authority, not additive-access eligibility.
             const covered = await checkpoint(scope);
             const prepared = await prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
               live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
