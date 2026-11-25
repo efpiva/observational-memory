@@ -6,7 +6,12 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { loadNativeBinding } from "./bridge.ts";
 import { prepareInstalledMaintenanceCandidate } from "./recording-bridge.ts";
-import { captureInstalledMaintenance } from "./owner-maintenance-candidate.ts";
+import { captureInstalledMaintenance, validateInstalledMaintenance } from "./owner-maintenance-candidate.ts";
+import { captureOwnerFullReads, registeredOwnerInventory } from "./owner-maintenance-recording-wire.ts";
+import { finalizeOwnerMaintenanceProposal } from "./owner-maintenance-finalization.ts";
+import type { OwnerMaintenanceFinalizationInput } from "./owner-maintenance-finalization.ts";
+import { ownerSnapshotDigest } from "./owner-memory-wire.ts";
+import type { NativeBinding } from "./bridge.ts";
 import type { InstalledMaintenanceCandidateRequest, InstalledMaintenanceCandidateResult } from "./owner-maintenance-candidate.ts";
 import { ownerComparisonFixture } from "./owner-maintenance-test-fixture.ts";
 import { coreOwnerHeader } from "./installed-stage-wire.ts";
@@ -40,6 +45,166 @@ function inactive(kind:"observation"|"reflection"="observation") {
   if(kind==="reflection"){b.header.kind=kind;b.header.lineage=[{kind:"memory",id:"parent",recordKind:"observation",createdRevision:"1",appendOrdinal:"0"}];b.record.derivation={kind:"reflection",observationIds:["parent"]};p.origin="reflector";seal(p,b);}
   return {body:b,membership:{record:p,state:"removed" as const,event:{batchId:"removal",revision:unsafe,ordinal:"0",action:{action:"remove" as const,reason:"low_value" as const,rationale:"prior",replacements:[]}}}};
 }
+
+async function finalizationFixture(kind: "observation" | "reflection" = "observation", restore = false) {
+  const request = structuredClone(input(kind)) as any;
+  for (let i = 0; i < 3; i++) {
+    const b = request.bodies[i]; b.record.text = `${b.header.id} long before memory `.repeat(100);
+    b.record.metadata.sourceTime = kind === "reflection" && i === 0 ? { kind: "unknown" } : { kind: "unix_millis", value: unsafe };
+    b.record.metadata.eventTime = kind === "reflection" ? { kind: "unix_millis", value: "-9223372036854775808" } : { kind: "unknown" };
+    seal(request.snapshot.active[i], b);
+  }
+  const c = candidate(await native.prepareInstalledMaintenanceCandidate(request)), { recorder, ...data } = c;
+  const captured = validateInstalledMaintenance(JSON.stringify(data), captureInstalledMaintenance(request)).captured;
+  const reads = request.bodies.map((body: any, i: number) => ({ body, membership: { record: request.snapshot.active[i], state: "active" as const, event: null } }));
+  // Synthetic trusted caller marks this real registration as delivered. A
+  // protected re-read below, without the compact inventory, must not suffice.
+  const extra = restore ? inactive(kind) : reads[2];
+  assert.equal((await recorder.registerFullReads([extra])).status, "ok");
+  captured.references = registeredOwnerInventory(captured, captureOwnerFullReads([extra], captured).references);
+  const model = restore ? { outcome: "complete", additions: [], changes: [
+    { recordId: "history", action: { action: "remove", reason: "low_value", rationale: "synthetic shrink", replacements: [] } },
+    { recordId: "synthetic-4", action: { action: "restore", rationale: "whole inactive evidence" } }] } : {
+    outcome: "complete", additions: [{ localKey: "live", text: "short consolidated memory", importance: "high", proposedClassification: { state: "uncertain", catalogId: null, labelIds: [], basis: null, explanation: "synthetic proposal" }, parentIds: ["live", "history"] }],
+    changes: [
+      { recordId: "history", action: { action: "remove", reason: "superseded", rationale: "preserved", replacements: [{ kind: "addition", localKey: "live" }, { kind: "existing", id: "live" }] } },
+      { recordId: "live", action: { action: "remove", reason: "superseded", rationale: "preserved", replacements: [{ kind: "addition", localKey: "live" }] } }] };
+  assert.equal((await recorder.submit(JSON.stringify(model))).status, "complete");
+  const draft = await recorder.finish("clean"); if (draft.status !== "draft") assert.fail(JSON.stringify(draft));
+  const attempt = { ...ownerComparisonFixture().proposal.attempt, owner: request.snapshot.owner, window: request.snapshot.window, kind,
+    cut: request.snapshot.cut, viewVersion: request.snapshot.viewVersion, snapshotDigest: ownerSnapshotDigest(request.snapshot) };
+  const args: OwnerMaintenanceFinalizationInput = { request, candidate: data, draft, recorded: captured, fullReads: [...reads, ...(restore ? [extra] : [])], attempt,
+    batchId: "issued-batch", additionIds: restore ? [] : [{ localKey: "live", id: "issued-record" }], policyRevision: "approved-policy-v7",
+    admissions: draft.additions.map(a => ({ localKey: a.localKey, admission: { proposed: a.proposedClassification,
+      admitted: { kind: "classified", catalogId: "approved", labelIds: ["b", "a"], basis: "mixed", explanation: null } } })) };
+  return { args, c, extra };
+}
+
+test("owner finalization: real clean drafts for both kinds preserve exact IDs, used support, classifications and immediate parent times", async () => {
+  for (const kind of ["observation", "reflection"] as const) {
+    const { args } = await finalizationFixture(kind); let calls = 0, comparedInput: Parameters<NativeBinding["compareOwnerMaintenance"]>[0] | undefined;
+    const finalized = await finalizeOwnerMaintenanceProposal(args, { async compareOwnerMaintenance(value) {
+      calls++; comparedInput = value;
+      // All input materialization must precede this sole await/effect boundary.
+      (args.request.bodies[0].record as any).text = "caller mutation after capture";
+      return native.compareOwnerMaintenance(value);
+    } });
+    assert.equal(calls, 1); assert.ok(comparedInput); assert.equal(finalized.proposal, comparedInput.proposal);
+    assert.equal(finalized.expectedComparedDigest, finalized.comparison.proposalDigest); assert.equal(finalized.comparison.noWorse, true);
+    assert.equal(finalized.proposal.batchId, "issued-batch"); assert.equal(finalized.proposal.additions[0].id, "issued-record");
+    assert.deepEqual(finalized.proposal.changes[0].action.action === "remove" ? finalized.proposal.changes[0].action.replacements : [], ["issued-record", "live"]);
+    assert.deepEqual(finalized.proposal.fullyRead.map(m => m.record.header.id), ["live", "history"]);
+    assert.deepEqual(comparedInput.supportBodies.map(b => b.header.id), ["live", "history"], "registered-but-unused and opposite-kind/orientation reads are excluded");
+    assert.equal("nativeGeneration" in finalized.proposal.attempt.owner, false);
+    const added = finalized.proposal.additions[0], derivation = added.derivation;
+    assert.deepEqual(derivation.kind === "consolidated_observation" ? derivation.observationIds : derivation.kind === "consolidated_reflection" ? derivation.reflectionIds : [], ["live", "history"]);
+    assert.deepEqual(added.metadata.sourceTime, kind === "reflection" ? { kind: "unknown" } : { kind: "unix_millis", value: unsafe });
+    assert.deepEqual(added.metadata.eventTime, kind === "reflection" ? { kind: "unix_millis", value: "-9223372036854775808" } : { kind: "unknown" });
+    assert.deepEqual(added.metadata.proposedClassification, args.admissions[0].admission.proposed);
+    assert.deepEqual(added.metadata.admittedClassification, args.admissions[0].admission.admitted);
+    assert.equal(added.metadata.policyRevision, "approved-policy-v7"); assert.equal(added.metadata.explanation, null);
+    assert.ok(Object.isFrozen(finalized.proposal)); assert.ok(Object.isFrozen(added.metadata));
+  }
+});
+
+test("owner finalization: admissions and issued IDs correlate by local key, not incidental array position", async () => {
+  const { args } = await finalizationFixture(), c = candidate(await native.prepareInstalledMaintenanceCandidate(args.request)), { recorder, ...candidateData } = c;
+  const recorded = validateInstalledMaintenance(JSON.stringify(candidateData), captureInstalledMaintenance(args.request)).captured;
+  const model = JSON.parse(proposal()); model.additions.push({ ...model.additions[0], localKey: "other", text: "second short addition", parentIds: ["live", "history"],
+    proposedClassification: { state: "uncertain", catalogId: null, labelIds: [], basis: null, explanation: "second proposal" } });
+  model.changes.push({ recordId: "live", action: { action: "remove", reason: "superseded", rationale: "shorter", replacements: [{ kind: "addition", localKey: "other" }] } });
+  assert.equal((await recorder.submit(JSON.stringify(model))).status, "complete"); const draft = await recorder.finish("clean"); if (draft.status !== "draft") assert.fail();
+  const proposed = draft.additions[1].proposedClassification, approved = { kind: "classified" as const, catalogId: "approved", labelIds: ["kept"], basis: "mixed" as const, explanation: null };
+  const input: OwnerMaintenanceFinalizationInput = { ...args, candidate: candidateData, recorded, draft,
+    additionIds: [{ localKey: "other", id: "issued-z" }, { localKey: "history", id: "issued-a" }],
+    admissions: [{ localKey: "other", admission: { proposed, admitted: approved } }, { localKey: "history", admission: { proposed: nc, admitted: nc } }] };
+  const result = await finalizeOwnerMaintenanceProposal(input, native);
+  assert.deepEqual(result.proposal.additions.map(r => [r.id, r.metadata.admittedClassification]), [["issued-a", nc], ["issued-z", approved]]);
+  const swapped = structuredClone(input) as any; swapped.admissions[0].localKey = "history"; swapped.admissions[1].localKey = "other"; let calls = 0;
+  await assert.rejects(finalizeOwnerMaintenanceProposal(swapped, { async compareOwnerMaintenance() { calls++; throw Error("must not compare uncorrelated admissions"); } }), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+  assert.equal(calls, 0);
+});
+
+test("owner finalization: inactive actual registration restores only used evidence; valid clean empty remains an exact no-op", async () => {
+  for (const kind of ["observation", "reflection"] as const) {
+    const { args } = await finalizationFixture(kind, true);
+    const restored = await finalizeOwnerMaintenanceProposal(args, native);
+    assert.deepEqual(restored.proposal.fullyRead.map(m => [m.record.header.id, m.state]), [["history", "active"], ["synthetic-4", "removed"]]);
+    assert.equal(restored.proposal.changes[1].action.action, "restore"); assert.deepEqual(restored.proposal.additions, []);
+    const c = candidate(await native.prepareInstalledMaintenanceCandidate(args.request));
+    assert.equal((await c.recorder.submit(JSON.stringify({ outcome: "complete", additions: [], changes: [] }))).status, "complete");
+    const draft = await c.recorder.finish("clean");
+    const empty = await finalizeOwnerMaintenanceProposal({ ...args, draft, recorded: { ...args.recorded, references: c.recorderRequest.references }, fullReads: [], additionIds: [], admissions: [] }, native);
+    assert.deepEqual(empty.proposal.fullyRead, []); assert.deepEqual(empty.proposal.changes, []);
+    assert.deepEqual(empty.comparison.before, empty.comparison.hypotheticalAfter);
+  }
+});
+
+test("owner finalization: missing, re-read-only, orientation, stale/foreign references and uncorrelated issuance/admissions refuse before comparison", async () => {
+  const { args } = await finalizationFixture();
+  const invalid = [
+    (q: any) => { q.fullReads = q.fullReads.filter((r: any) => r.body.header.id !== "history"); },
+    (q: any) => { q.recorded.references = q.recorded.references.filter((r: any) => r.id !== "live"); },
+    (q: any) => { q.draft.additions[0].parents[0] = { ...q.draft.additions[0].parents[0], id: "synthetic-3" }; },
+    (q: any) => { q.draft.additions[0].parents[0].integrityDigest = "0".repeat(64); },
+    (q: any) => { q.fullReads[0].body.record.text = "body substitution"; },
+    (q: any) => { q.fullReads[0].body.header.owner.sessionId = "foreign"; },
+    (q: any) => { q.recorded.binding.identity.cut = "1"; },
+    (q: any) => { q.attempt.kind = "reflection"; },
+    (q: any) => { q.attempt.owner.sessionId = "foreign"; },
+    (q: any) => { q.attempt.cut = "1"; },
+    (q: any) => { q.request.targetTokens = "1"; },
+    (q: any) => { q.additionIds[0].id = "live"; },
+    (q: any) => { q.additionIds[0].id = "synthetic-2"; },
+    (q: any) => { q.additionIds.push(q.additionIds[0]); },
+    (q: any) => { q.admissions[0].localKey = "other"; },
+    (q: any) => { q.admissions[0].admission.proposed = { kind: "not_configured" }; },
+  ];
+  for (const change of invalid) {
+    const q = structuredClone(args); change(q); let calls = 0;
+    await assert.rejects(finalizeOwnerMaintenanceProposal(q, { async compareOwnerMaintenance() { calls++; throw Error("must not call"); } }), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+    assert.equal(calls, 0);
+  }
+  const inactive = await finalizationFixture("observation", true), stale = structuredClone(inactive.args) as any;
+  stale.fullReads.at(-1).membership.event.batchId = "stale-membership";
+  await assert.rejects(finalizeOwnerMaintenanceProposal(stale, native), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+  const unrecorded = structuredClone(inactive.args); unrecorded.recorded.references = unrecorded.candidate.recorderRequest.references;
+  await assert.rejects(finalizeOwnerMaintenanceProposal(unrecorded, native), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/, "a protected full re-read alone is not delivery evidence");
+});
+
+test("owner finalization: non-draft, worse, malformed, mismatched and non-fitting results never become finalized proposals", async () => {
+  const { args } = await finalizationFixture();
+  const c = candidate(await native.prepareInstalledMaintenanceCandidate(args.request)), nonDraft = await c.recorder.finish("clean");
+  await assert.rejects(finalizeOwnerMaintenanceProposal({ ...args, draft: nonDraft }, native), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+  const c2 = candidate(await native.prepareInstalledMaintenanceCandidate(args.request));
+  const rawModel = JSON.parse(proposal()); rawModel.changes = []; rawModel.additions[0].text = "larger".repeat(9000);
+  assert.equal((await c2.recorder.submit(JSON.stringify(rawModel))).status, "complete");
+  const worse = await c2.recorder.finish("clean"); let calls = 0;
+  await assert.rejects(finalizeOwnerMaintenanceProposal({ ...args, draft: worse, additionIds: [{ localKey: "history", id: "issued-worse" }], admissions: [{ localKey: "history", admission: { proposed: nc, admitted: nc } }] },
+    { async compareOwnerMaintenance(value) { calls++; const r = await native.compareOwnerMaintenance(value); assert.equal(r.status, "owner_compared"); if (r.status === "owner_compared") assert.equal(r.result.noWorse, false); return r; } }), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+  assert.equal(calls, 1);
+  for (const change of [(r: any) => { r.status = "compared"; }, (r: any) => { r.result.proposalDigest = "0".repeat(64); }, (r: any) => { r.result.targetTokens = "1"; }, (r: any) => { r.result.identity.cut = "1"; }]) {
+    let compared = 0;
+    await assert.rejects(finalizeOwnerMaintenanceProposal(args, { async compareOwnerMaintenance(value) { compared++; const r = structuredClone(await native.compareOwnerMaintenance(value)); change(r); return r; } }), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+    assert.equal(compared, 1);
+  }
+  await assert.rejects(finalizeOwnerMaintenanceProposal(args, { async compareOwnerMaintenance() { return { wireVersion: 1, status: "error", code: "CANNOT_FIT" }; } }), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+});
+
+test("owner finalization: a real large draft cannot bypass the complete comparison tuple bound", async () => {
+  const view = ownerComparisonFixture(false, 64, 65536), request = { ...input(), snapshot: view.snapshot, bodies: view.bodies, maxCandidates: 1, maxOrientationRecords: 0 };
+  const c = candidate(await native.prepareInstalledMaintenanceCandidate(request)), { recorder, ...candidateData } = c;
+  const recorded = validateInstalledMaintenance(JSON.stringify(candidateData), captureInstalledMaintenance(request)).captured;
+  const reads = view.bodies.map((body, i) => ({ body, membership: { record: view.snapshot.active[i], state: "active" as const, event: null } }));
+  assert.equal((await recorder.registerFullReads(reads)).status, "ok");
+  recorded.references = registeredOwnerInventory(recorded, captureOwnerFullReads(reads, recorded).references);
+  assert.equal((await recorder.submit(JSON.stringify({ outcome: "complete", additions: [], changes: reads.map(r => ({ recordId: r.body.header.id,
+    action: { action: "remove", reason: "low_value", rationale: "synthetic boundedness", replacements: [] } })) }))).status, "complete");
+  const draft = await recorder.finish("clean"); assert.equal(draft.status, "draft"); let comparisons = 0;
+  await assert.rejects(finalizeOwnerMaintenanceProposal({ request, candidate: candidateData, draft, recorded, fullReads: reads, attempt: view.proposal.attempt,
+    batchId: "large-issued-batch", additionIds: [], admissions: [], policyRevision: "synthetic" }, { async compareOwnerMaintenance() { comparisons++; throw Error("must not issue oversized comparison"); } }), /^Error: OM_OWNER_MAINTENANCE_FINALIZATION_REFUSED$/);
+  assert.equal(comparisons, 0);
+});
 
 test("installed maintenance: actual constructor-owned pair for both kinds preserves unsafe numbers and noncitable orientation",async()=>{
   assert.equal(native.getBindingInfo().apiVersion,35);

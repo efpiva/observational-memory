@@ -28,7 +28,8 @@ const coreBody = (b: BoundOwnerRecord) => ({ header:coreOwnerHeader(b.header),re
 export function ownerMaintenanceComparisonDigest(identity: CapturedOwnerMemoryIdentity, p: OwnerMaintenanceProposal): string {
   return createHash("sha256").update("om-owner-maintenance-comparison-proposal-v1\0").update(historicalCoreJson([coreOwnerMemoryIdentity(identity),coreOwnerProposal(p)])).digest("hex");
 }
-function capture(input: unknown) {
+/** Internal shared capture for finalized proposals; not a new bridge operation. */
+export function captureOwnerMaintenanceComparison(input: unknown) {
   const r = plainData(input,["snapshot","bodies","proposal","supportBodies","targetTokens"]), c = captureOwnerMemoryInput({ snapshot:r.snapshot,bodies:r.bodies },"owner_render",false), targetTokens = revision(r.targetTokens,true);
   // Exact tuple size includes both full inventories. Start before capturing support.
   const inputCore = { snapshot:coreOwnerSnapshot(c.snapshot),bodies:c.bodies.map(coreBody) };
@@ -57,11 +58,16 @@ function capture(input: unknown) {
   const order = comparisonInventories(c.snapshot.active,proposal,compareOwnerPosition,compareOwnerPresentation);
   const identity = ownerMemoryIdentity({ owner:c.snapshot.owner,window:c.snapshot.window,cut:c.snapshot.cut,viewVersion:c.snapshot.viewVersion,snapshotDigest:proposal.attempt.snapshotDigest },c.snapshot), proposalDigest = ownerMaintenanceComparisonDigest(identity,proposal);
   const json = JSON.stringify({ wireVersion:1,operation:"compare_owner_maintenance",snapshot:c.snapshot,bodies:c.bodies,proposal,supportBodies,targetTokens }); fit(Buffer.byteLength(json),WIRE);
-  return { identity,proposalDigest,proposal,targetTokens,order,json };
+  return { identity,proposalDigest,proposal,targetTokens,order,json,
+    input:Object.freeze({snapshot:c.snapshot,bodies:c.bodies,proposal,supportBodies,targetTokens}) };
 }
 export async function compareOwnerMaintenance(native: (json: string)=>unknown, input: OwnerMaintenanceComparisonInput): Promise<CompareOwnerMaintenanceResult> {
-  let c: ReturnType<typeof capture>; try { c = capture(input); } catch (e) { return failure(ownCode(e,"INVALID_REQUEST")); }
+  let c: ReturnType<typeof captureOwnerMaintenanceComparison>; try { c = captureOwnerMaintenanceComparison(input); } catch (e) { return failure(ownCode(e,"INVALID_REQUEST")); }
   let reply: unknown; try { reply = await native(c.json); } catch (e) { return failure(ownCode(e,"NATIVE_FAILURE")); }
+  return validateOwnerMaintenanceComparisonReply(reply,c);
+}
+/** The existing strict result codec, also used after a checked binding call. */
+export function validateOwnerMaintenanceComparisonReply(reply: unknown,c: ReturnType<typeof captureOwnerMaintenanceComparison>): CompareOwnerMaintenanceResult {
   try {
     const parsed = parseOwnerReply(text(reply,WIRE)), envelope = plainData(parsed,["wireVersion","status","result","code"],["result","code"]);
     if (envelope.wireVersion !== 1) invalid();
