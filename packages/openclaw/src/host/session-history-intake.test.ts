@@ -1597,6 +1597,43 @@ for (const history of [true, false]) test(`installed extraction callback ${histo
   } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
 
+test("installed extraction EXT-MODE-001: enabling backfill on examined live-only activation refuses before ready Reflector effects", async () => {
+  const x = await fixture(false, 2, true, true), runner = installedWorker(x);
+  let access: SessionAccess | undefined, pages = 0;
+  try {
+    const options = { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker };
+    const a = await x.attach(x.store, options); access = a.access;
+    assert.equal((await access.publishInstalledObserver!(a.scope)).status, "saved");
+    assert.equal((await access.prepareOwnerReflector!(a.scope)).status, "ready", "persist a live-only examination with an eligible reflection");
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    const observer = ok(await x.store.readInstalledObserverProgress(owned)), reflector = ok(await x.store.readOwnerReflectorProgress(owned));
+    assert.equal(observer.revision, "1"); assert.equal(reflector.revision, "0");
+    await access.dispose();
+    x.f.cfg.plugins.entries["observational-memory"].config.backfill.enabled = true;
+    const parsed = parseOmConfig(x.f.cfg.plugins.entries["observational-memory"].config); if (parsed.status !== "enabled") assert.fail();
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const b = await x.attach({ ...reopened,
+      async prepareOwnerReflector(r) { pages++; return reopened.prepareOwnerReflector(r); },
+      readBackfillImport: async () => assert.fail("no intake on unsupported transition"),
+      read: async () => assert.fail("no capture body on unsupported transition"),
+      prepareInstalledObserverBound: async () => assert.fail("no accepted body on unsupported transition"),
+      readHistoricalEntriesBound: async () => assert.fail("no history body on unsupported transition"),
+      readOwnerRecordBound: async () => assert.fail("no memory body on unsupported transition"),
+    }, { ...options, config: parsed.config }); access = b.access;
+    assert.deepEqual(b.scope, a.scope);
+    const before = await readFile(scoped.databasePath), calls = runner.calls.length;
+    await assert.rejects(access.verifyInstalledExtraction!(a.scope), /^Error: OM_INSTALLED_EXTRACTION_MODE_TRANSITION_UNSUPPORTED$/);
+    assert.equal(await extractionPass(access, a.scope), "failed");
+    assert.equal(pages, 0); assert.equal(runner.calls.length, calls);
+    assert.equal(x.state.loads, 0); assert.equal(x.state.reads, 0);
+    assert.deepEqual(ok(await reopened.readInstalledObserverProgress(owned)), observer);
+    assert.deepEqual(ok(await reopened.readOwnerReflectorProgress(owned)), reflector);
+    assert.equal(ok(await reopened.readBackfillBoundary(owned)), null);
+    assert.deepEqual(await readFile(scoped.databasePath), before);
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
 test("installed extraction callback: reopen resumes interrupted Reflector before admitting another Observer", async () => {
   const x = await fixture(true, 2, true, true), runner = installedWorker(x);
   let access: SessionAccess | undefined;

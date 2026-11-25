@@ -46,5 +46,8 @@ export async function verifySessionInstalledExtraction(input: {
   // select_installed_observer has already required an installed route; its
   // history mode requires a consistent saved boundary, even when fully drained.
   if (selected.status === "pending_history") return refuse();
+  // The positively established live-only activation cannot be reinterpreted as
+  // retrospective history when configuration changes, regardless of progress.
+  if (input.historyEnabled) throw Error("OM_INSTALLED_EXTRACTION_MODE_TRANSITION_UNSUPPORTED");
   return "live_only";
 }
