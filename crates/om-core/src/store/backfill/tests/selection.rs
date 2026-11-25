@@ -127,6 +127,108 @@ fn deny_bodies(c: &Connection) -> Arc<std::sync::atomic::AtomicUsize> {
 }
 
 #[test]
+fn stored_historical_header_size_is_utf8_metadata_under_payload_denial() {
+    let mut f = Fixture::new();
+    f.entries[0].raw_json = "{\"foo\":\"雪\"}".into();
+    assert_eq!(f.entries[0].raw_json.len(), 13);
+    let framed = f
+        .entries
+        .iter()
+        .map(|e| format!("{}\n", e.raw_json))
+        .collect::<String>();
+    f.descriptor.snapshot_digest = format!("{:x}", Sha256::digest(framed.as_bytes()));
+    f.descriptor.expected_encoded_bytes = framed.len() as u64;
+    f.prefix.prefix_encoded_bytes = framed.len() as u64;
+    f.diagnostics.retained_encoded_bytes = framed.len() as u64 + 64;
+    f.bind().unwrap();
+    f.historical
+        .append_historical_entries(&f.descriptor, 0, &f.entries)
+        .unwrap();
+    f.historical.seal_historical_import(&f.descriptor).unwrap();
+    let s = &f.historical;
+    // hidden=3 distinguishes STORED from VIRTUAL generated columns (hidden=2).
+    assert_eq!(s.connection.query_row("SELECT hidden FROM pragma_table_xinfo('historical_entries') WHERE name='raw_json_bytes'", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert!(s
+        .connection
+        .execute("UPDATE historical_entries SET raw_json_bytes=999", [])
+        .is_err());
+    let reads = deny_bodies(&s.connection);
+    let page = s
+        .read_historical_source_headers(&f.descriptor, 0, 16, 13)
+        .unwrap();
+    assert_eq!(page.next_ordinal, 1);
+    assert_eq!(page.headers.len(), 1);
+    assert_eq!(page.headers[0].encoded_bytes, 13); // excludes framing LF
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(matches!(
+        s.read_historical_entries_bound(&f.descriptor, &page.headers, 13),
+        Err(StoreError::Storage { .. })
+    ));
+    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(
+        s.read_historical_entries_bound(&f.descriptor, &page.headers, 13)
+            .unwrap()
+            .entries[0]
+            .raw_json,
+        f.entries[0].raw_json
+    );
+    let c = db(&f.dir);
+    // SQLite recomputes size on allowed corruption writes. Same-length body
+    // damage is not a header change, but actual-body integrity still refuses.
+    c.execute(
+        "UPDATE historical_entries SET raw_json=?1 WHERE ordinal=0",
+        ["x".repeat(13)],
+    )
+    .unwrap();
+    let reads = deny_bodies(&s.connection);
+    assert_eq!(
+        s.read_historical_source_headers(&f.descriptor, 0, 16, 13)
+            .unwrap(),
+        page
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(
+        s.read_historical_entries_bound(&f.descriptor, &page.headers, 13),
+        Err(StoreError::InvalidStoredData)
+    );
+    c.execute_batch("UPDATE historical_entries SET raw_json='{}' WHERE ordinal=0")
+        .unwrap();
+    let reads = deny_bodies(&s.connection);
+    assert_eq!(
+        s.read_historical_entries_bound(&f.descriptor, &page.headers, 13),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    // Keep the old nullable/type and range refusal semantics, without adding
+    // constraints that would prevent tests from seeding malformed originals.
+    for value in [
+        rusqlite::types::Value::Blob(vec![b'{', b'}']),
+        rusqlite::types::Value::Text("x".into()),
+        rusqlite::types::Value::Text("x".repeat(MAX_HISTORICAL_PAGE_BYTES + 1)),
+    ] {
+        c.execute(
+            "UPDATE historical_entries SET raw_json=?1 WHERE ordinal=0",
+            [value],
+        )
+        .unwrap();
+        let reads = deny_bodies(&s.connection);
+        assert_eq!(
+            s.read_historical_source_headers(&f.descriptor, 0, 16, MAX_HISTORICAL_PAGE_BYTES),
+            Err(StoreError::InvalidStoredData)
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        s.connection
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
+#[test]
 fn bind_partial_reopen_and_sealed_reopen_use_only_existing_intake_and_metadata() {
     let mut f = Fixture::new();
     f.assert_absent();

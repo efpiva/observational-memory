@@ -150,9 +150,9 @@ pub(super) fn input(
 }
 
 impl MemoryStore {
-    /// Select bounded capture metadata. This grants no body-read authority.
-    /// Existing history barriers are retained, including fragment receipt checks
-    /// that query historical raw_json type/length (never return its body).
+    /// Select bounded store metadata without reading source or memory payload
+    /// columns, including at historical fragment barriers. No body-read authority
+    /// is granted; bound preparation must reprove this selection.
     pub fn select_installed_observer(
         &self,
         expected: &MemoryOwnerBinding,

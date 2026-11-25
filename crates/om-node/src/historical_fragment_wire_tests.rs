@@ -32,7 +32,7 @@ fn fragment_wire_decimal_and_path_indices_stay_lossless_and_bounded() {
 fn fragment_metadata_adds_only_its_version_to_accepted_api_and_schema() {
     let b = crate::get_binding_info();
     assert_eq!(b.api_version, 30);
-    assert_eq!(b.store_schema_version, 20);
+    assert_eq!(b.store_schema_version, 21);
     assert_eq!(b.historical_fragment_wire_version, 1);
     assert_eq!(b.runtime_store_wire_version, 3);
     assert_eq!(b.admission_wire_version, 1);

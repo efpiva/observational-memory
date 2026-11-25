@@ -177,7 +177,7 @@ fn first_accepted_waits_for_intake_observer_fragments_and_common_reflector() {
     );
     assert_eq!(live(&f).read_checkpoint().unwrap().current, 0);
 
-    let (mut f, fragment) = fragment_fixture();
+    let (mut f, mut fragment) = fragment_fixture();
     f.historical
         .commit_installed_historical_observer_fragment(
             &f.expected,
@@ -186,22 +186,79 @@ fn first_accepted_waits_for_intake_observer_fragments_and_common_reflector() {
             &[fragment_record(&fragment, "fragment")],
         )
         .unwrap();
-    // The existing fragment receipt validator checks raw_json type/length.
-    // Preserve that barrier; column-denied fragment validation needs a separate
-    // historical-helper change outside this ordered-capture slice.
+    // The same helper denies all four payload columns and asserts zero attempts.
     assert_eq!(
-        live(&f)
-            .prepare_installed_observer(&f.expected, MAX_STAGE_INPUT_BYTES)
-            .unwrap(),
+        preparation(&f),
         InstalledObserverPreparation::PendingHistory
     );
+    for index in 1..fragment.plan.fragments.len() {
+        fragment.fragment_index = index;
+        fragment.expected_stage_revision = index as u64;
+        f.historical
+            .commit_installed_historical_observer_fragment(
+                &f.expected,
+                &format!("fragment-{index}"),
+                &fragment,
+                &[fragment_record(&fragment, &format!("fragment-{index}"))],
+            )
+            .unwrap();
+        assert_eq!(
+            preparation(&f),
+            InstalledObserverPreparation::PendingHistory
+        );
+    }
+    let remaining = prepare(&f, 16);
+    commit(&mut f, "remaining-history", &remaining, &[]);
+    assert_eq!(
+        preparation(&f),
+        InstalledObserverPreparation::PendingReflector
+    );
+    let page = f
+        .historical
+        .prepare_owner_reflector(&f.expected, 64, MAX_REFLECTOR_INPUT_BYTES)
+        .unwrap();
+    f.historical
+        .commit_owner_reflector("fragment-reflection", &page, &[])
+        .unwrap();
+    let plain = input(&f);
     let s = live(&f);
     let reads = deny_bodies(&s.connection);
+    let InstalledObserverSelection::Ready(binding) =
+        s.select_installed_observer(&f.expected).unwrap()
+    else {
+        panic!("completed fragment history must be ready");
+    };
+    let mut forged = binding.clone();
+    forged.target.terminal.idempotency_key = Some("forged".into());
+    assert_eq!(
+        s.prepare_installed_observer_bound(&forged, MAX_STAGE_INPUT_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // The same deny guard must still catch an actual accepted-body lookup.
     assert!(matches!(
-        s.select_installed_observer(&f.expected),
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
         Err(StoreError::Storage { .. })
     ));
     assert!(reads.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        plain
+    );
+    drop(s);
+    live(&f)
+        .commit_installed_observer(&f.expected, "accepted-after-fragments", &plain, &[])
+        .unwrap();
+    let s = live(&f);
+    let reads = deny_bodies(&s.connection);
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 mod history;
 pub use history::*;
 mod inspection;
@@ -872,6 +872,7 @@ CREATE TABLE historical_entries (
     scope TEXT NOT NULL, import_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>=0 AND ordinal<100000),
     raw_json TEXT NOT NULL,
+    raw_json_bytes INTEGER GENERATED ALWAYS AS (CASE WHEN typeof(raw_json)='text' THEN length(CAST(raw_json AS BLOB)) END) STORED,
     native_entry_id TEXT NOT NULL,
     native_metadata TEXT NOT NULL,
     event_digest TEXT NOT NULL,

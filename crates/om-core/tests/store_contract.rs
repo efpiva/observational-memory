@@ -532,7 +532,7 @@ fn schema_one_is_refused_without_changing_bytes_identity_or_metadata() {
     drop(db);
     let before_counts = row_counts(&path);
     let before_bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 20);
+    assert_eq!(SCHEMA_VERSION, 21);
     assert!(matches!(
         MemoryStore::open(&path, scope()),
         Err(StoreError::UnsupportedSchema { version: 1 })
