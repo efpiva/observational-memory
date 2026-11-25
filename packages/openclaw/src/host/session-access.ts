@@ -25,7 +25,7 @@ import { recordHeader, validateExactReply } from "@efpiva/observational-memory/e
 import { capturedSourceHeader } from "@efpiva/observational-memory/exact-source-wire";
 import { captureMembershipCommand, validateMembershipReply } from "@efpiva/observational-memory/membership-store-wire";
 import type { ActiveMemorySnapshot, RecordMembership } from "@efpiva/observational-memory/membership-store-wire";
-import { captureRuntimeRequest, validateRuntimeReply, projectionState, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import { RUNTIME_STORE_WIRE_VERSION, captureRuntimeRequest, validateRuntimeReply, projectionState, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { CaptureHost, PublicCaptureSdk } from "./accepted-capture.ts";
 import { own, PLUGIN_ID } from "./capture-data.ts";
 import type { HostEnvironment } from "./profile.ts";
@@ -748,7 +748,7 @@ export async function createSessionAccess(activation: SessionActivation, options
               const raw = await store.saveProjection({ databasePath: identity!.databasePath, scope, request });
               // Capture effect knowledge before the guard's post-effect authority checks.
               const r = plainData(raw, ["wireVersion", "status", "scope", "result"]);
-              if (r.wireVersion !== 2 || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
+              if (r.wireVersion !== RUNTIME_STORE_WIRE_VERSION || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
               receipt(validateProjectionReply("save_projection", r.result, args, scope) as ProjectionSaveReceipt);
             });
             if (result.status !== "allowed") return refuse();
@@ -764,7 +764,7 @@ export async function createSessionAccess(activation: SessionActivation, options
               const raw = await store.readSavedProjection({ databasePath: identity!.databasePath, scope, selectionId, expectedRequestDigest });
               if (raw.status !== "ok") noteProjection(projectionNote, "SELECTED_READ", projectionReplyReason(raw));
               const r = plainData(raw, ["wireVersion", "status", "scope", "result"]);
-              if (r.wireVersion !== 2 || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
+              if (r.wireVersion !== RUNTIME_STORE_WIRE_VERSION || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
               return validateProjectionReply("read_saved_projection", r.result, args, scope) as SavedProjection | null;
             });
             if (result.status !== "allowed") return refuse();

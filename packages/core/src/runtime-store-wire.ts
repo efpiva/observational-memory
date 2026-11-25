@@ -25,6 +25,8 @@ import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, tex
 import type { AdmissionDescriptor } from "./admission-wire.ts";
 
 export { backfillBoundary, memoryOwnerBinding } from "./installed-intake-wire.ts";
+/** Current outer runtime-store envelope, independent of operation-specific formats. */
+export const RUNTIME_STORE_WIRE_VERSION = 3 as const;
 /** Persistence identity only, not host policy authority. All nine fields required. */
 export interface RuntimeScope {
   hostNamespace: string; persistenceDomain: string; agentId: string; nativeStoreId: string;
@@ -45,7 +47,7 @@ export interface ProjectionState {
 export interface DiscoverScopesRequest extends RetireLocatorRequest { maxScopes: number; maxBytes: number }
 export interface DiscoveredScope { scope: RuntimeScope; checkpoint: ProcessingCheckpoint }
 export type ScopeDiscovery = { status: "not_found" } | { status: "found"; scopes: DiscoveredScope[] };
-export type DiscoverScopesResult = { wireVersion: 3; status: "ok"; locator: NativeSessionLocator; result: ScopeDiscovery } | RuntimeFailure;
+export type DiscoverScopesResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; result: ScopeDiscovery } | RuntimeFailure;
 export interface AcquireRequest extends RetireLocatorRequest { nativeGeneration: string | null }
 export interface ScopedStoreRequest { databasePath: string; scope: RuntimeScope }
 export interface CaptureRequest extends ScopedStoreRequest { target: AdmissionDescriptor; captureFormat: "delivered-messages-json-v1"; messagesJson: string }
@@ -57,10 +59,10 @@ export interface CaptureRead { advancementId: string; revision: string; target: 
 export interface CapturePage { upperRevision: string; afterRevision: string; hasMore: boolean; targets: CapturedTurn[] }
 export const RUNTIME_ERROR_CODES = ["INVALID_REQUEST", "INVALID_REPLY", "INCOMPATIBLE_WIRE", "UNSUPPORTED_SCHEMA", "UNRELATED_DATABASE", "SCOPE_NOT_FOUND", "RETIRED_SCOPE", "CAPTURE_CONFLICT", "STALE_PROGRESS", "INVALID_CURSOR", "BATCH_CONFLICT", "UNEXAMINED_OBSERVATION", "UNCHANGED_MAINTENANCE_TRIGGER", "MAINTENANCE_CONFLICT", "PROJECTION_CONFLICT", "READ_BINDING_MISMATCH", "VECTOR_BINDING_CONFLICT", "TOO_LARGE", "INVALID_STORED_DATA", "STORAGE_FAILURE", "NATIVE_FAILURE"] as const;
 export type RuntimeErrorCode = typeof RUNTIME_ERROR_CODES[number];
-export type RuntimeFailure = { wireVersion: 3; status: "error"; code: RuntimeErrorCode };
-export type RuntimeResult<T> = { wireVersion: 3; status: "ok"; scope: RuntimeScope; result: T } | RuntimeFailure;
-export type RetireLocatorResult = { wireVersion: 3; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
-export type ResetLocatorResult = { wireVersion: 3; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
+export type RuntimeFailure = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "error"; code: RuntimeErrorCode };
+export type RuntimeResult<T> = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; scope: RuntimeScope; result: T } | RuntimeFailure;
+export type RetireLocatorResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
+export type ResetLocatorResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
 export interface RuntimeStore {
   /** Protected checkpoints only, never worker or policy authority. Historical
    * input uses progress + source headers, then separate authorized bound bodies. */
@@ -246,7 +248,7 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
       command.limit = bounded(r.limit, 64); command.maxBytes = bounded(r.maxBytes, 8 * 1024 * 1024);
     }
   }
-  const json = JSON.stringify({ wireVersion: 3, databasePath, command });
+  const json = JSON.stringify({ wireVersion: RUNTIME_STORE_WIRE_VERSION, databasePath, command });
   if (Buffer.byteLength(json) > MAX_WIRE) invalid();
   return { json, command, operation };
 }
@@ -258,11 +260,11 @@ function captured(input: unknown, s: RuntimeScope, revision: string, expectedId?
   if (Buffer.byteLength(JSON.stringify(target)) > 32 * 1024) invalid();
   return { recordedRevision, target, captureFormat: r.captureFormat, messagesJson: text(r.messagesJson, 4 * 1024 * 1024) };
 }
-export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: 3, status: "error", code }; }
+export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "error", code }; }
 export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | InstalledStageReply | InstalledReply | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
   const parsed: unknown = JSON.parse(text(input, MAX_WIRE));
   const p = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result", "code", "locator", "outcome"], ["operation", "scope", "result", "code", "locator", "outcome"]);
-  if (p.wireVersion !== 3) invalid();
+  if (p.wireVersion !== RUNTIME_STORE_WIRE_VERSION) invalid();
   if (p.status === "error") {
     const e = plainData(parsed, ["wireVersion", "status", "code"]);
     if (!RUNTIME_ERROR_CODES.includes(e.code as RuntimeErrorCode) || e.code === "INVALID_REPLY") invalid();
@@ -276,7 +278,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     const v = plainData(r.result, ["status", "scopes"], ["scopes"]);
     if (v.status === "not_found") {
       plainData(r.result, ["status"]);
-      return { wireVersion: 3, status: "ok", locator, result: { status: "not_found" } };
+      return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", locator, result: { status: "not_found" } };
     }
     if (v.status !== "found" || !Array.isArray(v.scopes) || v.scopes.length === 0 || v.scopes.length > (request.command.maxScopes as number)) invalid();
     let previous: Buffer | undefined;
@@ -294,7 +296,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     // Same canonical core JSON byte budget, numeric checkpoints without Number conversion.
     const core = { status: "found", scopes: scopes.map(s => ({ scope: coreScope(s.scope), checkpoint: s.checkpoint })) };
     if (Buffer.byteLength(JSON.stringify(core)) - 4 * scopes.length > (request.command.maxBytes as number)) invalid();
-    return { wireVersion: 3, status: "ok", locator, result: { status: "found", scopes } };
+    return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", locator, result: { status: "found", scopes } };
   }
   if (request.operation === "retire_locator" || request.operation === "reset_locator") {
     const r = plainData(parsed, ["wireVersion", "status", "operation", "locator", "outcome"]);
@@ -305,7 +307,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     const locator = nativeLocator(r.locator);
     const expected = request.command.locator as NativeSessionLocator;
     for (const key of locatorKeys) if (locator[key] !== expected[key]) invalid();
-    return { wireVersion: 3, status: "ok", locator, outcome: r.outcome } as RetireLocatorResult | ResetLocatorResult;
+    return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", locator, outcome: r.outcome } as RetireLocatorResult | ResetLocatorResult;
   }
   const r = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result"]);
   if (r.status !== "ok" || r.operation !== request.operation) invalid();
@@ -316,7 +318,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     for (const key of locatorKeys) if (s[key] !== locator[key]) invalid();
     if (s.nativeGeneration !== c.nativeGeneration) invalid();
   } else for (const key of scopeKeys) if (s[key] !== (c.scope as Data)[key]) invalid();
-  const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: 3, status: "ok", scope: s, result });
+  const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", scope: s, result });
   if (INSTALLED_STAGE_OPERATIONS.includes(request.operation as InstalledStageOperation)) return success(validateInstalledStageReply(request.operation as InstalledStageOperation, r.result, c, s));
   if (INSTALLED_OPERATIONS.includes(request.operation as InstalledOperation)) return success(validateInstalledReply(request.operation as InstalledOperation, r.result, c, s));
   if (HISTORICAL_OPERATIONS.includes(request.operation as HistoricalOperation)) return success(validateHistoricalReply(request.operation as HistoricalOperation, r.result, c, s));

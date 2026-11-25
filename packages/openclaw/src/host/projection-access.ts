@@ -7,7 +7,7 @@ import type { CapturedMemoryInput, CurrentMemoryRendering } from "@efpiva/observ
 import type { InputManifest } from "@efpiva/observational-memory/policy/types";
 import { projectionRequestDigest, saveProjection as captureSaveProjection, validateProjectionReply } from "@efpiva/observational-memory/projection-store-wire";
 import type { SelectedProjection, SavedProjection, ProjectionSourceBinding, ProjectionHead, ProjectionSaveReceipt, SaveProjection } from "@efpiva/observational-memory/projection-store-wire";
-import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import { RUNTIME_STORE_WIRE_VERSION, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store";
 import type { ProtectedProjectionMemory } from "./session-access.ts";
 import type { ProjectionState } from "@efpiva/observational-memory/runtime-store";
@@ -42,7 +42,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export function ownSelectedProjectionReply(reply: unknown, scope: RuntimeScope): SelectedProjection {
   try {
     const r = plainData(reply, ["wireVersion", "status", "scope", "result"]);
-    if (r.wireVersion !== 2 || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return unavailable();
+    if (r.wireVersion !== RUNTIME_STORE_WIRE_VERSION || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return unavailable();
     return validateProjectionReply("read_selected_projection", r.result, {}, scope) as SelectedProjection;
   } catch { return unavailable(); }
 }
