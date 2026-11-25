@@ -376,6 +376,21 @@ fn page(
     }
     Ok(out)
 }
+/// Common metadata selection under the saved examination cursor. This does not
+/// hydrate bodies or grant worker/publication authority.
+pub(super) fn prepare(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    expected: &MemoryOwnerBinding,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<OwnerReflectorPage> {
+    let (locator, graph, rev) = context(c, scope, key, expected)?;
+    let p = read_progress(c, &locator, expected.active_window, rev)?;
+    let cut = source_cut(c, scope, key, expected)?;
+    page(c, expected, &graph, rev, &p, rev, cut, limit, max_bytes)
+}
 /// Reuse common selection and its saved examination cursor, never infer history
 /// examination from graph growth or from the historical Observer checkpoint.
 pub(super) fn history_drained(
@@ -384,17 +399,11 @@ pub(super) fn history_drained(
     key: &str,
     expected: &MemoryOwnerBinding,
 ) -> Result<bool> {
-    let (locator, graph, rev) = context(c, scope, key, expected)?;
-    let p = read_progress(c, &locator, expected.active_window, rev)?;
-    let cut = source_cut(c, scope, key, expected)?;
-    let out = page(
+    let out = prepare(
         c,
+        scope,
+        key,
         expected,
-        &graph,
-        rev,
-        &p,
-        rev,
-        cut,
         MAX_REFLECTOR_RECORDS,
         MAX_REFLECTOR_INPUT_BYTES,
     )?;
@@ -490,10 +499,14 @@ impl MemoryStore {
         self.require_managed()?;
         progress::reflector_limits(limit, max_bytes)?;
         let tx = self.connection.unchecked_transaction()?;
-        let (locator, graph, rev) = context(&tx, &self.scope, &self.scope_key, expected)?;
-        let p = read_progress(&tx, &locator, expected.active_window, rev)?;
-        let cut = source_cut(&tx, &self.scope, &self.scope_key, expected)?;
-        let out = page(&tx, expected, &graph, rev, &p, rev, cut, limit, max_bytes)?;
+        let out = prepare(
+            &tx,
+            &self.scope,
+            &self.scope_key,
+            expected,
+            limit,
+            max_bytes,
+        )?;
         tx.commit()?;
         Ok(out)
     }

@@ -52,7 +52,7 @@ pub(super) fn select(
     // Malformed single-turn identity is not a cross-turn conflict. Save/ACK it,
     // but refuse examination of this unit without poisoning earlier work.
     if target.admission.anchor.entry_id == target.terminal.entry_id {
-        return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
+        return held_unit(c, key, b);
     }
     if b.history {
         let link = route
@@ -67,7 +67,7 @@ pub(super) fn select(
         )?;
         if overlap {
             // Possible sealed-prefix overlap is not an installed disposition.
-            return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
+            return held_unit(c, key, b);
         }
     }
     let StageCursor::Observer {
@@ -91,6 +91,28 @@ pub(super) fn select(
             capture_format: CAPTURE_FORMAT.into(),
         },
     ))
+}
+
+/// A proven same-scope unit hold does not revoke prior committed observations.
+/// Only an actually eligible common Reflector page permits the existing positive
+/// handoff status. Other unsupported routes never enter this path.
+fn held_unit(c: &Connection, key: &str, b: &Activation) -> Result<InstalledObserverSelection> {
+    let prior = owner_reflector::prepare(
+        c,
+        &b.capture_scope,
+        key,
+        &MemoryOwnerBinding {
+            owner: b.owner.clone(),
+            active_window: b.window,
+        },
+        1,
+        MAX_REFLECTOR_INPUT_BYTES,
+    )?;
+    Ok(if prior.headers().is_empty() {
+        InstalledObserverSelection::UnsupportedPendingDelivery
+    } else {
+        InstalledObserverSelection::PendingReflector
+    })
 }
 
 /// Only called with a selection proven in this same transaction/snapshot.

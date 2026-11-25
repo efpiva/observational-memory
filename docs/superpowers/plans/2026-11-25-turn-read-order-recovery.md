@@ -77,6 +77,23 @@ Fresh local validation on Node 24.22.2 and Rust 1.95.0:
 
 An initial combined unfiltered intake/registration command exceeded the 60-second foreground limit. It is not a passing full-suite result; the bounded selections above completed. Parent owns independent review, accepted repairs, release builds and Deliverable 2. No remote host, campaign, publication, deployment, agent or Shipyard changes occurred.
 
+#### Accepted finding R1: prior Reflector work survives a unit-local hold
+
+Repair against implementation `618d41f45d54c12714eef1cb69d25e08d08d0205`. The actual-addon/SessionAccess regression reproduced global refusal for malformed B and sealed-prefix overlap B while valid A already had durable Observer output and an eligible Reflector page.
+
+The native selector now reuses the common authoritative Reflector metadata preparation only after proving one of those two same-scope unit holds. A nonempty eligible page yields the existing `pending_reflector` handoff status, without hydrating source/record bodies or authorizing B. Once A finishes, B is again `unsupported_pending_delivery`. No blanket acceptance of unsupported status, new durable state, schema change or wire/API change. Foreign-only pending, first-activation mismatch and wrong scope/window retain their earlier refusals. The TS verifier remains fail-closed, including fresh shared-driver maintenance checks.
+
+Focused evidence:
+
+- Before repair, both new extraction regressions failed with `OM_INSTALLED_EXTRACTION_REFUSED` using the matching baseline addon.
+- Rebuilt with `cargo +1.95.0 build --locked -p om-node`. Explicit addon: `/opt/edpiva/repos/om-beacon-qualification/target/debug/turn-read-order-r1.node`; SHA-256 `d89cddec628645d7f4c3e74ad454fbd0cd7c4a04286e19ae8129d0d8d20a84c3`, identical to the just-built `libom_node.dylib`.
+- Actual-addon `session-history-intake.test.ts` pattern `R1 .* driver|shared installed accepted publication|protected accepted delivery|installed extraction callback|shared installed Observer|EXT-MODE-001`: 31 passed. Six R1 cases cover malformed/overlap B and foreign-only refusal through both real extraction and shared-memory drivers with real SessionAccess, saved A, reopen, exactly one pending Reflector publication, subsequent refusal, no B/C inference/checkpoint, no maintenance bypass and no failure self-spin. Existing route, mode, owner/window and disclosure negatives remain passing.
+- `cargo +1.95.0 test --locked -p om-core --lib backfill::tests::selection::installed`: 74 passed.
+- `installed-extraction-driver.test.ts` and `installed-memory-driver.test.ts`: 40 passed.
+- `pnpm typecheck`: both packages passed; `git diff --check`: passed.
+
+Parent owns independent finding-only validation and qualification. No packaging, provider, Beacon or other workstream changes.
+
 ### Deliverable 2: Packaged restart and compaction evidence
 
 **Acceptance:** The exact newly built archive completes the disposable Linux scenario that previously parked. No weakened settle assertions, additional synthetic user wakes to hide stalls, or offline evidence substituted for an unrun journey.

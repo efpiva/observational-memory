@@ -36,6 +36,9 @@ export async function verifySessionInstalledExtraction(input: {
   // route() inside this native metadata operation rejects uninstalled, alternate
   // generation and null-generation handles before owner-wide Reflector effects.
   const selected = await read<InstalledObserverSelection>("select_installed_observer", owned, () => store.selectInstalledObserver(owned));
+  // A held same-scope Observer unit may report pending_reflector only while
+  // prior committed observations are eligible. Never relax unsupported routes
+  // here: this proof also gates owner-wide maintenance in the shared driver.
   if (selected.status === "unsupported_pending_delivery") return refuse();
   const boundary = await read<BackfillBoundary | null>("read_backfill_boundary", owned, () => store.readBackfillBoundary(owned));
   if (boundary) {

@@ -34,6 +34,7 @@ import { parseOmConfig } from "../config.ts";
 import { createPolicyBoundary } from "../policy/boundary.ts";
 import type { GuardRequest, PolicyHost, PolicyScope, InstalledMaintenanceToolDeliveryRequest } from "@efpiva/observational-memory/policy/types";
 import { createInstalledExtractionDriver } from "../installed-extraction-driver.ts";
+import { createInstalledMemoryDriver } from "../installed-memory-driver.ts";
 import type { ServiceDriveContext } from "../service.ts";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store";
 
@@ -77,7 +78,7 @@ async function fixture(enabled = true, count = 20, installedLive = false, prepar
 }
 
 /** A separate Rust-owned dispatch per pass, not an extraction loop or scheduler. */
-async function extractionPass(binding: SessionAccess, scope: RuntimeScope) {
+async function extractionPass(binding: SessionAccess, scope: RuntimeScope, drive = createInstalledExtractionDriver()) {
   const created = loadNativeBinding(addonPath).createWorkCoordinator(1);
   assert.equal(created.status, "ok"); if (created.status !== "ok") assert.fail();
   const owner = created.coordinator;
@@ -87,8 +88,9 @@ async function extractionPass(binding: SessionAccess, scope: RuntimeScope) {
     const context: ServiceDriveContext = { dispatch, binding, access: binding.forScope(scope), signal: binding.signal,
       check() { assert.equal(binding.signal.aborted, false); },
       refresh() { const r = owner.refresh(dispatch.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch; } };
-    const result = await createInstalledExtractionDriver()(context);
+    const result = await drive(context);
     const finished = owner.finish(dispatch.attempt, result); assert.equal(finished.status, "ok");
+    if (result === "failed" && finished.status === "ok") assert.deepEqual(finished.dispatches, [], "failed input never self-spins");
     return result;
   } finally { owner.close(); }
 }
@@ -1732,6 +1734,82 @@ test("installed extraction callback: reopen resumes interrupted Reflector before
     assert.equal(runner.calls.length, 4);
     const orientation = JSON.parse(runner.calls[2].prompt).orientation;
     assert.equal(orientation.length, 2, "next Observer sees the resumed reflection");
+  } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
+});
+
+for (const sharedDrive of [false, true]) for (const held of ["same-entry", "sealed-overlap", "foreign-only"] as const)
+test(`R1 ${sharedDrive ? "memory" : "extraction"} driver: prior committed A ${held === "foreign-only" ? "cannot borrow a foreign-only wake" : `finishes before held ${held} B`}`, async () => {
+  const history = held === "sealed-overlap", x = await fixture(history, 2, true, true), runner = installedWorker(x);
+  let access: SessionAccess | undefined, pages = 0, maintenance = 0;
+  try {
+    for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+    const options = { ...executionLoaders, installedObserverWorkers: runner.worker, installedReflectorWorkers: runner.worker };
+    const a = await x.attach(x.store, options); access = a.access;
+    if (history) assert.equal(await extractionPass(access, a.scope), "yield", "finish sealed history before A");
+    assert.equal((await access.publishInstalledObserver!(a.scope)).status, "saved");
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    const observer = ok(await x.store.readInstalledObserverProgress(owned));
+    const prior = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
+    assert.equal(prior.headers.length, 1, "A is already durable and awaiting reflection");
+    const reflector = ok(await x.store.readOwnerReflectorProgress(owned));
+    const turn = x.f.turn("held-B");
+    Object.assign(turn.admission, { entryId: "held-user", logicalTurnId: "held-B", rawSeq: 4, activeMessagePosition: 4 });
+    Object.assign(turn.terminal, { entryId: "held-user", effectiveParentId: "unrelated", rawSeq: 5, activeMessagePosition: 5 });
+    if (held === "sealed-overlap") {
+      turn.admission.entryId = "old-0"; turn.terminal.entryId = "old-1";
+    }
+    let pendingScope = a.scope;
+    if (held === "foreign-only") {
+      const acquired = await x.store.acquire({ databasePath: scoped.databasePath, locator: access.locator, nativeGeneration: "foreign" });
+      assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail(); pendingScope = acquired.scope;
+      turn.admission.generation = "foreign"; turn.terminal.generation = "foreign";
+      turn.terminal.entryId = "foreign-terminal";
+    }
+    const capture = ownTurn(turn);
+    ok(await x.store.capture({ databasePath: scoped.databasePath, scope: pendingScope, target: descriptor(capture, pendingScope.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: capture.messagesJson }));
+    if (held !== "foreign-only") {
+      const later = x.f.turn("later-C");
+      Object.assign(later.admission, { entryId: "later-user", logicalTurnId: "later-C", rawSeq: 6, activeMessagePosition: 6 });
+      Object.assign(later.terminal, { entryId: "later-terminal", effectiveParentId: "later-user", rawSeq: 7, activeMessagePosition: 7 });
+      const c = ownTurn(later);
+      ok(await x.store.capture({ ...scoped, target: descriptor(c, a.scope.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: c.messagesJson }));
+    }
+    await access.dispose();
+    const reopened = loadNativeBinding(addonPath).runtimeStore;
+    const b = await x.attach({ ...reopened,
+      async prepareOwnerReflector(r) { pages++; return reopened.prepareOwnerReflector(r); },
+      prepareInstalledObserverBound: async () => assert.fail("held B and later C must never hydrate"),
+    }, { ...options, loadHistoryIntakeModule: async () => assert.fail("no sealed history redispatch") }); access = b.access;
+    const calls = runner.calls.length;
+    assert.deepEqual(ok(await reopened.selectInstalledObserver(owned)), { status: held === "foreign-only" ? "unsupported_pending_delivery" : "pending_reflector" });
+    const binding = sharedDrive ? { ...access, async publishInstalledMaintenance() { maintenance++; assert.fail("held B must not authorize maintenance"); } } : access;
+    const drive = sharedDrive ? createInstalledMemoryDriver() : createInstalledExtractionDriver();
+    if (held === "foreign-only") {
+      await assert.rejects(access.verifyInstalledExtraction!(a.scope), /^Error: OM_INSTALLED_EXTRACTION_REFUSED$/);
+      assert.equal(await extractionPass(binding, a.scope, drive), "failed");
+      assert.equal(pages, 0); assert.equal(runner.calls.length, calls);
+      assert.deepEqual(ok(await reopened.readOwnerReflectorProgress(owned)), reflector);
+    } else {
+      assert.equal(await access.verifyInstalledExtraction!(a.scope), history ? "history_first" : "live_only");
+      assert.equal(await extractionPass(binding, a.scope, drive), sharedDrive ? "failed" : "yield");
+      assert.equal(runner.calls.length, calls + 1, "only the pending Reflector runs");
+      const request = JSON.parse(runner.calls.at(-1)!.prompt);
+      assert.equal(request.stage, "reflector");
+      assert.deepEqual(request.observations.map((v: { id: string }) => v.id), prior.headers.map(h => h.id));
+      const completed = ok(await reopened.readOwnerReflectorProgress(owned));
+      assert.equal(BigInt(completed.revision), BigInt(reflector.revision) + 1n);
+      assert.equal(completed.lastResult!.recordIds.length, 1);
+      assert.deepEqual(ok(await reopened.selectInstalledObserver(owned)), { status: "unsupported_pending_delivery" });
+      await assert.rejects(access.verifyInstalledExtraction!(a.scope), /^Error: OM_INSTALLED_EXTRACTION_REFUSED$/);
+      const before = await readFile(scoped.databasePath), afterCalls = runner.calls.length;
+      assert.equal(await extractionPass(binding, a.scope, drive), "failed", "held B stays refused after A completes");
+      assert.equal(runner.calls.length, afterCalls); assert.deepEqual(await readFile(scoped.databasePath), before);
+    }
+    assert.equal(maintenance, 0);
+    assert.deepEqual(ok(await reopened.readInstalledObserverProgress(owned)), observer, "B and later C get no Observer checkpoint or receipt");
+    assert.equal(ok(await reopened.readAcceptedReceipts({ ...owned, maxBytes: 1024 * 1024 })).receipts.length, 1);
+    assert.equal(ok(await reopened.read({ databasePath: scoped.databasePath, scope: pendingScope, advancementId: "held-B" })).target!.messagesJson, capture.messagesJson, "B remains saved");
   } finally { await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
 
