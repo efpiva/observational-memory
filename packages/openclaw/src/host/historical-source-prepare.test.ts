@@ -6,9 +6,10 @@ import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import type { HistoricalObserverInput } from "@efpiva/observational-memory/historical-source-input";
 import { coreScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
-import { HISTORICAL_SELECTION_PROFILE, selectHistoricalEntryFields, selectHistoricalBatchFields, selectAcceptedBatchFields, selectSourceBatchFields } from "./source-prepare.ts";
+import { HISTORICAL_SELECTION_PROFILE, selectHistoricalEntryFields, selectInstalledHistoricalEntryFields, selectHistoricalBatchFields, selectAcceptedBatchFields, selectSourceBatchFields } from "./source-prepare.ts";
 import { ACCEPTED_MESSAGE_PROFILE } from "./source-content.ts";
 import { SOURCE_EVENT_PROFILE } from "./source-event.ts";
+import { installedHistoryEvents } from "./installed-history-test-fixture.ts";
 const binding = loadNativeBinding(fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url)));
 const RETAINED = "openclaw-2026.11.5/retained-events-v1";
 const MAX = 2 * 1024 * 1024;
@@ -41,6 +42,20 @@ async function preparedSources(captures: string[], sourceFormat: string = SOURCE
   assert.equal(prepared.status, "ok"); if (prepared.status !== "ok") assert.fail();
   return { selected, prepared, sources: JSON.parse(prepared.body).sources as { sourceId: string; fields: { path: (string | number)[]; valueJson: string }[] }[] };
 }
+test("runtime exclusion checks original-byte nested objects and tool schema duplicates with the native inspector", async () => {
+  const events = installedHistoryEvents(scope.sessionId, {}, {});
+  for (const [ordinal, key] of [[3, "provider"], [5, "historyId"], [7, "runId"], [9, "description"], [9, "additionalProperties"], [9, "maxLength"]] as const) {
+    const event = { ...events[ordinal], timestamp: "unresolved" }, raw = JSON.stringify(event);
+    const i = input([raw], RETAINED);
+    const request = { scope, descriptor: i.descriptor, entry: i.entries[0], cutoffUnixMillis: null };
+    assert.equal((await selectInstalledHistoricalEntryFields(binding, request)).status, "proposed_exclusion");
+    const duplicate = raw.replace(new RegExp(`"${key}":([^,}]+)`), `"${key}":$1,"${key}":$1`);
+    assert.notEqual(duplicate, raw);
+    const changed = input([duplicate], RETAINED);
+    assert.deepEqual(await selectInstalledHistoricalEntryFields(binding, { ...request, descriptor: changed.descriptor, entry: changed.entries[0] }),
+      { status: "refused", code: "AMBIGUOUS_OBJECT" });
+  }
+});
 test("historical selector retains exact raw bytes, derived IDs, selected timestamp spellings and attempt/result evidence", async () => {
   const i = input([assistant, event("t", { role: "toolResult", toolCallId: "call", toolName: "tool", isError: true, details: { result: "reported failure" }, content: [{ type: "text", text: "failure" }] }), event("u", { role: "user", content: "statement" })]);
   const selected = await select(i); assert.equal(selected.status, "selected_fields"); if (selected.status !== "selected_fields") assert.fail();

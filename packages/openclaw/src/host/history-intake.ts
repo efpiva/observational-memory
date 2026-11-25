@@ -4,7 +4,7 @@ import type { CapturedTurn, RuntimeScope } from "@efpiva/observational-memory/ru
 import { digest } from "@efpiva/observational-memory/stage-store-wire";
 import { PLUGIN_ID } from "./capture-data.ts";
 import { HISTORY_INTAKE_LIMITS, ownHistoryCapturedTurn, prepareInitialHistorySnapshot } from "./history-correspondence.ts";
-import type { HistoryIntakeLimits, InitialHistorySnapshotResult } from "./history-correspondence.ts";
+import type { HistoryCorrespondenceCode, HistoryIntakeLimits, InitialHistorySnapshotResult } from "./history-correspondence.ts";
 import { HISTORICAL_RETAINED_SOURCE_FORMAT } from "./historical-source-profile.ts";
 import type { Placement } from "./storage-identity.ts";
 
@@ -91,7 +91,19 @@ export function createInitialHistorySnapshotAcquisition(request: HistoryIntakeRe
   acquisitions.set(acquire, Object.freeze({ binding, consume }));
   return Object.freeze(acquire);
 }
-const unavailable = (): never => { throw new Error("OM_HISTORY_INTAKE_UNAVAILABLE"); };
+class SnapshotPreparationFailure extends Error {
+  declare readonly cause: Readonly<{ stage: "snapshot_preparation"; code: HistoryCorrespondenceCode }>;
+  constructor(code: HistoryCorrespondenceCode, message = "OM_HISTORY_INTAKE_UNAVAILABLE") {
+    super(message, { cause: Object.freeze({ stage: "snapshot_preparation", code }) });
+  }
+}
+/** Preserve only our bounded content-free refusal. Never attach arbitrary host errors. */
+export const historySnapshotPreparationFailure = (error: unknown, message = "OM_HISTORY_INTAKE_UNAVAILABLE"): Error | undefined =>
+  error instanceof SnapshotPreparationFailure ? new SnapshotPreparationFailure(error.cause.code, message) : undefined;
+export const historyIntakeUnavailable = (error?: unknown): never => {
+  throw historySnapshotPreparationFailure(error) ?? new Error("OM_HISTORY_INTAKE_UNAVAILABLE");
+};
+const unavailable = historyIntakeUnavailable;
 function path(value: unknown): string {
   const p = text(value, 4096);
   if (p.includes("\0")) return unavailable();
@@ -136,7 +148,7 @@ export async function acquireInitialHistorySnapshot(request: HistoryIntakeReques
   try {
     const { binding, firstDeliveredMessage } = ownRequest(request);
     return await acquireOwnedSnapshot(binding, firstDeliveredMessage, capability, loadModule);
-  } catch { return unavailable(); }
+  } catch (error) { return unavailable(error); }
 }
 
 async function acquireOwnedSnapshot(binding: NativeHistoryContainerBinding, firstDeliveredMessage: unknown,
@@ -152,7 +164,7 @@ async function acquireOwnedSnapshot(binding: NativeHistoryContainerBinding, firs
     if (typeof method !== "function") return unavailable();
     const read = method.bind(sdk);
     const issued: { open: boolean; attempts: number; pending?: Promise<PreparedSnapshot> } = { open: true, attempts: 0 };
-    let failed = false;
+    let failed = false, failure: unknown;
     try {
       await guard(binding, () => {
         if (!issued.open || ++issued.attempts !== 1) return unavailable();
@@ -163,19 +175,19 @@ async function acquireOwnedSnapshot(binding: NativeHistoryContainerBinding, firs
           const snapshot = prepareInitialHistorySnapshot({ events: raw as readonly unknown[], captureScope: binding.captureScope,
             historicalScope: binding.historicalScope, target: binding.boundary.target, firstDeliveredMessage,
             importId: binding.importId, limits: binding.limits });
-          if (snapshot.status !== "prepared") return unavailable();
+          if (snapshot.status !== "prepared") throw new SnapshotPreparationFailure(snapshot.code);
           return snapshot;
         })();
         return issued.pending;
       });
-    } catch { failed = true; }
+    } catch (error) { failed = true; failure = error; }
     finally { issued.open = false; }
     // Even an early guard rejection must not release supervision while the host read
     // is still in flight. No abort race, retry, second read or raw-result exposure.
     let snapshot: PreparedSnapshot | undefined;
-    try { if (issued.pending) snapshot = await issued.pending; } catch { failed = true; }
-    if (failed || issued.attempts !== 1 || !snapshot) return unavailable();
+    try { if (issued.pending) snapshot = await issued.pending; } catch (error) { failed = true; failure = error; }
+    if (failed || issued.attempts !== 1 || !snapshot) return unavailable(failure);
     live(); await check(binding); live();
     return snapshot;
-  } catch { return unavailable(); } // Never echo host errors, paths, source bytes or policy details.
+  } catch (error) { return unavailable(error); } // Never echo host errors, paths, source bytes or policy details.
 }

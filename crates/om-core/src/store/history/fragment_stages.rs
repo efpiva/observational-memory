@@ -298,7 +298,7 @@ pub(super) fn validate_continuity(
     if next > d.expected_event_count || revision > i64::MAX as u64 {
         return Err(StoreError::InvalidStoredData);
     }
-    let (count,min,max,bad):(i64,Option<i64>,Option<i64>,bool)=c.query_row("SELECT count(*),min(ordinal),max(ordinal),coalesce(max(disposition NOT IN ('examined','generated_summary','runtime_bookkeeping','before_lookback') OR (?4=0 AND disposition='before_lookback') OR (?4=1 AND disposition='runtime_bookkeeping') OR observer_revision<=0 OR observer_revision>?3),0) FROM historical_dispositions WHERE scope=?1 AND import_id=?2",params![key,d.import_id,revision as i64,installed],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (count,min,max,bad):(i64,Option<i64>,Option<i64>,bool)=c.query_row("SELECT count(*),min(ordinal),max(ordinal),coalesce(max(disposition NOT IN ('examined','generated_summary','runtime_bookkeeping','before_lookback') OR (?4=0 AND disposition='before_lookback') OR observer_revision<=0 OR observer_revision>?3),0) FROM historical_dispositions WHERE scope=?1 AND import_id=?2",params![key,d.import_id,revision as i64,installed],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     if bad || count as u64 != next || (count > 0 && (min != Some(0) || max != Some(count - 1))) {
         return Err(StoreError::InvalidStoredData);
     }

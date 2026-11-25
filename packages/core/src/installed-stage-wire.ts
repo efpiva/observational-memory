@@ -22,7 +22,7 @@ import type { HistoricalFragmentInput } from "./historical-fragment-wire.ts";
 import { coreScope, scope as runtimeScope } from "./runtime-store-wire.ts";
 import type { RuntimeScope, ScopedStoreRequest } from "./runtime-store-wire.ts";
 import type { Classification } from "./policy/types.ts";
-export interface InstalledHistoricalDisposition { readonly ordinal: string; readonly disposition: { readonly kind: "examined" } | { readonly kind: "excluded"; readonly reason: "generated_summary" | "before_lookback" } }
+export interface InstalledHistoricalDisposition { readonly ordinal: string; readonly disposition: { readonly kind: "examined" } | { readonly kind: "excluded"; readonly reason: "generated_summary" | "runtime_bookkeeping" | "before_lookback" } }
 export interface InstalledHistoricalProgressRequest extends HistoricalDescriptorRequest { expected: MemoryOwnerBinding }
 export interface InstalledHistoricalDispositionsRequest extends HistoricalDispositionsRequest { expected: MemoryOwnerBinding }
 export interface CommitInstalledHistoricalObserverRequest extends InstalledOwnerRequest { batchId: string; input: HistoricalObserverInput; dispositions: readonly InstalledHistoricalDisposition[]; records: readonly MemoryRecord[] }
@@ -63,7 +63,7 @@ const owner = memoryOwner;
 function disposition(v: unknown): InstalledHistoricalDisposition {
   const r = plainData(v, ["ordinal", "disposition"]), d = plainData(r.disposition, ["kind", "reason"], ["reason"]), ordinal = counter(r.ordinal, "99999");
   if (d.kind === "examined") { plainData(d, ["kind"]); return Object.freeze({ ordinal, disposition: Object.freeze({ kind: "examined" }) }); }
-  plainData(d, ["kind", "reason"]); if (d.kind !== "excluded" || (d.reason !== "before_lookback" && d.reason !== "generated_summary")) invalid();
+  plainData(d, ["kind", "reason"]); if (d.kind !== "excluded" || (d.reason !== "before_lookback" && d.reason !== "generated_summary" && d.reason !== "runtime_bookkeeping")) invalid();
   return Object.freeze({ ordinal, disposition: Object.freeze({ kind: "excluded", reason: d.reason }) });
 }
 function edge(v: unknown, s: MemoryOwner): OwnerRecordEdge {

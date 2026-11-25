@@ -3,7 +3,7 @@ import { backfillBoundary, captureRuntimeRequest, memoryOwnerBinding, validateRu
 import type { BackfillImportBinding, CaptureRead, NativeSessionLocator, RuntimeResult, RuntimeScope, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import { assertInstalledHistorySetup, createSessionHistoryPolicy, historyHash as hash } from "./session-history-policy.ts";
 import { HISTORY_INTAKE_LIMITS, ownHistoryCapturedTurn } from "./history-correspondence.ts";
-import { createInitialHistorySnapshotAcquisition, historyAcquisitionBinding } from "./history-intake.ts";
+import { createInitialHistorySnapshotAcquisition, historyAcquisitionBinding, historyIntakeUnavailable } from "./history-intake.ts";
 import type { HistoryIntakeModuleLoader, NativeHistoryContainerBinding } from "./history-intake.ts";
 import { storeInitialHistorySnapshot } from "./history-intake-storage.ts";
 import type { ConfirmedHistoricalIntake, HistoryIntakeStorageBinding } from "./history-intake-storage.ts";
@@ -25,7 +25,7 @@ interface SessionHistoryIntakeInput {
   loadModule?: HistoryIntakeModuleLoader;
 }
 export async function intakeSessionHistory(input: SessionHistoryIntakeInput): Promise<SessionHistoryIntakeResult> {
-  try { return await intake(input); } catch { return refuse(); }
+  try { return await intake(input); } catch (error) { return historyIntakeUnavailable(error); }
 }
 async function intake(input: SessionHistoryIntakeInput): Promise<SessionHistoryIntakeResult> {
   const { scope, identity, store } = input;

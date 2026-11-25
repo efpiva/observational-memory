@@ -6,6 +6,7 @@ import type { HistoricalDescriptor, HistoricalEntry } from "@efpiva/observationa
 import { coreScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
+import { installedHistoryEvents } from "./installed-history-test-fixture.ts";
 import { HISTORICAL_RETAINED_SOURCE_FORMAT, selectHistoricalEntryFields, selectInstalledHistoricalEntryFields } from "./source-prepare.ts";
 
 // Same synthetic owner/event forms as historical-source-prepare.test.ts. This
@@ -42,7 +43,7 @@ function fixture(raw: unknown) {
 const message = (extra = {}) => ({ type: "message", id: "u", parentId: null, timestamp: 999, message: { role: "user", content: "SECRET" }, ...extra });
 const summary = (type = "compaction", extra = {}) => ({ type, id: "s", parentId: null, timestamp: 999, summary: "SECRET", ...(type === "compaction" ? { firstKeptEntryId: "old", tokensBefore: 12 } : { fromId: "old" }), ...extra });
 const select = (request: ReturnType<typeof fixture>) => selectInstalledHistoricalEntryFields(binding, request);
-async function exclusion(request: ReturnType<typeof fixture>, reason: "generated_summary" | "before_lookback") {
+async function exclusion(request: ReturnType<typeof fixture>, reason: "generated_summary" | "runtime_bookkeeping" | "before_lookback") {
   const result = await select(request);
   assert.deepEqual(result, { status: "proposed_exclusion", ordinal: "0", source: request.entry.source, reason });
   assert.ok(Object.isFrozen(result));
@@ -50,6 +51,27 @@ async function exclusion(request: ReturnType<typeof fixture>, reason: "generated
   assert.ok(!JSON.stringify(result).includes("SECRET"));
   for (const key of ["selectionProfile", "rawJson", "sources", "checkpoint", "examined", "authority"]) assert.equal(key in result, false);
 }
+test("validated runtime bookkeeping proposes content-free exclusion, independent of lookback", async () => {
+  const events = installedHistoryEvents(scope.sessionId, {}, {});
+  for (const ordinal of [1, 2, 3, 5, 7, 9, 11]) for (const cutoffUnixMillis of [null, "1000", "1001"]) {
+    await exclusion({ ...fixture(events[ordinal]), cutoffUnixMillis }, "runtime_bookkeeping");
+  }
+  for (const ordinal of [1, 2, 3, 5, 7, 9, 11]) for (const extra of [{ mystery: true }, { appendMode: "side" }, { supersedesEntryId: "old" }]) {
+    assert.equal((await select(fixture({ ...events[ordinal], ...extra }))).status, "refused");
+  }
+  for (const raw of [
+    { ...events[3], customType: "unknown" }, { ...events[3], data: { ...events[3].data, timestamp: "1000" } },
+    { ...events[5], data: { ...events[5].data, restart: true } },
+    { ...events[7], data: { ...events[7].data, sessionId: "foreign" } },
+    { ...events[9], data: { ...events[9].data, tools: [{ name: "tool", description: "text", parameters: [] }] } },
+    { ...events[11], data: { timestamp: 1000, sessionId: scope.sessionId } },
+  ]) assert.equal((await select(fixture(raw))).status, "refused");
+  for (const raw of [events[3], events[5], events[7], events[9]]) {
+    const request = fixture(raw); ambiguous.add(request.entry.rawJson);
+    assert.deepEqual(await select(request), { status: "refused", code: "AMBIGUOUS_OBJECT" });
+    ambiguous.delete(request.entry.rawJson);
+  }
+});
 test("structural summaries propose generated_summary, never notice text or category markers", async () => {
   for (const type of ["compaction", "branch_summary"]) {
     for (const cutoffUnixMillis of ["1000", null]) await exclusion({ ...fixture(summary(type)), cutoffUnixMillis }, "generated_summary");
@@ -87,7 +109,7 @@ test("unsupported old evidence, malformed summaries and unknown navigation never
     message({ message: { role: "user", content: "SECRET", __openclaw: { unknown: true } } }),
     { type: "leaf", id: "n", parentId: null, timestamp: 1, targetId: null },
     { type: "reset", id: "n", parentId: null, timestamp: 1, reason: "new" },
-    { type: "thinking_level_change", id: "n", parentId: null, timestamp: 1, thinkingLevel: "high" },
+    { type: "thinking_level_change", id: "n", parentId: null, timestamp: 1, thinkingLevel: null },
   ]) assert.equal((await select(fixture(raw))).status, "refused", JSON.stringify(raw));
 });
 test("foreign descriptor, digest, derived identity and raw/native time or identity disagreement fail closed", async () => {

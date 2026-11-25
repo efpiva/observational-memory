@@ -385,8 +385,9 @@ fn installed_exclusions_keep_real_reasons_and_require_known_time_below_frozen_cu
             .unwrap(),
         excluded
     );
-    assert!(
-        serde_json::from_str::<InstalledHistoricalExclusion>("\"runtime_bookkeeping\"").is_err()
+    assert_eq!(
+        serde_json::from_str::<InstalledHistoricalExclusion>("\"runtime_bookkeeping\"").unwrap(),
+        InstalledHistoricalExclusion::RuntimeBookkeeping
     );
     assert!(serde_json::from_str::<HistoricalExclusion>("\"before_lookback\"").is_err());
     for (time, cutoff) in [

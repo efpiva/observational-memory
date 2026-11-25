@@ -10,6 +10,7 @@ import { decodeSourceEvent, SOURCE_EVENT_PROFILE } from "./source-event.ts";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 import { historicalMetadata } from "./historical-metadata.ts";
 import { historicalAuxiliary } from "./historical-auxiliary.ts";
+import { historicalBookkeeping } from "./historical-bookkeeping.ts";
 import { HISTORICAL_ASSISTANT_CONTAINERS, historicalOuterMetadata } from "./historical-delivery.ts";
 import { HISTORICAL_RETAINED_SOURCE_FORMAT, supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
 export { HISTORICAL_RETAINED_SOURCE_FORMAT } from "./historical-source-profile.ts";
@@ -197,7 +198,7 @@ export async function selectHistoricalEntryFields(binding: PreparationBinding, r
  * checkpoint, selector authority or model grant. Contains no captured body. */
 export type InstalledHistoricalSelectionResult = SourceSelectionResult | Readonly<{
   status: "proposed_exclusion"; ordinal: string; source: RecorderSource;
-  reason: "generated_summary" | "before_lookback";
+  reason: "generated_summary" | "runtime_bookkeeping" | "before_lookback";
 }>;
 /** Installed retained-events profile only. The caller supplies one already-authorized
  * entry and an explicit frozen absolute cutoff (signed i64 decimal milliseconds),
@@ -227,8 +228,14 @@ export async function selectInstalledHistoricalEntryFields(binding: PreparationB
     if (raw.id !== capture.native.entryId
       || (raw.type === "session" ? capture.native.parentEntryId !== null || raw.id !== scope.sessionId : raw.parentId !== capture.native.parentEntryId)
       || JSON.stringify(outerTime) !== JSON.stringify(capture.native.timestamp)) return refuse("UNRESOLVED_SOURCE");
-    const excluded = (reason: "generated_summary" | "before_lookback"): InstalledHistoricalSelectionResult =>
+    const excluded = (reason: "generated_summary" | "runtime_bookkeeping" | "before_lookback"): InstalledHistoricalSelectionResult =>
       Object.freeze({ status: "proposed_exclusion", ordinal: capture.ordinal, source: capture.source, reason });
+    const bookkeeping = historicalBookkeeping(raw, capture.rawJson, scope.sessionId);
+    if (bookkeeping) {
+      const checked = await binding.inspectJson({ capturedJson: capture.rawJson, objectPaths: bookkeeping, valuePaths: [] });
+      if (checked.status !== "ok") return refuse(checked.code);
+      return excluded("runtime_bookkeeping");
+    }
     if (raw.type === "compaction" || raw.type === "branch_summary") {
       // Do not infer this from prose, a category assertion, or a displayed notice.
       // The pinned decoder plus closed envelope rejects navigation/side appends.

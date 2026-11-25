@@ -90,6 +90,19 @@ test("one bound public read retains its module receiver and exact configured arg
   assert.ok(Object.isFrozen(result));
 });
 
+test("snapshot refusal keeps only bounded content-free cause, not arbitrary host failures", async () => {
+  const f = fixture();
+  f.state.result = async () => [...f.events, { type: "unknown-SECRET", id: "unknown", parentId: "suffix", data: "SECRET" }];
+  await assert.rejects(acquireInitialHistorySnapshot(f.request, f.capability, f.load), (error: unknown) => {
+    assert.ok(error instanceof Error); assert.equal(error.message, "OM_HISTORY_INTAKE_UNAVAILABLE");
+    assert.deepEqual(error.cause, { stage: "snapshot_preparation", code: "UNSUPPORTED_SOURCE" });
+    assert.equal(JSON.stringify(error.cause).includes("SECRET"), false); return true;
+  });
+  const host = fixture(); host.state.result = async () => { throw new Error("SECRET host path", { cause: "SECRET" }); };
+  await assert.rejects(acquireInitialHistorySnapshot(host.request, host.capability, host.load), (error: unknown) => {
+    assert.ok(error instanceof Error); assert.equal(error.message, "OM_HISTORY_INTAKE_UNAVAILABLE"); assert.equal(error.cause, undefined); return true;
+  });
+});
 test("missing container capability or a denied exact binding cannot load or read history", async () => {
   for (const mode of ["absent", "boolean", "body-grant", "denied", "no-boundary"] as const) {
     const f = fixture();

@@ -5,6 +5,7 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 pub enum InstalledHistoricalExclusion {
     GeneratedSummary,
+    RuntimeBookkeeping,
     BeforeLookback,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,6 +390,9 @@ impl MemoryStore {
                     "generated_summary" => InstalledHistoricalDisposition::Excluded {
                         reason: InstalledHistoricalExclusion::GeneratedSummary,
                     },
+                    "runtime_bookkeeping" => InstalledHistoricalDisposition::Excluded {
+                        reason: InstalledHistoricalExclusion::RuntimeBookkeeping,
+                    },
                     "before_lookback" => InstalledHistoricalDisposition::Excluded {
                         reason: InstalledHistoricalExclusion::BeforeLookback,
                     },
@@ -430,6 +434,9 @@ impl MemoryStore {
                         InstalledHistoricalDisposition::Excluded {
                             reason: InstalledHistoricalExclusion::BeforeLookback,
                         } => "before_lookback",
+                        InstalledHistoricalDisposition::Excluded {
+                            reason: InstalledHistoricalExclusion::RuntimeBookkeeping,
+                        } => "runtime_bookkeeping",
                     },
                 )
             })

@@ -6,7 +6,7 @@ import { historicalDescriptor } from "@efpiva/observational-memory/historical-so
 import { backfillBoundary, captureRuntimeRequest, memoryOwnerBinding } from "@efpiva/observational-memory/runtime-store-wire";
 import type { HistoricalDescriptor, HistoricalImportStatus, HistoricalInputEntry, RuntimeResult, RuntimeStore, MemoryOwnerBinding, BackfillBoundary, BackfillImportBinding } from "@efpiva/observational-memory/runtime-store";
 import type { HistoricalAppendChunk, HistoryPrefixExtent } from "./history-correspondence.ts";
-import { consumeInitialHistorySnapshotAcquisition, historyAcquisitionBinding } from "./history-intake.ts";
+import { consumeInitialHistorySnapshotAcquisition, historyAcquisitionBinding, historySnapshotPreparationFailure } from "./history-intake.ts";
 import type { InitialHistorySnapshotAcquisition, NativeHistoryContainerBinding } from "./history-intake.ts";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
 
@@ -53,7 +53,7 @@ export interface ConfirmedHistoricalIntake {
   readonly status: "sealed";
   readonly metadata: HistoricalImportStatus;
 }
-const unavailable = (): never => { throw Error("OM_HISTORY_INTAKE_STORAGE_UNAVAILABLE"); };
+const unavailable = (error?: unknown): never => { throw historySnapshotPreparationFailure(error, "OM_HISTORY_INTAKE_STORAGE_UNAVAILABLE") ?? Error("OM_HISTORY_INTAKE_STORAGE_UNAVAILABLE"); };
 function equal(a: unknown, b: unknown): void { if (JSON.stringify(a) !== JSON.stringify(b)) unavailable(); }
 function ownExtent(value: unknown): HistoryPrefixExtent {
   const e = plainData(value, ["endOrdinalExclusive", "boundaryEntryId", "prefixEncodedBytes", "retainedEventCount", "retainedEncodedBytes"]);
@@ -162,7 +162,7 @@ export async function storeInitialHistorySnapshot(input: HistoryIntakeStorageReq
     async function run<T>(b: HistoryIntakeStorageBinding, effect: () => Promise<T>): Promise<T> {
       live(b); await check(b); live(b);
       const issued: { open: boolean; attempts: number; pending?: Promise<T> } = { open: true, attempts: 0 };
-      let failed = false;
+      let failed = false, failure: unknown;
       try {
         await guard(b, () => {
           if (!issued.open || ++issued.attempts !== 1) return unavailable();
@@ -172,11 +172,11 @@ export async function storeInitialHistorySnapshot(input: HistoryIntakeStorageReq
           void issued.pending.catch(() => {});
           return issued.pending;
         });
-      } catch { failed = true; }
+      } catch (error) { failed = true; failure = error; }
       finally { issued.open = false; }
       let result: T | undefined;
-      try { if (issued.pending) result = await issued.pending; } catch { failed = true; }
-      if (failed || issued.attempts !== 1 || !issued.pending) return unavailable();
+      try { if (issued.pending) result = await issued.pending; } catch (error) { failed = true; failure = error; }
+      if (failed || issued.attempts !== 1 || !issued.pending) return unavailable(failure);
       live(b); await check(b); live(b);
       return result as T;
     }
@@ -248,5 +248,5 @@ export async function storeInitialHistorySnapshot(input: HistoryIntakeStorageReq
     const sealed = await status();
     if (!sealed) return unavailable();
     return confirmed(sealed.storage);
-  } catch { return unavailable(); } // No source/path/policy/error-body exposure or rollback claim.
+  } catch (error) { return unavailable(error); } // No source/path/policy/error-body exposure or rollback claim.
 }

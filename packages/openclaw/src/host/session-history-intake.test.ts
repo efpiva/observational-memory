@@ -13,6 +13,7 @@ import { deliveryHash } from "../policy/maintenance-tool-delivery-binding.ts";
 import { standalonePolicyFactory } from "../policy/standalone.ts";
 import { ACCEPTED_MESSAGE_PROFILE } from "./source-content.ts";
 import { descriptor, ownTurn } from "./capture-data.ts";
+import { canonicalHistoryJson, installedHistoryEvents } from "./installed-history-test-fixture.ts";
 import { selectAcceptedBatchFields } from "./source-prepare.ts";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
@@ -91,6 +92,63 @@ async function extractionPass(binding: SessionAccess, scope: RuntimeScope) {
     return result;
   } finally { owner.close(); }
 }
+
+test("normal installed history retains the full prefix and durably excludes only validated runtime bookkeeping", async () => {
+  const x = await fixture(true, 2, false, true); let access: SessionAccess | undefined;
+  try {
+    const inventory = installedHistoryEvents("old", x.events[2].message, x.events[3].message);
+    // Same shapes as the stopped synthetic inventory, inside this fixture's frozen lookback.
+    for (const e of inventory) e.timestamp = new Date().toISOString();
+    x.events.splice(0, x.events.length, ...inventory as typeof x.events);
+    const a = await x.attach(); access = a.access;
+    const sealed = await access.intakeHistory!(a.scope);
+    assert.equal(sealed.status, "sealed"); if (sealed.status !== "sealed") assert.fail();
+    const framed = inventory.slice(0, 8).map(canonicalHistoryJson).join("\n") + "\n";
+    assert.equal(sealed.metadata.descriptor.expectedEventCount, "8");
+    assert.equal(sealed.metadata.descriptor.expectedEncodedBytes, String(Buffer.byteLength(framed)));
+    assert.equal(sealed.metadata.descriptor.snapshotDigest, createHash("sha256").update(framed).digest("hex"));
+    const unit = await access.prepareHistoricalObserver!(a.scope);
+    assert.equal(unit.kind, "whole"); if (unit.kind !== "whole") assert.fail();
+    const expected = ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: a.scope }));
+    const described = { databasePath: access.identity.databasePath, scope: unit.input.descriptor.scope, descriptor: unit.input.descriptor, expected };
+    const dispositions = inventory.slice(0, 8).map((_, i) => ({ ordinal: String(i), disposition: [1, 2, 3, 5, 7].includes(i)
+      ? { kind: "excluded", reason: "runtime_bookkeeping" } : { kind: "examined" } }));
+    assert.deepEqual(unit.dispositions, dispositions);
+    assert.deepEqual(unit.sources.map(s => s.fields.capturedJson), [0, 4, 6].map(i => canonicalHistoryJson(inventory[i])));
+    const disclosed = JSON.stringify(unit.sources);
+    for (const marker of ["model-snapshot", "openclaw.system-prompt", "openclaw:bootstrap-context:full", "toolPolicy", "thinkingLevel"]) assert.equal(disclosed.includes(marker), false);
+    assert.equal(unit.input.endOrdinal, "8");
+    const citedRuntime = await x.store.commitInstalledHistoricalObserver({ databasePath: described.databasePath, scope: described.scope, expected,
+      batchId: "cannot-cite-runtime", input: unit.input, dispositions: unit.dispositions,
+      records: [priorRecord("invalid-runtime-citation", "not conversation evidence", { kind: "observation", sources: [unit.input.entries[1].source] })] });
+    assert.equal(citedRuntime.status, "error", "excluded runtime bookkeeping cannot ground an observation");
+    ok(await x.store.commitInstalledHistoricalObserver({ databasePath: described.databasePath, scope: described.scope, expected, batchId: "runtime-prefix", input: unit.input, dispositions: unit.dispositions, records: [] }));
+    assert.deepEqual(ok(await x.store.readInstalledHistoricalDispositions({ ...described, startOrdinal: "0", limit: 16 })), dispositions);
+    const retained = ok(await x.store.readSealedHistoricalEntries({ databasePath: described.databasePath, scope: described.scope, descriptor: described.descriptor, startOrdinal: "0", limit: 16, maxBytes: 2 * 1024 * 1024 }));
+    assert.deepEqual(retained.entries.map(e => e.rawJson), inventory.slice(0, 8).map(canonicalHistoryJson), "excluded metadata and original messages remain intact");
+    await access.dispose();
+    const reopened = await x.attach(actualStore(), { loadHistoryIntakeModule: async () => assert.fail("sealed prefix must not reload") }); access = reopened.access;
+    assert.deepEqual(await access.prepareHistoricalObserver!(reopened.scope), { kind: "end" });
+    assert.deepEqual(ok(await actualStore().readInstalledHistoricalDispositions({ ...described, startOrdinal: "0", limit: 16 })), dispositions);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("installed intake keeps a bounded snapshot cause and writes no import for an invalid suffix", async () => {
+  const x = await fixture(true, 2, false, true); let access: SessionAccess | undefined;
+  try {
+    const events = installedHistoryEvents("old", x.events[2].message, x.events[3].message);
+    events[11].data.extra = "SECRET";
+    x.events.splice(0, x.events.length, ...events as typeof x.events);
+    const a = await x.attach(); access = a.access;
+    await assert.rejects(access.intakeHistory!(a.scope), (error: unknown) => {
+      assert.ok(error instanceof Error); assert.equal(error.message, "OM_HISTORY_INTAKE_UNAVAILABLE");
+      assert.deepEqual(error.cause, { stage: "snapshot_preparation", code: "UNSUPPORTED_SOURCE" }); return true;
+    });
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope };
+    const expected = ok(await x.store.readMemoryOwnerBinding(scoped));
+    assert.equal(ok(await x.store.readBackfillImport({ ...scoped, expected })), null);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
 
 test("installed access prepares the stored cutoff/current soft target, resumes a confirmed whole checkpoint without native reload, and ends read-only", async () => {
   const x = await fixture(true, 4); let access: SessionAccess | undefined;

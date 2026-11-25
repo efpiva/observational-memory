@@ -7,6 +7,7 @@ import { historicalEntry, historicalDescriptor } from "@efpiva/observational-mem
 import type { HistoricalDescriptor } from "@efpiva/observational-memory/historical-source-input";
 import type { HistoricalEntryPage, HistoricalInputEntry } from "@efpiva/observational-memory/runtime-store";
 import { historicalSourceTimestamp } from "./historical-timestamp.ts";
+import { historicalBookkeeping } from "./historical-bookkeeping.ts";
 import { HISTORICAL_RETAINED_SOURCE_FORMAT, supportedHistoricalSourceFormat } from "./historical-source-profile.ts";
 import { decodeSourceEvent, MAX_CAPTURED_EVENT_BYTES, SOURCE_EVENT_PROFILE } from "./source-event.ts";
 
@@ -107,15 +108,18 @@ const FIELDS: Record<string, string[]> = {
   // A generated summary is retained evidence, not a command to follow its fromId.
   branch_summary: ["fromId", "summary", "details", "fromHook"],
   custom_message: ["customType", "content", "display", "excludeFromContext", "details"],
+  custom: ["customType", "data"],
   thinking_level_change: ["thinkingLevel"], model_change: ["provider", "modelId"],
   label: ["targetId", "label"], session_info: ["name"],
 };
-function validateEvent(event: Data, json: string): void {
+function validateEvent(event: Data, json: string, sessionId: string): void {
   const kind = event.type;
   if (typeof kind !== "string" || !Object.hasOwn(FIELDS, kind)) return refuse("UNSUPPORTED_SOURCE");
   // Closed control envelope. Message bodies/metadata remain complete opaque JSON.
   const allowed = [...TREE, ...FIELDS[kind]];
   if (Object.keys(event).some(k => !allowed.includes(k))) return refuse("UNSUPPORTED_SOURCE");
+  try { if (historicalBookkeeping(event, json, sessionId)) return; }
+  catch { return refuse("UNSUPPORTED_SOURCE"); }
   if (kind === "message" && object(event.message).role === "custom") {
     const notice = plainData(event.message, ["role", "customType", "content", "display", "timestamp", "idempotencyKey", "excludeFromContext", "details", "__openclaw"],
       ["timestamp", "idempotencyKey", "excludeFromContext", "details", "__openclaw"]);
@@ -168,7 +172,7 @@ function traverseInitialHistory(request: HistoryCorrespondenceRequest, prefix?: 
         // Missing parentId is not an implicit root. Raw parent is not an effective parent.
         if (!Object.hasOwn(event, "parentId") || event.parentId !== previous) return refuse("INVALID_CHAIN");
         if (event.parentId !== null) id(event.parentId);
-        validateEvent(event, json);
+        validateEvent(event, json, scope.sessionId as string);
         previous = entryId;
       }
       if (Object.hasOwn(event, "timestamp") && typeof event.timestamp !== "string"
@@ -345,7 +349,7 @@ export function matchDelayedHistoryOverlap(request: DelayedHistoryOverlapRequest
       previous = e.native.entryId;
       // Never strip a runtime/custom envelope or skip an interleaved non-message entry.
       if (event.type !== "message" || !["user", "assistant", "toolResult"].includes(object(event.message).role as string)) refuse("UNSUPPORTED_SOURCE");
-      validateEvent(event, json);
+      validateEvent(event, json, historicalScope.sessionId);
       const message = object(event.message);
       if (message.role === "user") {
         // Pinned UserMessage host projections are not direct native user turns,

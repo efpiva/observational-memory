@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { captureRuntimeRequest } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import { descriptor, ownTurn } from "./capture-data.ts";
+import { canonicalHistoryJson, installedHistoryEvents } from "./installed-history-test-fixture.ts";
 import { HISTORY_INTAKE_LIMITS, matchInitialHistoryBoundary, prepareInitialHistorySnapshot } from "./history-correspondence.ts";
 import type { HistoryCorrespondenceCode, HistoryCorrespondenceRequest, InitialHistorySnapshotRequest } from "./history-correspondence.ts";
 
@@ -51,6 +52,49 @@ function prepared(r: InitialHistorySnapshotRequest) {
   if (result.status !== "prepared") assert.fail();
   return result;
 }
+
+function normalHistory(): HistoryCorrespondenceRequest {
+  const r = fixture(), events = installedHistoryEvents(scope.sessionId, r.firstDeliveredMessage, { role: "assistant", content: "synthetic reply" });
+  events[8].id = "activation"; events[9].parentId = "activation";
+  return { ...r, events };
+}
+test("normal 12-event inventory prepares the exact eight-event prefix without dropping runtime originals", () => {
+  const r = normalHistory(), result = prepared(preparation(r));
+  assert.equal(result.extent.retainedEventCount, 12);
+  assert.equal(result.extent.endOrdinalExclusive, 8);
+  assert.deepEqual(result.chunks.flatMap(c => c.entries).map(e => e.rawJson), r.events.slice(0, 8).map(canonicalHistoryJson));
+  assert.equal(result.descriptor.snapshotDigest, createHash("sha256").update(r.events.slice(0, 8).map(canonicalHistoryJson).join("\n") + "\n").digest("hex"));
+  const changed = normalHistory(); event(changed, 9).data.tools[0].description = "different valid runtime metadata";
+  assert.deepEqual(prepared(preparation(changed)).chunks, result.chunks);
+});
+test("runtime bookkeeping is a closed structural allowlist, including every live-suffix event", () => {
+  const changes = [
+    (e: any) => { e.type = "future_type"; },
+    (e: any) => { e.appendMode = "side"; },
+    (e: any) => { e.supersedesEntryId = "old"; },
+  ];
+  for (const ordinal of [1, 2, 3, 5, 7, 9, 11]) for (const change of changes) {
+    const r = normalHistory(); change(event(r, ordinal));
+    assert.deepEqual(prepareInitialHistorySnapshot(preparation(r)), { status: "refused", code: "UNSUPPORTED_SOURCE" });
+  }
+  for (const [ordinal, change] of [
+    [1, (e: any) => { delete e.provider; }], [2, (e: any) => { e.thinkingLevel = 1; }],
+    [3, (e: any) => { e.customType = "not-proven-bookkeeping"; }],
+    [3, (e: any) => { e.data.timestamp = "1000"; }], [3, (e: any) => { e.data.modelApi = null; }],
+    [5, (e: any) => { e.data.restart = true; }], [5, (e: any) => { delete e.data.tools; }],
+    [7, (e: any) => { e.data.sessionId = "foreign"; }],
+    [9, (e: any) => { e.customType = "future-custom"; }], [9, (e: any) => { e.data.tools[0].parameters = []; }],
+    [9, (e: any) => { e.data.tools[0].unknown = true; }], [9, (e: any) => { e.data.toolPolicy = null; }],
+    [11, (e: any) => { delete e.data.runId; }], [11, (e: any) => { e.data.extra = true; }],
+  ] as const) {
+    const r = normalHistory(); change(event(r, ordinal));
+    assert.deepEqual(prepareInitialHistorySnapshot(preparation(r)), { status: "refused", code: "UNSUPPORTED_SOURCE" });
+  }
+  for (const ordinal of [9, 11]) {
+    const r = normalHistory(); event(r, ordinal).parentId = "wrong";
+    assert.deepEqual(prepareInitialHistorySnapshot(preparation(r)), { status: "refused", code: "INVALID_CHAIN" });
+  }
+});
 
 test("preparation captures exact canonical UTF-8/LF bytes, native metadata and only the prefix", () => {
   const r = fixture();
