@@ -220,7 +220,8 @@ export function createMaintenancePass(options: {
         if (batch) return observed({ status: batch.outcome === "completed" ? "saved" : "no_progress", batch });
       } else if (attempt && completePolicy && completeManifest) {
         // Only a known prepublication failure, under all known delivered input.
-        // Denied authority may leave the started attempt consumed.
+        // Denied authority may leave the attempt started. Only a later ordinary
+        // wake with fresh authorization can replace that unpublished attempt.
         try {
           await storage(completePolicy);
           await completePolicy.guard({ action: "commit", manifest: completeManifest }, access => {

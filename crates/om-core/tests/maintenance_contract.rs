@@ -692,7 +692,7 @@ fn independent_attempts_fixed_failures_no_progress_rearming_and_late_completion(
             ValidationError::UnchangedMaintenanceTrigger
         ))
     );
-    // Crash/abandonment consumes the trigger too, with no persisted running lease.
+    // A later ordinary wake can redo an unpublished trigger with a fresh ID.
     let c = s
         .begin_maintenance(
             &s.read_active_memory_snapshot(0).unwrap(),
@@ -701,14 +701,16 @@ fn independent_attempts_fixed_failures_no_progress_rearming_and_late_completion(
             &identity("c"),
         )
         .unwrap();
-    assert!(s
+    let redone = s
         .begin_maintenance(
             &s.read_active_memory_snapshot(0).unwrap(),
             RecordKind::Reflection,
             "crashed",
-            &identity("c")
+            &identity("c"),
         )
-        .is_err());
+        .unwrap();
+    assert_eq!(redone.trigger_digest, c.trigger_digest);
+    assert!(redone.revision > c.revision);
     let d = s
         .begin_maintenance(
             &s.read_active_memory_snapshot(0).unwrap(),
@@ -767,6 +769,71 @@ fn independent_attempts_fixed_failures_no_progress_rearming_and_late_completion(
             .outcome,
         MaintenanceOutcome::NoProgress
     );
+}
+
+#[test]
+fn reopened_unpublished_attempts_redo_but_committed_checkpoint_does_not() {
+    for failed in [false, true] {
+        let (d, mut s) = fixture();
+        originals(&mut s, 0, "A", &["a", "b"]);
+        let scope = s.scope().clone();
+        let config = identity("recovery");
+        let snapshot = s.read_active_memory_snapshot(0).unwrap();
+        let a = s
+            .begin_maintenance(&snapshot, RecordKind::Reflection, "lost", &config)
+            .unwrap();
+        if failed {
+            s.fail_maintenance(&a).unwrap();
+        }
+        drop(s);
+        let mut s =
+            MemoryStore::open_managed(&d.path().join("memory.sqlite"), scope.clone()).unwrap();
+        let fresh = s.read_active_memory_snapshot(0).unwrap();
+        let redo = s
+            .begin_maintenance(&fresh, a.kind, "redo", &config)
+            .unwrap();
+        assert_eq!(redo.trigger_digest, a.trigger_digest);
+        assert!(redo.revision > a.revision);
+        let mut p = MaintenanceProposal {
+            attempt: a,
+            snapshot,
+            batch_id: "old".into(),
+            fully_read: vec![],
+            additions: vec![],
+            changes: vec![],
+        };
+        assert!(s.publish_maintenance(&p).is_err());
+        p.attempt = redo;
+        p.snapshot = fresh;
+        p.batch_id = "saved".into();
+        let batch = s.publish_maintenance(&p).unwrap();
+        drop(s); // Lost reply after durable no-progress checkpoint.
+        let mut s = MemoryStore::open_managed(&d.path().join("memory.sqlite"), scope).unwrap();
+        assert_eq!(
+            s.read_maintenance_batch(0, &p.batch_id, &maintenance_proposal_digest(&p).unwrap())
+                .unwrap(),
+            Some(batch.clone())
+        );
+        assert_eq!(s.publish_maintenance(&p).unwrap(), batch);
+        assert_eq!(
+            s.begin_maintenance(
+                &s.read_active_memory_snapshot(0).unwrap(),
+                p.attempt.kind,
+                "duplicate",
+                &config
+            ),
+            Err(StoreError::Validation(
+                ValidationError::UnchangedMaintenanceTrigger
+            ))
+        );
+        assert_eq!(
+            db(&d)
+                .query_row("SELECT count(*) FROM maintenance_batches", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }
 
 #[test]

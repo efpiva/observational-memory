@@ -269,6 +269,66 @@ for (const committed of [false, true]) test(`installed publication: lost begin c
   } finally { await f.close(); }
 });
 
+for (const fault of ["abandoned-begin", "absent-begin", "failed", "absent-publish", "committed-publish", "unreadable"] as const)
+  test(`installed publication: later ordinary wake reconciles ${fault} without replay or self-retry`, async () => {
+    let wake = 0, begins = 0, writes = 0, attemptReads = 0, batchReads = 0;
+    const f = await installedWorker("reflection", async c => {
+      await c.call("record_reflection_maintenance", { outcome: "complete", additions: [], changes: [] }); c.turn([]); return c.finish();
+    }, store => ({ ...store,
+      async beginOwnerMaintenance(args) {
+        begins++;
+        if (fault === "unreadable" && wake === 1) return { wireVersion: 3, status: "error", code: "INVALID_STORED_DATA" };
+        if (wake === 0 && (fault === "abandoned-begin" || fault === "absent-begin")) {
+          if (fault === "abandoned-begin") ok(await store.beginOwnerMaintenance(args));
+          throw Error("synthetic lost begin response");
+        }
+        return store.beginOwnerMaintenance(args);
+      },
+      async readOwnerMaintenanceAttempt(args) {
+        attemptReads++;
+        // The abandoned begin cannot be confirmed on the first invocation.
+        if (wake === 0 && fault === "abandoned-begin") throw Error("synthetic unavailable attempt read");
+        return store.readOwnerMaintenanceAttempt(args);
+      },
+      async publishOwnerMaintenance(args) {
+        writes++;
+        if (wake === 0) {
+          if (fault === "failed") return { wireVersion: 3, status: "error", code: "MAINTENANCE_CONFLICT" };
+          if (fault === "committed-publish") ok(await store.publishOwnerMaintenance(args));
+          throw Error("synthetic lost publish response");
+        }
+        return store.publishOwnerMaintenance(args);
+      },
+      async readOwnerMaintenanceBatch(args) {
+        batchReads++;
+        if (fault === "unreadable") throw Error("synthetic unavailable batch read");
+        return store.readOwnerMaintenanceBatch(args);
+      },
+    }), false, {});
+    try {
+      const first = await f.a.access.publishInstalledMaintenance!(f.a.scope, "reflection");
+      assert.equal(first.status, fault === "failed" ? "failed" : fault === "committed-publish" ? "no_progress" : "unconfirmed");
+      assert.equal(begins, 1); assert.equal(writes, fault.endsWith("begin") ? 0 : 1);
+      assert.equal(attemptReads, fault.endsWith("begin") ? 1 : 0);
+      assert.equal(batchReads, ["absent-publish", "committed-publish", "unreadable"].includes(fault) ? 1 : 0);
+      const before = f.calls();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(f.calls(), before, "completion cannot self-retry");
+      wake = 1;
+      const second = await f.a.access.publishInstalledMaintenance!(f.a.scope, "reflection");
+      assert.equal(second.status, fault === "committed-publish" ? "skipped" : fault === "unreadable" ? "unconfirmed" : "no_progress", JSON.stringify(second));
+      assert.equal(f.calls(), before + Number(!["committed-publish", "unreadable"].includes(fault)));
+      if (fault === "unreadable") {
+        assert.equal(writes, 1, "still-unknown storage cannot grant a blind write");
+        wake = 2;
+        assert.equal((await f.a.access.publishInstalledMaintenance!(f.a.scope, "reflection")).status, "no_progress");
+      }
+      const savedWrites = writes;
+      assert.deepEqual(await f.a.access.publishInstalledMaintenance!(f.a.scope, "reflection"), { status: "skipped", reason: "unchanged_trigger" });
+      assert.equal(writes, savedWrites, "durable checkpoint prevents duplicate publication");
+    } finally { await f.close(); }
+  });
+
 test("installed publication: closure joins the issued publication and cannot confirm after revocation", async () => {
   const entered = gate(), release = gate(); let writes = 0, reads = 0;
   const f = await installedWorker("reflection", async c => {

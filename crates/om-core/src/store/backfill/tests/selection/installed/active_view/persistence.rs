@@ -334,12 +334,13 @@ fn owner_maintenance_failure_empty_and_new_frontiers_have_exact_trigger_semantic
     );
     assert!(w.publish_owner_maintenance(&p, &digest(&p)).is_err());
     assert_eq!(snapshot(&f, f.expected.active_window, None), before);
-    assert_eq!(
-        w.begin_owner_maintenance(&before, RecordKind::Observation, "again", &identity(1)),
-        Err(StoreError::Validation(
-            ValidationError::UnchangedMaintenanceTrigger
-        ))
-    );
+    drop(w);
+    let mut w = writer(&f);
+    let redone = begin(&f, &mut w, RecordKind::Observation, "again", 1);
+    assert_eq!(redone.attempt.trigger_digest, p.attempt.trigger_digest);
+    assert!(redone.attempt.revision > p.attempt.revision);
+    assert!(w.publish_owner_maintenance(&p, &digest(&p)).is_err());
+    assert!(w.fail_owner_maintenance(&p.attempt).is_err());
     // Kind is independent. A no-progress batch journals but keeps the view.
     let empty = begin(&f, &mut w, RecordKind::Reflection, "empty", 1);
     let b = publish(&mut w, &empty);
@@ -370,6 +371,105 @@ fn owner_maintenance_failure_empty_and_new_frontiers_have_exact_trigger_semantic
             .outcome,
         MaintenanceOutcome::Failed
     );
+}
+
+#[test]
+fn owner_maintenance_reopened_abandoned_begin_redoes_without_duplicate_publication() {
+    let f = populated();
+    let mut w = writer(&f);
+    let abandoned = begin(&f, &mut w, RecordKind::Reflection, "abandoned", 1);
+    drop(w); // Lost begin reply or crash before publication.
+    let mut w = writer(&f);
+    assert!(w
+        .read_owner_maintenance_batch(
+            &f.expected.owner,
+            f.expected.active_window,
+            &abandoned.batch_id,
+            &digest(&abandoned)
+        )
+        .unwrap()
+        .is_none());
+    let redo = begin(&f, &mut w, RecordKind::Reflection, "redo", 1);
+    assert_eq!(
+        redo.attempt.trigger_digest,
+        abandoned.attempt.trigger_digest
+    );
+    assert!(redo.attempt.revision > abandoned.attempt.revision);
+    assert!(w
+        .publish_owner_maintenance(&abandoned, &digest(&abandoned))
+        .is_err());
+    let batch = publish(&mut w, &redo);
+    drop(w); // Lost publication reply, but the transaction committed.
+    let mut w = writer(&f);
+    assert_eq!(
+        w.read_owner_maintenance_batch(
+            &f.expected.owner,
+            f.expected.active_window,
+            &redo.batch_id,
+            &digest(&redo)
+        )
+        .unwrap(),
+        Some(batch.clone())
+    );
+    assert_eq!(publish(&mut w, &redo), batch);
+    let s = snapshot(&f, f.expected.active_window, None);
+    let mut policy = identity(1);
+    policy.pressure -= 1;
+    assert_eq!(
+        w.begin_owner_maintenance(&s, RecordKind::Reflection, "duplicate", &policy),
+        Err(StoreError::Validation(
+            ValidationError::UnchangedMaintenanceTrigger
+        ))
+    );
+    let count: i64 = w
+        .connection
+        .query_row("SELECT count(*) FROM maintenance_batches", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn owner_maintenance_unreadable_checkpoint_does_not_grant_redo() {
+    for committed in [false, true] {
+        let f = populated();
+        let mut w = writer(&f);
+        let p = begin(&f, &mut w, RecordKind::Reflection, "unreadable", 1);
+        if committed {
+            publish(&mut w, &p);
+            w.connection
+                .execute(
+                    "UPDATE maintenance_batches SET result='{}' WHERE batch_id=?1",
+                    [&p.batch_id],
+                )
+                .unwrap();
+            // A different latest attempt must not hide an unreadable checkpoint
+            // on the trigger being considered for redo.
+            begin(&f, &mut w, RecordKind::Reflection, "other-policy", 2);
+        } else {
+            w.connection
+                .execute(
+                    "UPDATE maintenance_attempts SET descriptor='{}' WHERE attempt_id=?1",
+                    [&p.attempt.id],
+                )
+                .unwrap();
+        }
+        drop(w);
+        let mut w = writer(&f);
+        let s = snapshot(&f, f.expected.active_window, None);
+        assert!(w
+            .begin_owner_maintenance(&s, RecordKind::Reflection, "blind", &identity(1))
+            .is_err());
+        assert_eq!(
+            w.connection
+                .query_row(
+                    "SELECT count(*) FROM maintenance_attempts WHERE attempt_id='blind'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    }
 }
 
 #[test]
@@ -563,12 +663,15 @@ fn owner_maintenance_accepted_frontier_not_capture_arrival_rearms_and_keeps_prog
     let t = target(&w, "later-arrival", "[{}]");
     w.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
     let s = snapshot(&f, f.expected.active_window, None);
-    assert_eq!(
-        w.begin_owner_maintenance(&s, RecordKind::Observation, "arrival-only", &identity(1)),
-        Err(StoreError::Validation(
-            ValidationError::UnchangedMaintenanceTrigger
-        ))
-    );
+    let redo = w
+        .begin_owner_maintenance(&s, RecordKind::Observation, "arrival-only", &identity(1))
+        .unwrap();
+    // Capture arrival did not rearm the frontier, but the unpublished attempt
+    // can still be recomputed. Its old proposal is no longer publishable.
+    assert_eq!(redo.trigger_digest, p.attempt.trigger_digest);
+    assert!(w.publish_owner_maintenance(&p, &digest(&p)).is_err());
+    p.attempt = redo;
+    p.snapshot = s;
     clean_examine(&mut f);
     let checkpoint = source_state(&f, &w);
     let reads = deny_bodies(&w.connection);
