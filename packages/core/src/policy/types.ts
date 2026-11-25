@@ -56,7 +56,7 @@ export interface ManifestItem {
 export type InputManifest = readonly ManifestItem[];
 export type GuardAction =
   | "source_access" | "record_access" | "search_rank" | "model_request"
-  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "commit";
+  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure" | "commit";
 export interface EmbeddingProfileBinding {
   readonly protocol: "openai-compatible";
   readonly provider: string;
@@ -129,8 +129,24 @@ export interface InstalledReflectorDisclosureRequest {
     readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
   };
 }
-export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | InstalledReflectorDisclosureRequest | {
-  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure">;
+/** Initial checked candidate only. No dynamic search/read/tool-result authority. */
+export interface InstalledMaintenanceDisclosureRequest {
+  readonly action: "installed_maintenance_disclosure";
+  readonly manifest: InputManifest;
+  readonly disclosure: {
+    readonly version: 1;
+    readonly identity: import("../owner-memory-view.ts").CapturedOwnerMemoryIdentity;
+    readonly recordKind: "observation" | "reflection";
+    readonly stage: "observation_maintenance" | "reflection_maintenance";
+    readonly promptVersion: "om-observation-maintenance-v1" | "om-reflection-maintenance-v1";
+    readonly inventory: import("../owner-maintenance-candidate.ts").OwnerMaintenanceCandidate["inputInventory"];
+    readonly inventoryDigest: string;
+    readonly candidateDigest: string;
+    readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
+  };
+}
+export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | InstalledReflectorDisclosureRequest | InstalledMaintenanceDisclosureRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure">;
   readonly manifest: InputManifest;
   readonly proposed?: Classification;
 };
@@ -184,6 +200,7 @@ export interface PolicyHost {
   readonly apiVersion: 3;
   readonly installedObserverDisclosureVersion?: 1;
   readonly installedReflectorDisclosureVersion?: 1;
+  readonly installedMaintenanceDisclosureVersion?: 1;
   resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
@@ -194,6 +211,7 @@ export interface Policy {
   readonly apiVersion: 3;
   readonly installedObserverDisclosureVersion?: 1;
   readonly installedReflectorDisclosureVersion?: 1;
+  readonly installedMaintenanceDisclosureVersion?: 1;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
   authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;

@@ -35,13 +35,19 @@ function fixture(budget = 32768,body = "initial body",options: { prefix?: string
     ledger.claim(id,"search_memory",args); ledger.deliver(id,"search_memory",text);
     ledger.message({ message: { role: "toolResult",toolCallId: id,toolName: "search_memory",content: [{ type: "text",text }],isError: false } });
   }
-  function finish() {
-    const prepared: PreparedInputReceipt = { ...observed,version: 1,profile: "openclaw-2026.11.5-llm-input-v1",promptVersion: "synthetic",agentId: "worker",runId: "run",requestedSessionId: "session",effectiveSessionId: "effective",sessionKey: "worker-key",budget: { contextTokenBudget: budget,estimatedPromptTokens: 100 } };
+  function finish(changes: Partial<PreparedInputReceipt> = {}) {
+    const prepared: PreparedInputReceipt = { ...observed,version: 1,profile: "openclaw-2026.11.5-llm-input-v1",promptVersion: "synthetic",agentId: "worker",runId: "run",requestedSessionId: "session",effectiveSessionId: "effective",sessionKey: "worker-key",budget: { contextTokenBudget: budget,estimatedPromptTokens: 100 }, ...changes };
     const native = { meta: { agentMeta: { assistantTurns: turns,usage: { input: turns*80,output: turns*20,cacheRead: turns*20,cacheWrite: 0,total: turns*120,usageReport: { state: "available" } } } } };
     return ledger.finish(native,prepared,evidence.finish(native,prepared,turns));
   }
   return { ledger,assistant,call,finish,model,user,initial };
 }
+test("legacy ledger rejects installed maintenance profiles and substituted observed manifests", () => {
+  for (const changes of [{ profile: "openclaw-2026.11.5-installed-maintenance-input-v1" as const }, { manifestHash: "0".repeat(64) }, { observationHash: "0".repeat(64) }]) {
+    const f = fixture(); f.assistant([{ type: "text", text: "terminal" }]);
+    assert.throws(() => f.finish(changes), /OM_UNSUPPORTED_INPUT/);
+  }
+});
 const prefix = "[Thu 2026-11-19 23:22 PST] ";
 for (const order of ["initial-first","user-first"] as const) test(`prefixed model input and exact raw body are independently charged in ${order} hook order`,() => {
   const body = "initial body", f = fixture(32768,body,{ prefix,order });
