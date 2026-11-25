@@ -10,6 +10,9 @@ export type * from "./maintenance-candidate.ts";
 import { compareProjectionCost } from "./projection-cost.ts";
 import type { ProjectionCostInput, CompareProjectionCostResult } from "./projection-cost.ts";
 export type * from "./projection-cost.ts";
+import { compareOwnerMaintenance } from "./owner-maintenance-comparison.ts";
+import type { OwnerMaintenanceComparisonInput, CompareOwnerMaintenanceResult } from "./owner-maintenance-comparison.ts";
+export type * from "./owner-maintenance-comparison.ts";
 import { compareMaintenance } from "./maintenance-comparison.ts";
 import type { MaintenanceComparisonInput, CompareMaintenanceResult } from "./maintenance-comparison.ts";
 export type * from "./maintenance-comparison.ts";
@@ -76,6 +79,7 @@ export interface NativeBinding {
   renderCurrentMemory(input: CapturedMemoryInput): Promise<RenderCurrentMemoryResult>;
   renderOwnerCurrentMemory(input: CapturedOwnerMemoryInput): Promise<RenderOwnerCurrentMemoryResult>;
   selectOwnerMemoryOrientation(input: CapturedOwnerMemoryInput & { readonly maxRecords: number; readonly maxTextBytes: number }): Promise<SelectOwnerMemoryOrientationResult>;
+  compareOwnerMaintenance(input: OwnerMaintenanceComparisonInput): Promise<CompareOwnerMaintenanceResult>;
   compareMaintenance(input: MaintenanceComparisonInput): Promise<CompareMaintenanceResult>;
   compareProjectionCost(input: ProjectionCostInput): Promise<CompareProjectionCostResult>;
   selectMemoryOrientation(input: CapturedMemoryInput & { readonly maxRecords: number; readonly maxTextBytes: number }): Promise<SelectMemoryOrientationResult>;
@@ -161,6 +165,7 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
     renderCurrentMemory(input) { return renderCurrentMemory(memoryView, input); },
     renderOwnerCurrentMemory(input) { return renderOwnerCurrentMemory(memoryView, input); },
     selectOwnerMemoryOrientation(input) { return selectOwnerMemoryOrientation(memoryView, input); },
+    compareOwnerMaintenance(input) { return compareOwnerMaintenance(memoryView, input); },
     compareMaintenance(input) { return compareMaintenance(memoryView, input); },
     compareProjectionCost(input) { return compareProjectionCost(memoryView, input); },
     selectMemoryOrientation(input) { return selectMemoryOrientation(memoryView, input); },

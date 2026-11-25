@@ -51,16 +51,18 @@ export function positioned(v:unknown,s:RuntimeScope):PositionedRecord{
  if(p.origin!=="maintenance"&&(!le(birthWindow,b.start.item)||birthWindow===b.start.item||header.kind!==(p.origin==="observer"?"observation":"reflection")))invalid();
  return Object.freeze({header,birthWindow,bounds:b,origin:p.origin});
 }
-function action(v:unknown):MembershipAction{
+export function action(v:unknown):MembershipAction{
  const a=plainData(v,["action","reason","rationale","replacements"],["reason","replacements"]),rationale=text(a.rationale,4096);if(!rationale.trim())invalid();
  if(a.action==="restore"){plainData(v,["action","rationale"]);return Object.freeze({action:a.action,rationale});}
  plainData(v,["action","reason","rationale","replacements"]);if(a.action!=="remove"||(a.reason!=="duplicate"&&a.reason!=="superseded"&&a.reason!=="low_value"))invalid();
  const replacements=ids(a.replacements,128);if(a.reason!=="low_value"&&!replacements.length)invalid();return Object.freeze({action:a.action,reason:a.reason,rationale,replacements});
 }
-function change(v:unknown):MembershipChange{const c=plainData(v,["recordId","action"]);return Object.freeze({recordId:id(c.recordId),action:action(c.action)});}
+export function change(v:unknown):MembershipChange{const c=plainData(v,["recordId","action"]);return Object.freeze({recordId:id(c.recordId),action:action(c.action)});}
+export function membershipEvent(v:unknown):MembershipEvent{const e=plainData(v,["batchId","revision","ordinal","action"]);const event=Object.freeze({batchId:id(e.batchId),revision:revision(e.revision,true),ordinal:revision(e.ordinal),action:action(e.action)});if(!le(event.ordinal,"63"))invalid();return event;}
+export function coreMembershipEvent(e:MembershipEvent,decimal:(v:string)=>unknown=v=>v){return{batch_id:e.batchId,revision:decimal(e.revision),ordinal:decimal(e.ordinal),action:e.action};}
 function membership(v:unknown,s:RuntimeScope,w:string,cut:string):RecordMembership{
  const m=plainData(v,["record","state","event"]),record=positioned(m.record,s);let event:MembershipEvent|null=null;
- if(m.event!==null){const e=plainData(m.event,["batchId","revision","ordinal","action"]);event=Object.freeze({batchId:id(e.batchId),revision:revision(e.revision,true),ordinal:revision(e.ordinal),action:action(e.action)});if(!le(event.ordinal,"63")||le(event.revision,record.header.createdRevision)||!le(event.revision,cut))invalid();}
+ if(m.event!==null){event=membershipEvent(m.event);if(le(event.revision,record.header.createdRevision)||!le(event.revision,cut))invalid();}
  const future=!le(record.birthWindow,w)||!le(record.header.createdRevision,cut);
  const state=future?"not_yet_in_window":event===null?(record.birthWindow===w?"active":"archived_by_reset"):event.action.action==="restore"?"active":"removed";
  if(m.state!==state||(future&&event!==null))invalid();return Object.freeze({record,state,event});
@@ -90,8 +92,8 @@ export function proposal(v:unknown,s:RuntimeScope):MaintenanceProposal{
 export function corePositioned(r:PositionedRecord){return{header:coreHeader(r.header),birth_window:r.birthWindow,bounds:r.bounds,origin:r.origin};}
 export function coreSnapshot(s:ActiveMemorySnapshot){return{scope:coreScope(s.scope),processing_start:s.processingStart,cut:s.cut,view_version:s.viewVersion,active:s.active.map(corePositioned)};}
 function coreAttempt(a:MaintenanceAttempt){return{scope:coreScope(a.scope),processing_start:a.processingStart,kind:a.kind==="observation"?"Observation":"Reflection",id:a.id,revision:a.revision,trigger_digest:a.triggerDigest,snapshot_digest:a.snapshotDigest,view_version:a.viewVersion,cut:a.cut};}
-function coreMembership(m:RecordMembership){return{record:corePositioned(m.record),state:{state:m.state},event:m.event===null?null:{batch_id:m.event.batchId,revision:m.event.revision,ordinal:m.event.ordinal,action:m.event.action}};}
-function coreChange(c:MembershipChange){return{record_id:c.recordId,action:c.action};}
+function coreMembership(m:RecordMembership){return{record:corePositioned(m.record),state:{state:m.state},event:m.event===null?null:coreMembershipEvent(m.event)};}
+export function coreChange(c:MembershipChange){return{record_id:c.recordId,action:c.action};}
 export function coreProposal(p:MaintenanceProposal){return{attempt:coreAttempt(p.attempt),snapshot:coreSnapshot(p.snapshot),batch_id:p.batchId,fully_read:p.fullyRead.map(coreMembership),additions:p.additions.map(coreRecord),changes:p.changes.map(coreChange)};}
 const decimalKeys=new Set(["birth_window","processing_start","cut","view_version","created_revision","append_ordinal","revision","ordinal","segment","item","message","fragment","sequence","UnixMillis","before_version","after_version","committed_revision"]);
 export function coreJson(v:unknown):string{return JSON.stringify(v,(key,value)=>decimalKeys.has(key)&&typeof value==="string"?(JSON as typeof JSON & {rawJSON(v:string):unknown}).rawJSON(value):value);}

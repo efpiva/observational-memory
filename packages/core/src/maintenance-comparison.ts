@@ -45,18 +45,26 @@ function inventories(c: CapturedMemoryInput, p: MaintenanceProposal): { before: 
       || (m.event !== null && (BigInt(m.event.revision) <= BigInt(c.snapshot.processingStart) || BigInt(m.event.revision) > BigInt(c.snapshot.viewVersion)))) invalid();
     coordinates.set(coordinate, r.header.id);
   }
-  type Row = { id: string; kind: "observation" | "reflection"; end: SourcePosition; committed: PositionedRecord | null; ordinal: number };
-  const row = (r: PositionedRecord): Row => ({ id: r.header.id, kind: r.header.kind, end: r.bounds.end, committed: r, ordinal: 0 });
-  const current = new Map(c.snapshot.active.map(r => [r.header.id, row(r)]));
+  return comparisonInventories(c.snapshot.active, p, compareEnd, comparePresentation);
+}
+/** Origin-neutral ordering only. No rendering, scope coercion or successor view. */
+export function comparisonInventories<P, R extends { readonly header: { readonly id: string; readonly kind: "observation" | "reflection" }; readonly bounds: { readonly end: P } }>(
+  records: readonly R[], p: { readonly fullyRead: readonly { readonly record: R; readonly state: string }[]; readonly changes: MaintenanceProposal["changes"]; readonly additions: MaintenanceProposal["additions"]; readonly attempt: { readonly kind: "observation" | "reflection" } },
+  compareEnd: (a: P, b: P) => number, comparePresentation: (a: R, b: R) => number,
+): { before: readonly string[]; after: readonly string[] } {
+  const active = new Map(records.map(r => [r.header.id, r])), support = new Map(p.fullyRead.map(m => [m.record.header.id, m]));
+  type Row = { id: string; kind: "observation" | "reflection"; end: P; committed: R | null; ordinal: number };
+  const row = (r: R): Row => ({ id: r.header.id, kind: r.header.kind, end: r.bounds.end, committed: r, ordinal: 0 });
+  const current = new Map(records.map(r => [r.header.id, row(r)]));
   for (const ch of p.changes) {
-    const m = support.get(ch.recordId)!;
+    const m = support.get(ch.recordId); if (!m) invalid();
     if (ch.action.action === "remove") { if (m.state !== "active" || !current.delete(ch.recordId)) invalid(); }
     else { if ((m.state !== "removed" && m.state !== "archived_by_reset") || current.has(ch.recordId)) invalid(); current.set(ch.recordId, row(m.record)); }
   }
   for (const [ordinal, r] of p.additions.entries()) {
     if (active.has(r.id) || support.has(r.id) || current.has(r.id)) invalid();
     const parents = r.derivation.kind === "consolidated_observation" ? r.derivation.observationIds : r.derivation.kind === "consolidated_reflection" ? r.derivation.reflectionIds : [];
-    let end: SourcePosition | null = null;
+    let end: P | null = null;
     for (const id of parents) { const m = support.get(id); if (!m) invalid(); if (end === null || compareEnd(end, m.record.bounds.end) < 0) end = m.record.bounds.end; }
     if (end === null) invalid();
     current.set(r.id, { id: r.id, kind: p.attempt.kind, end, committed: null, ordinal });
@@ -69,7 +77,7 @@ function inventories(c: CapturedMemoryInput, p: MaintenanceProposal): { before: 
     if (a.committed || b.committed) return a.committed ? -1 : 1;
     return a.ordinal - b.ordinal;
   }).map(r => r.id);
-  return { before: Object.freeze([...c.snapshot.active].sort(comparePresentation).map(r => r.header.id)), after: Object.freeze(after) };
+  return { before: Object.freeze([...records].sort(comparePresentation).map(r => r.header.id)), after: Object.freeze(after) };
 }
 function capture(input: unknown) {
   const r = plainData(input, ["snapshot", "bodies", "proposal", "supportBodies", "targetTokens"]);
@@ -93,25 +101,25 @@ function capture(input: unknown) {
   fit(Buffer.byteLength(json), WIRE);
   return { ...c, proposal: p, targetTokens, proposalDigest, order, json };
 }
-function summary(value: unknown, expected: readonly string[]): MemoryPressureSummary {
+export function comparisonSummary(value: unknown, expected: readonly string[]): MemoryPressureSummary {
   const s = plainData(value, ["textSha256", "emittedBytes", "estimatedTokens", "selectedIds"]);
   const textSha256 = digest(s.textSha256), emittedBytes = limit(s.emittedBytes, CORE), estimatedTokens = limit(s.estimatedTokens, TOKENS);
   const selectedIds = Object.freeze(array(s.selectedIds, 4096).map(id));
   if (!same(selectedIds, expected) || estimatedTokens !== Math.ceil(emittedBytes / 4)) invalid();
   return Object.freeze({ textSha256, emittedBytes, estimatedTokens, selectedIds });
 }
+export function corePressureSummary(s: MemoryPressureSummary) { return { text_sha256:s.textSha256, emitted_bytes:s.emittedBytes, estimated_tokens:s.estimatedTokens, selected_ids:s.selectedIds }; }
 function result(value: unknown, c: ReturnType<typeof capture>): MaintenancePressureComparison {
   const r = plainData(value, ["identity", "proposalDigest", "targetTokens", "rendererVersion", "estimatorVersion", "before", "hypotheticalAfter", "beforeExcess", "afterExcess", "noWorse"]);
   const bound = identity(r.identity, c.snapshot);
   if (r.proposalDigest !== c.proposalDigest || r.targetTokens !== c.targetTokens || r.rendererVersion !== "om-memory-jsonl-v1" || r.estimatorVersion !== "utf8-ceil-div4-v1") invalid();
-  const before = summary(r.before, c.order.before), hypotheticalAfter = summary(r.hypotheticalAfter, c.order.after);
+  const before = comparisonSummary(r.before, c.order.before), hypotheticalAfter = comparisonSummary(r.hypotheticalAfter, c.order.after);
   const excess = (n: number) => Number(BigInt(n) > BigInt(c.targetTokens) ? BigInt(n) - BigInt(c.targetTokens) : 0n);
   const beforeExcess = limit(r.beforeExcess, TOKENS), afterExcess = limit(r.afterExcess, TOKENS);
   if (beforeExcess !== excess(before.estimatedTokens) || afterExcess !== excess(hypotheticalAfter.estimatedTokens) || r.noWorse !== (afterExcess <= beforeExcess)
     || (!c.proposal.additions.length && !c.proposal.changes.length && !same(before, hypotheticalAfter))) invalid();
   const result = Object.freeze({ identity: bound, proposalDigest: c.proposalDigest, targetTokens: c.targetTokens, rendererVersion: r.rendererVersion, estimatorVersion: r.estimatorVersion, before, hypotheticalAfter, beforeExcess, afterExcess, noWorse: r.noWorse });
-  const coreSummary = (s: MemoryPressureSummary) => ({ text_sha256: s.textSha256, emitted_bytes: s.emittedBytes, estimated_tokens: s.estimatedTokens, selected_ids: s.selectedIds });
-  fit(Buffer.byteLength(coreJson({ identity: coreIdentity(bound), proposal_digest: result.proposalDigest, target_tokens: (JSON as typeof JSON & { rawJSON(s: string): unknown }).rawJSON(result.targetTokens), renderer_version: result.rendererVersion, estimator_version: result.estimatorVersion, before: coreSummary(before), after: coreSummary(hypotheticalAfter), before_excess: beforeExcess, after_excess: afterExcess, no_worse: result.noWorse })));
+  fit(Buffer.byteLength(coreJson({ identity: coreIdentity(bound), proposal_digest: result.proposalDigest, target_tokens: (JSON as typeof JSON & { rawJSON(s: string): unknown }).rawJSON(result.targetTokens), renderer_version: result.rendererVersion, estimator_version: result.estimatorVersion, before: corePressureSummary(before), after: corePressureSummary(hypotheticalAfter), before_excess: beforeExcess, after_excess: afterExcess, no_worse: result.noWorse })));
   return result;
 }
 export async function compareMaintenance(native: (json: string) => unknown, input: MaintenanceComparisonInput): Promise<CompareMaintenanceResult> {

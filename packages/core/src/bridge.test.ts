@@ -17,7 +17,7 @@ test("real addon reports API 31, schema 21 and runtime wire 3 and stage wire 3 t
   const binding: NativeBinding = loadNativeBinding(addonPath);
   const actual: BindingInfo = binding.getBindingInfo();
   assert.deepEqual(actual, { ...info, coreVersion });
-  assert.deepEqual(Object.keys(binding), ["runtimeStore", "getBindingInfo", "createWorkCoordinator", "createRecorder", "createMaintenanceRecorder", "planHistoricalFragments", "renderHistoricalFragment", "inspectJson", "prepareSourceFields", "prepareStageCandidate", "prepareInstalledObserverCandidate", "prepareInstalledReflectorCandidate", "prepareMaintenanceCandidate", "renderCurrentMemory", "renderOwnerCurrentMemory", "selectOwnerMemoryOrientation", "compareMaintenance", "compareProjectionCost", "selectMemoryOrientation", "readAdmission"]);
+  assert.deepEqual(Object.keys(binding), ["runtimeStore", "getBindingInfo", "createWorkCoordinator", "createRecorder", "createMaintenanceRecorder", "planHistoricalFragments", "renderHistoricalFragment", "inspectJson", "prepareSourceFields", "prepareStageCandidate", "prepareInstalledObserverCandidate", "prepareInstalledReflectorCandidate", "prepareMaintenanceCandidate", "renderCurrentMemory", "renderOwnerCurrentMemory", "selectOwnerMemoryOrientation", "compareOwnerMaintenance", "compareMaintenance", "compareProjectionCost", "selectMemoryOrientation", "readAdmission"]);
 });
 test("loader rejects relative, absent and unloadable addons without leaking paths or exceptions", () => {
   assert.throws(() => loadNativeBinding("relative.node"), /^Error: NATIVE_LOAD_FAILURE$/);

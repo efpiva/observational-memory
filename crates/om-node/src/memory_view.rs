@@ -26,6 +26,17 @@ struct BodyIn {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    CompareOwnerMaintenance {
+        #[serde(rename = "wireVersion")]
+        wire_version: u32,
+        snapshot: crate::owner_memory_wire::Snapshot,
+        bodies: Bounded<crate::owner_memory_wire::Body, 4096>,
+        proposal: crate::owner_memory_wire::Proposal,
+        #[serde(rename = "supportBodies")]
+        support_bodies: Bounded<crate::owner_memory_wire::Body, 128>,
+        #[serde(rename = "targetTokens")]
+        target_tokens: Decimal,
+    },
     OwnerRender {
         #[serde(rename = "wireVersion")]
         wire_version: u32,
@@ -121,7 +132,7 @@ enum CandidateClassification {
 fn identity(i: &CapturedMemoryIdentity) -> Value {
     json!({"scope":scope_value(&i.scope),"processingStart":Decimal(i.processing_start),"cut":Decimal(i.cut),"viewVersion":Decimal(i.view_version),"snapshotDigest":i.snapshot_digest})
 }
-fn summary(s: &MemoryPressureSummary) -> Value {
+pub(crate) fn summary(s: &MemoryPressureSummary) -> Value {
     json!({"textSha256":s.text_sha256,"emittedBytes":s.emitted_bytes,"estimatedTokens":s.estimated_tokens,"selectedIds":s.selected_ids})
 }
 fn body(b: BodyIn) -> Result<BoundRecord, &'static str> {
@@ -145,6 +156,23 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
     }
     let r: Request = serde_json::from_str(input).map_err(|_| "INVALID_REQUEST")?;
     let (version, scope, snapshot, bodies, limits, comparison, candidate) = match r {
+        Request::CompareOwnerMaintenance {
+            wire_version,
+            snapshot,
+            bodies,
+            proposal,
+            support_bodies,
+            target_tokens,
+        } => {
+            return crate::owner_memory_wire::compare(
+                wire_version,
+                snapshot,
+                bodies,
+                proposal,
+                support_bodies,
+                target_tokens,
+            )
+        }
         Request::OwnerRender {
             wire_version,
             snapshot,

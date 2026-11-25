@@ -36,7 +36,7 @@ export function ownerMemoryInputBudget(snapshot: OwnerActiveMemorySnapshot): (bo
   fit(used);
   return body => { used += size({ header: coreOwnerHeader(body.header), record: coreRecord(body.record) }) + Number(n++ > 0); fit(used); };
 }
-function capture(input: unknown, operation: "owner_render" | "owner_orientation") {
+export function captureOwnerMemoryInput(input: unknown, operation: "owner_render" | "owner_orientation", encode = true) {
   const r = plainData(input, operation === "owner_render" ? ["snapshot", "bodies"] : ["snapshot", "bodies", "maxRecords", "maxTextBytes"]), snapshot = ownerSnapshot(r.snapshot);
   const headers = new Map(snapshot.active.map(p => [p.header.id,p])), supplied = array(r.bodies,4096), seen = new Set<string>();
   if (supplied.length !== headers.size) invalid();
@@ -49,24 +49,24 @@ function capture(input: unknown, operation: "owner_render" | "owner_orientation"
     charge(result); seen.add(p.header.id); return result;
   }));
   const limits = operation === "owner_orientation" ? { maxRecords: limit(r.maxRecords,64), maxTextBytes: limit(r.maxTextBytes,65536) } : {};
-  const json = JSON.stringify({ wireVersion: 1, operation, snapshot, bodies, ...limits }); fit(Buffer.byteLength(json),WIRE);
+  const json = encode ? JSON.stringify({ wireVersion: 1, operation, snapshot, bodies, ...limits }) : ""; fit(Buffer.byteLength(json),WIRE);
   return { snapshot, bodies, ...limits, json };
 }
-type Captured = ReturnType<typeof capture>;
-function identity(v: unknown, s: OwnerActiveMemorySnapshot): CapturedOwnerMemoryIdentity {
+type Captured = ReturnType<typeof captureOwnerMemoryInput>;
+export function ownerMemoryIdentity(v: unknown, s: OwnerActiveMemorySnapshot): CapturedOwnerMemoryIdentity {
   const expected = Object.freeze({ owner:s.owner, window:s.window, cut:s.cut, viewVersion:s.viewVersion, snapshotDigest:ownerSnapshotDigest(s) });
   const r = plainData(v,["owner","window","cut","viewVersion","snapshotDigest"]);
   memoryOwner(r.owner,s.owner);
   if (r.window !== expected.window || r.cut !== expected.cut || r.viewVersion !== expected.viewVersion || r.snapshotDigest !== expected.snapshotDigest) invalid();
   return expected;
 }
-function coreIdentity(i: CapturedOwnerMemoryIdentity) { return { owner: coreOwner(i.owner), window:numeric(i.window), cut:numeric(i.cut), view_version:numeric(i.viewVersion), snapshot_digest:i.snapshotDigest }; }
+export function coreOwnerMemoryIdentity(i: CapturedOwnerMemoryIdentity) { return { owner: coreOwner(i.owner), window:numeric(i.window), cut:numeric(i.cut), view_version:numeric(i.viewVersion), snapshot_digest:i.snapshotDigest }; }
 function compareSource(a: PositionedOwnerRecord,b: PositionedOwnerRecord) { return compareOwnerPosition(a.bounds.end,b.bounds.end) || (BigInt(a.header.createdRevision) === BigInt(b.header.createdRevision) ? Number(BigInt(a.header.appendOrdinal)-BigInt(b.header.appendOrdinal)) : BigInt(a.header.createdRevision) < BigInt(b.header.createdRevision) ? -1 : 1); }
-function comparePresentation(a: PositionedOwnerRecord,b: PositionedOwnerRecord) { return a.header.kind === b.header.kind ? compareSource(a,b) : a.header.kind === "observation" ? -1 : 1; }
+export function compareOwnerPresentation(a: PositionedOwnerRecord,b: PositionedOwnerRecord) { return a.header.kind === b.header.kind ? compareSource(a,b) : a.header.kind === "observation" ? -1 : 1; }
 function* rows(c: CapturedOwnerMemoryInput): Generator<string> {
   yield PREAMBLE.replaceAll("om-memory-jsonl-v1","om-owner-memory-jsonl-v1"); let reflections = false;
   const bodies = new Map(c.bodies.map(b => [b.header.id,b.record]));
-  for (const p of [...c.snapshot.active].sort(comparePresentation)) {
+  for (const p of [...c.snapshot.active].sort(compareOwnerPresentation)) {
     if (p.header.kind === "reflection" && !reflections) { yield REFLECTIONS; reflections = true; }
     const b = bodies.get(p.header.id)!, m = b.metadata;
     yield historicalCoreJson({ id:b.id, text:b.text, source_bounds:coreOwnerBounds(p.bounds), source_time:coreTime(m.sourceTime), event_time:coreTime(m.eventTime), importance:m.importance[0].toUpperCase()+m.importance.slice(1), classification:coreClassification(p.header.admittedClassification) }) + "\n";
@@ -74,30 +74,30 @@ function* rows(c: CapturedOwnerMemoryInput): Generator<string> {
   if (!reflections) yield REFLECTIONS;
 }
 function rendering(v: unknown,c: Captured): CurrentOwnerMemoryRendering {
-  const r = plainData(v,["identity","rendererVersion","estimatorVersion","text","textSha256","emittedBytes","estimatedTokens","selectedIds"]), bound = identity(r.identity,c.snapshot);
+  const r = plainData(v,["identity","rendererVersion","estimatorVersion","text","textSha256","emittedBytes","estimatedTokens","selectedIds"]), bound = ownerMemoryIdentity(r.identity,c.snapshot);
   if (r.rendererVersion !== "om-owner-memory-jsonl-v1" || r.estimatorVersion !== "utf8-ceil-div4-v1") invalid();
   const output = text(r.text,CORE), selectedIds = Object.freeze(array(r.selectedIds,4096).map(id));
-  if (!same(selectedIds,[...c.snapshot.active].sort(comparePresentation).map(p=>p.header.id))) invalid();
+  if (!same(selectedIds,[...c.snapshot.active].sort(compareOwnerPresentation).map(p=>p.header.id))) invalid();
   const emittedBytes = validateRenderedText(r,output,rows(c));
   const result = Object.freeze({ identity:bound, rendererVersion:r.rendererVersion, estimatorVersion:r.estimatorVersion, text:output, textSha256:r.textSha256 as string, emittedBytes, estimatedTokens:Math.ceil(emittedBytes/4), selectedIds });
-  fit(size({ identity:coreIdentity(bound), renderer_version:result.rendererVersion, estimator_version:result.estimatorVersion, text:output, text_sha256:result.textSha256, emitted_bytes:emittedBytes, estimated_tokens:result.estimatedTokens, selected_ids:selectedIds })); return result;
+  fit(size({ identity:coreOwnerMemoryIdentity(bound), renderer_version:result.rendererVersion, estimator_version:result.estimatorVersion, text:output, text_sha256:result.textSha256, emitted_bytes:emittedBytes, estimated_tokens:result.estimatedTokens, selected_ids:selectedIds })); return result;
 }
 function orientation(v: unknown,c: Captured): OwnerMemoryOrientationSelection {
-  const r = plainData(v,["purpose","identity","selected","selectedTextBytes","totalCounts","selectedCounts","omittedCounts"]), bound = identity(r.identity,c.snapshot);
+  const r = plainData(v,["purpose","identity","selected","selectedTextBytes","totalCounts","selectedCounts","omittedCounts"]), bound = ownerMemoryIdentity(r.identity,c.snapshot);
   if (r.purpose !== "bounded_orientation") invalid();
   const byId = new Map(c.bodies.map(b=>[b.header.id,b.record])), expected: PositionedOwnerRecord[] = []; let selectedTextBytes = 0;
   for (const p of [...c.snapshot.active].sort((a,b)=>-compareSource(a,b))) {
     if (expected.length === c.maxRecords!) break;
     const n = Buffer.byteLength(byId.get(p.header.id)!.text); if (n <= c.maxTextBytes!-selectedTextBytes) { selectedTextBytes += n; expected.push(p); }
   }
-  expected.sort(comparePresentation);
+  expected.sort(compareOwnerPresentation);
   const selected = Object.freeze(array(r.selected,64).map(v=>ownerPositioned(v,c.snapshot.owner))), totalCounts = counts(r.totalCounts), selectedCounts = counts(r.selectedCounts), omittedCounts = counts(r.omittedCounts);
   if (!same(selected,expected) || r.selectedTextBytes !== selectedTextBytes || !same(totalCounts,count(c.snapshot.active)) || !same(selectedCounts,count(expected)) || !same(omittedCounts,{ observations:totalCounts.observations-selectedCounts.observations, reflections:totalCounts.reflections-selectedCounts.reflections })) invalid();
   const result = Object.freeze({ purpose:r.purpose, identity:bound, selected, selectedTextBytes, totalCounts, selectedCounts, omittedCounts });
-  fit(size({ purpose:result.purpose, identity:coreIdentity(bound), selected:selected.map(coreOwnerPositioned), selected_text_bytes:selectedTextBytes, total_counts:totalCounts, selected_counts:selectedCounts, omitted_counts:omittedCounts })); return result;
+  fit(size({ purpose:result.purpose, identity:coreOwnerMemoryIdentity(bound), selected:selected.map(coreOwnerPositioned), selected_text_bytes:selectedTextBytes, total_counts:totalCounts, selected_counts:selectedCounts, omitted_counts:omittedCounts })); return result;
 }
 async function invoke(native: (json: string)=>unknown,input: unknown,operation: "owner_render" | "owner_orientation"): Promise<RenderOwnerCurrentMemoryResult | SelectOwnerMemoryOrientationResult> {
-  let c: Captured; try { c = capture(input,operation); } catch (e) { return failure(ownCode(e,"INVALID_REQUEST")); }
+  let c: Captured; try { c = captureOwnerMemoryInput(input,operation); } catch (e) { return failure(ownCode(e,"INVALID_REQUEST")); }
   let reply: unknown; try { reply = await native(c.json); } catch (e) { return failure(ownCode(e,"NATIVE_FAILURE")); }
   try {
     const parsed = parseOwnerReply(text(reply,WIRE)), r = plainData(parsed,["wireVersion","status","result","code"],["result","code"]);

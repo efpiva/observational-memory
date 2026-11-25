@@ -1,4 +1,7 @@
 //! Shared owner view codec. Owner identity is never a source scope.
+#[cfg(test)]
+#[path = "owner_memory_wire_tests.rs"]
+mod tests;
 use crate::{
     installed_intake_wire::{owner, OwnerIn},
     installed_stage_wire::{header, Header},
@@ -125,8 +128,127 @@ pub(crate) fn positioned(p: &PositionedOwnerRecord) -> Value {
 pub(crate) fn snapshot(s: &OwnerActiveMemorySnapshot) -> Value {
     json!({"owner":owner(&s.owner),"window":Decimal(s.window.get()),"cut":Decimal(s.cut),"viewVersion":Decimal(s.view_version),"active":s.active.iter().map(positioned).collect::<Vec<_>>()})
 }
-fn identity(i: &CapturedOwnerMemoryIdentity) -> Value {
+pub(crate) fn identity(i: &CapturedOwnerMemoryIdentity) -> Value {
     json!({"owner":owner(&i.owner),"window":Decimal(i.window.get()),"cut":Decimal(i.cut),"viewVersion":Decimal(i.view_version),"snapshotDigest":i.snapshot_digest})
+}
+impl Body {
+    fn core(self) -> Result<BoundOwnerRecord> {
+        Ok(BoundOwnerRecord {
+            header: self.header.core()?,
+            record: self.record.core()?,
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Attempt {
+    owner: OwnerIn,
+    window: Decimal,
+    kind: crate::membership_store_wire::Kind,
+    id: String,
+    revision: Decimal,
+    trigger_digest: String,
+    snapshot_digest: String,
+    view_version: Decimal,
+    cut: Decimal,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Membership {
+    record: Positioned,
+    state: crate::membership_store_wire::StateIn,
+    #[serde(deserialize_with = "nullable")]
+    event: Option<crate::membership_store_wire::EventIn>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Proposal {
+    attempt: Attempt,
+    snapshot: Snapshot,
+    batch_id: String,
+    fully_read: Bounded<Membership, 128>,
+    additions: Bounded<RecordIn, 64>,
+    changes: Bounded<crate::membership_store_wire::ChangeIn, 64>,
+}
+impl Proposal {
+    pub(crate) fn core(self) -> Result<OwnerMaintenanceProposal> {
+        let a = self.attempt;
+        Ok(OwnerMaintenanceProposal {
+            attempt: OwnerMaintenanceAttempt {
+                owner: a.owner.core(),
+                window: MemoryWindowId::try_from(a.window.0).map_err(|_| "INVALID_REQUEST")?,
+                kind: a.kind.into(),
+                id: a.id,
+                revision: a.revision.0,
+                trigger_digest: a.trigger_digest,
+                snapshot_digest: a.snapshot_digest,
+                view_version: a.view_version.0,
+                cut: a.cut.0,
+            },
+            snapshot: self.snapshot.core()?,
+            batch_id: self.batch_id,
+            fully_read: self
+                .fully_read
+                .0
+                .into_iter()
+                .map(|m| {
+                    Ok(OwnerRecordMembership {
+                        record: m.record.core()?,
+                        state: m.state.into(),
+                        event: m
+                            .event
+                            .map(crate::membership_store_wire::EventIn::core)
+                            .transpose()?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            additions: self
+                .additions
+                .0
+                .into_iter()
+                .map(RecordIn::core)
+                .collect::<Result<_>>()?,
+            changes: self.changes.0.into_iter().map(Into::into).collect(),
+        })
+    }
+}
+pub(crate) fn compare(
+    version: u32,
+    snapshot: Snapshot,
+    bodies: Bounded<Body, 4096>,
+    proposal: Proposal,
+    support: Bounded<Body, 128>,
+    target: Decimal,
+) -> Result<String> {
+    if version != 1 {
+        return Err("INCOMPATIBLE_WIRE");
+    }
+    let input = CapturedOwnerMemoryInput {
+        snapshot: snapshot.core()?,
+        bodies: bodies
+            .0
+            .into_iter()
+            .map(Body::core)
+            .collect::<Result<_>>()?,
+    };
+    let proposal = proposal.core()?;
+    let support = support
+        .0
+        .into_iter()
+        .map(Body::core)
+        .collect::<Result<Vec<_>>>()?;
+    let r = compare_owner_maintenance(&input, &proposal, &support, target.0)
+        .map_err(super::memory_view::code)?;
+    let reply = serde_json::to_string(&json!({"wireVersion":1,"status":"owner_compared","result":{
+        "identity":identity(&r.identity),"proposalDigest":r.proposal_digest,"targetTokens":Decimal(r.target_tokens),
+        "rendererVersion":r.renderer_version,"estimatorVersion":r.estimator_version,
+        "before":super::memory_view::summary(&r.before),"hypotheticalAfter":super::memory_view::summary(&r.after),
+        "beforeExcess":r.before_excess,"afterExcess":r.after_excess,"noWorse":r.no_worse
+    }})).map_err(|_| "NATIVE_FAILURE")?;
+    if reply.len() > super::memory_view::WIRE_BYTES {
+        return Err("CANNOT_FIT");
+    }
+    Ok(reply)
 }
 pub(crate) fn prepare(
     version: u32,
@@ -142,12 +264,7 @@ pub(crate) fn prepare(
         bodies: bodies
             .0
             .into_iter()
-            .map(|b| {
-                Ok(BoundOwnerRecord {
-                    header: b.header.core()?,
-                    record: b.record.core()?,
-                })
-            })
+            .map(Body::core)
             .collect::<Result<_>>()?,
     };
     let reply = if let Some((records, bytes)) = limits {
