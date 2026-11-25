@@ -10,9 +10,42 @@ fn live(f: &Fixture) -> MemoryStore {
     MemoryStore::open_managed(&path(&f.dir), f.boundary.capture_scope.clone()).unwrap()
 }
 fn preparation(f: &Fixture) -> InstalledObserverPreparation {
-    live(f)
+    let s = live(f);
+    let prepared = s
         .prepare_installed_observer(&f.expected, MAX_STAGE_INPUT_BYTES)
-        .unwrap()
+        .unwrap();
+    let reads = deny_bodies(&s.connection);
+    let selected = s.select_installed_observer(&f.expected).unwrap();
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    match (selected, &prepared) {
+        (
+            InstalledObserverSelection::PendingHistory,
+            InstalledObserverPreparation::PendingHistory,
+        )
+        | (
+            InstalledObserverSelection::PendingReflector,
+            InstalledObserverPreparation::PendingReflector,
+        )
+        | (
+            InstalledObserverSelection::UnsupportedPendingDelivery,
+            InstalledObserverPreparation::UnsupportedPendingDelivery,
+        )
+        | (InstalledObserverSelection::Drained, InstalledObserverPreparation::Drained) => {}
+        (
+            InstalledObserverSelection::Ready(binding),
+            InstalledObserverPreparation::Ready(input),
+        ) => {
+            assert_eq!(
+                s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
+                    .unwrap(),
+                *input
+            );
+        }
+        _ => panic!("selection and preparation disagree"),
+    }
+    prepared
 }
 fn input(f: &Fixture) -> ObserverInput {
     let InstalledObserverPreparation::Ready(input) = preparation(f) else {
@@ -153,10 +186,22 @@ fn first_accepted_waits_for_intake_observer_fragments_and_common_reflector() {
             &[fragment_record(&fragment, "fragment")],
         )
         .unwrap();
+    // The existing fragment receipt validator checks raw_json type/length.
+    // Preserve that barrier; column-denied fragment validation needs a separate
+    // historical-helper change outside this ordered-capture slice.
     assert_eq!(
-        preparation(&f),
+        live(&f)
+            .prepare_installed_observer(&f.expected, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
         InstalledObserverPreparation::PendingHistory
     );
+    let s = live(&f);
+    let reads = deny_bodies(&s.connection);
+    assert!(matches!(
+        s.select_installed_observer(&f.expected),
+        Err(StoreError::Storage { .. })
+    ));
+    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) > 0);
 }
 
 #[test]
@@ -180,6 +225,11 @@ fn first_accepted_reopens_in_one_graph_then_same_reflector_without_history_reexa
     assert_eq!(p.captured_revision, f.boundary.recorded_revision);
     assert_eq!(p.after_revision, 0);
     let records = vec![output(&p)];
+    let InstalledObserverSelection::Ready(binding) =
+        live(&f).select_installed_observer(&f.expected).unwrap()
+    else {
+        panic!("first accepted metadata");
+    };
     let unrelated = target(&f.historical, "unrelated-history-source", "[{}]");
     f.historical
         .capture_turn(&unrelated, CAPTURE_FORMAT, "[{}]")
@@ -195,6 +245,17 @@ fn first_accepted_reopens_in_one_graph_then_same_reflector_without_history_reexa
     later.terminal.sequence = Some(24);
     later.terminal.message_position = Some(28);
     s.capture_turn(&later, CAPTURE_FORMAT, "[{}]").unwrap();
+    drop(s);
+    let mut s = live(&f);
+    assert_eq!(
+        s.select_installed_observer(&f.expected).unwrap(),
+        InstalledObserverSelection::Ready(binding.clone())
+    );
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        p
+    );
     let source_before = s.revision().unwrap();
     let saved = s
         .commit_installed_observer(&f.expected, "accepted", &p, &records)

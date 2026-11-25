@@ -104,8 +104,12 @@ impl Fixture {
         );
     }
 }
-fn deny_bodies(c: &Connection) {
-    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+/// Count attempts as well as denying them, so an expected refusal cannot hide
+/// an accidental payload lookup behind the SQLite authorization error.
+fn deny_bodies(c: &Connection) -> Arc<std::sync::atomic::AtomicUsize> {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reads.clone();
+    c.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Read {
             table_name,
             column_name,
@@ -114,10 +118,12 @@ fn deny_bodies(c: &Connection) {
             || (table_name == "historical_records" && column_name == "payload")
             || (table_name == "records" && column_name == "payload") =>
         {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Authorization::Deny
         }
         _ => Authorization::Allow,
     }));
+    reads
 }
 
 #[test]

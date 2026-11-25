@@ -21,6 +21,54 @@ pub enum InstalledObserverPreparation {
     Ready(ObserverInput),
 }
 
+/// Protected store metadata, not permission to read or disclose a capture.
+/// Deliberately excludes mutable scope/graph tips: benign suffix growth is allowed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstalledObserverBinding {
+    pub owner: MemoryOwnerBinding,
+    pub scope: ScopeIdentity,
+    pub processing_start: u64,
+    pub expected_stage_revision: u64,
+    pub after_revision: u64,
+    pub captured_revision: u64,
+    pub target: AdmissionTarget,
+    pub capture_format: String,
+}
+impl fmt::Debug for InstalledObserverBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InstalledObserverBinding(<protected>)")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstalledObserverSelection {
+    PendingHistory,
+    PendingReflector,
+    UnsupportedPendingDelivery,
+    Drained,
+    Ready(InstalledObserverBinding),
+}
+impl InstalledObserverSelection {
+    fn hydrate(
+        self,
+        c: &Connection,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<InstalledObserverPreparation> {
+        Ok(match self {
+            Self::PendingHistory => InstalledObserverPreparation::PendingHistory,
+            Self::PendingReflector => InstalledObserverPreparation::PendingReflector,
+            Self::UnsupportedPendingDelivery => {
+                InstalledObserverPreparation::UnsupportedPendingDelivery
+            }
+            Self::Drained => InstalledObserverPreparation::Drained,
+            Self::Ready(binding) => {
+                InstalledObserverPreparation::Ready(order::hydrate(c, key, &binding, max_bytes)?)
+            }
+        })
+    }
+}
+
 pub(super) fn require_legacy(
     c: &Connection,
     scope: &ScopeIdentity,
@@ -45,15 +93,15 @@ fn pending(
     key: &str,
     expected: &MemoryOwnerBinding,
     route: &Route,
-) -> Result<Option<InstalledObserverPreparation>> {
+) -> Result<Option<InstalledObserverSelection>> {
     if !route.boundary.history {
         return Ok(None);
     }
     let Some(link) = &route.history else {
-        return Ok(Some(InstalledObserverPreparation::PendingHistory));
+        return Ok(Some(InstalledObserverSelection::PendingHistory));
     };
     if !link.storage.sealed {
-        return Ok(Some(InstalledObserverPreparation::PendingHistory));
+        return Ok(Some(InstalledObserverSelection::PendingHistory));
     }
     let d = &link.storage.descriptor;
     let historical_key = scope_key(&d.scope)?;
@@ -65,12 +113,28 @@ fn pending(
             fragment: None,
         })
     {
-        return Ok(Some(InstalledObserverPreparation::PendingHistory));
+        return Ok(Some(InstalledObserverSelection::PendingHistory));
     }
     if !owner_reflector::history_drained(c, scope, key, expected)? {
-        return Ok(Some(InstalledObserverPreparation::PendingReflector));
+        return Ok(Some(InstalledObserverSelection::PendingReflector));
     }
     Ok(None)
+}
+
+fn selection(
+    c: &Connection,
+    scope: &ScopeIdentity,
+    key: &str,
+    expected: &MemoryOwnerBinding,
+    route: &Route,
+    p: &StageProgress,
+) -> Result<InstalledObserverSelection> {
+    if p.revision == 0 {
+        if let Some(wait) = pending(c, scope, key, expected, route)? {
+            return Ok(wait);
+        }
+    }
+    order::select(c, key, route, p)
 }
 
 pub(super) fn input(
@@ -82,14 +146,57 @@ pub(super) fn input(
     p: &StageProgress,
     max_bytes: usize,
 ) -> Result<InstalledObserverPreparation> {
-    if p.revision == 0 {
-        if let Some(wait) = pending(c, scope, key, expected, route)? {
-            return Ok(wait);
-        }
-    }
-    order::select(c, key, route, p, max_bytes)
+    selection(c, scope, key, expected, route, p)?.hydrate(c, key, max_bytes)
 }
+
 impl MemoryStore {
+    /// Select bounded capture metadata. This grants no body-read authority.
+    /// Existing history barriers are retained, including fragment receipt checks
+    /// that query historical raw_json type/length (never return its body).
+    pub fn select_installed_observer(
+        &self,
+        expected: &MemoryOwnerBinding,
+    ) -> Result<InstalledObserverSelection> {
+        self.require_managed()?;
+        let tx = self.connection.unchecked_transaction()?;
+        let route = route(&tx, &self.scope, &self.scope_key, expected, 0)?;
+        let p = read_progress(&tx, &self.scope_key, 0, Stage::Observer)?;
+        let out = selection(&tx, &self.scope, &self.scope_key, expected, &route, &p)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Reprove and compare the entire selected container before reading messages,
+    /// in the same SQLite snapshot. No retries, writes, or later-input substitution.
+    pub fn prepare_installed_observer_bound(
+        &self,
+        binding: &InstalledObserverBinding,
+        max_bytes: usize,
+    ) -> Result<ObserverInput> {
+        self.require_managed()?;
+        input_bytes(max_bytes, MAX_STAGE_INPUT_BYTES)?;
+        let tx = self.connection.unchecked_transaction()?;
+        let route = route(&tx, &self.scope, &self.scope_key, &binding.owner, 0)?;
+        let p = read_progress(&tx, &self.scope_key, 0, Stage::Observer)?;
+        let InstalledObserverSelection::Ready(current) = selection(
+            &tx,
+            &self.scope,
+            &self.scope_key,
+            &binding.owner,
+            &route,
+            &p,
+        )?
+        else {
+            return Err(StoreError::ReadBindingMismatch);
+        };
+        if current != *binding {
+            return Err(StoreError::ReadBindingMismatch);
+        }
+        let out = order::hydrate(&tx, &self.scope_key, &current, max_bytes)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Both startup modes share this positive, checkpoint-driven source path.
     /// Gaps, ambiguity and foreign generations remain pending, never drained.
     pub fn prepare_installed_observer(

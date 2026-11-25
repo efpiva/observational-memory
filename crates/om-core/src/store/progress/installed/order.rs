@@ -20,15 +20,14 @@ fn successor(a: &AdmissionTarget, b: &AdmissionTarget) -> bool {
             .is_some_and(|n| Some(n) == y.message_position)
 }
 
-/// Bodies are fetched only after a unique candidate is proven. Complete-domain
-/// overflow refuses rather than turning a partial scan into order authority.
+/// Metadata only. Complete-domain overflow refuses rather than turning a partial
+/// scan into order authority. The caller must reprove this selection before hydration.
 pub(super) fn select(
     c: &Connection,
     key: &str,
     route: &Route,
     p: &StageProgress,
-    max_bytes: usize,
-) -> Result<InstalledObserverPreparation> {
+) -> Result<InstalledObserverSelection> {
     let b = &route.boundary;
     let mut stmt = c.prepare("SELECT CASE WHEN typeof(advancement_id)='text' AND length(CAST(advancement_id AS BLOB))<=1024 THEN advancement_id END,recorded_revision,CASE WHEN typeof(payload)='text' AND length(CAST(payload AS BLOB))<=32768 THEN payload END FROM admission_targets WHERE scope=?1 AND capture_format IS NOT NULL ORDER BY recorded_revision LIMIT ?2")?;
     let candidates = stmt
@@ -41,7 +40,7 @@ pub(super) fn select(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if candidates.len() > MAX_ORDERED_DELIVERIES {
-        return Ok(InstalledObserverPreparation::UnsupportedPendingDelivery);
+        return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
     }
     let mut deliveries = Vec::new();
     for (id, rev, encoded) in candidates {
@@ -57,7 +56,7 @@ pub(super) fn select(
     // reused endpoint invalidates prepared work, even if it arrived afterwards.
     for (i, (_, a)) in deliveries.iter().enumerate() {
         if a.admission.anchor.entry_id == a.terminal.entry_id {
-            return Ok(InstalledObserverPreparation::UnsupportedPendingDelivery);
+            return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
         }
         for (_, z) in &deliveries[..i] {
             let aa = &a.admission.anchor;
@@ -80,7 +79,7 @@ pub(super) fn select(
                     z.terminal.message_position,
                 )
             {
-                return Ok(InstalledObserverPreparation::UnsupportedPendingDelivery);
+                return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
             }
         }
     }
@@ -102,13 +101,13 @@ pub(super) fn select(
         let mut successors = deliveries.iter().filter(|(_, t)| successor(previous, t));
         let first = successors.next();
         if successors.next().is_some() {
-            return Ok(InstalledObserverPreparation::UnsupportedPendingDelivery);
+            return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
         }
         first
     } else {
         // Never skip an earlier retained delivery to adopt the activation cut.
         if deliveries.first().map(|(r, _)| *r) != Some(b.recorded_revision) {
-            return Ok(InstalledObserverPreparation::UnsupportedPendingDelivery);
+            return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
         }
         deliveries
             .iter()
@@ -117,9 +116,9 @@ pub(super) fn select(
     let Some((rev, target)) = selected else {
         let unexamined: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM scopes s JOIN admission_targets a ON a.scope=s.identity WHERE s.managed_locator=?1 AND a.capture_format IS NOT NULL AND NOT EXISTS(SELECT 1 FROM accepted_receipts r WHERE r.scope=a.scope AND r.captured_revision=a.recorded_revision))", [NativeSessionLocator::from_scope(&b.capture_scope).key()?], |r| r.get(0))?;
         return Ok(if unexamined {
-            InstalledObserverPreparation::UnsupportedPendingDelivery
+            InstalledObserverSelection::UnsupportedPendingDelivery
         } else {
-            InstalledObserverPreparation::Drained
+            InstalledObserverSelection::Drained
         });
     };
     let predecessor = previous.as_ref().unwrap_or(&b.target);
@@ -137,7 +136,7 @@ pub(super) fn select(
         if !matches!((predecessor.terminal.sequence, other.admission.anchor.sequence), (Some(a),Some(b)) if a<b)
             || !matches!((predecessor.terminal.message_position, other.admission.anchor.message_position), (Some(a),Some(b)) if a<b)
         {
-            return Ok(InstalledObserverPreparation::UnsupportedPendingDelivery);
+            return Ok(InstalledObserverSelection::UnsupportedPendingDelivery);
         }
     }
     let already: bool = c.query_row(
@@ -148,15 +147,11 @@ pub(super) fn select(
     if already {
         return Err(StoreError::InvalidStoredData);
     }
-    let capture = runtime::captured_exact(
-        c,
-        key,
-        &b.capture_scope,
-        &target.advancement_id,
-        revision(c, key)?,
-    )?
-    .ok_or(StoreError::InvalidStoredData)?;
-    if capture.recorded_revision != *rev || capture.target != *target {
+    let capture_format: String = c.query_row(
+        "SELECT CASE WHEN typeof(capture_format)='text' AND length(CAST(capture_format AS BLOB))<=64 THEN capture_format END FROM admission_targets WHERE scope=?1 AND advancement_id=?2 AND recorded_revision=?3",
+        params![key, target.advancement_id, *rev as i64], |r| r.get(0),
+    )?;
+    if capture_format != CAPTURE_FORMAT {
         return Err(StoreError::InvalidStoredData);
     }
     let StageCursor::Observer {
@@ -165,20 +160,58 @@ pub(super) fn select(
     else {
         return Err(StoreError::InvalidStoredData);
     };
-    let mut messages = accepted_messages(&b.capture_scope, &capture)?;
+    Ok(InstalledObserverSelection::Ready(
+        InstalledObserverBinding {
+            owner: MemoryOwnerBinding {
+                owner: b.owner.clone(),
+                active_window: b.window,
+            },
+            scope: b.capture_scope.clone(),
+            processing_start: p.processing_start,
+            expected_stage_revision: p.revision,
+            after_revision: after,
+            captured_revision: *rev,
+            target: target.clone(),
+            capture_format,
+        },
+    ))
+}
+
+/// Only called with a selection proven in this same transaction/snapshot.
+pub(super) fn hydrate(
+    c: &Connection,
+    key: &str,
+    binding: &InstalledObserverBinding,
+    max_bytes: usize,
+) -> Result<ObserverInput> {
+    let capture = runtime::captured_exact(
+        c,
+        key,
+        &binding.scope,
+        &binding.target.advancement_id,
+        revision(c, key)?,
+    )?
+    .ok_or(StoreError::InvalidStoredData)?;
+    if capture.recorded_revision != binding.captured_revision
+        || capture.target != binding.target
+        || capture.capture_format != binding.capture_format
+    {
+        return Err(StoreError::InvalidStoredData);
+    }
+    let mut messages = accepted_messages(&binding.scope, &capture)?;
     for message in &mut messages {
-        message.position.item = next_revision(p.revision)?;
+        message.position.item = next_revision(binding.expected_stage_revision)?;
     }
     let input = ObserverInput {
-        scope: b.capture_scope.clone(),
-        processing_start: 0,
-        expected_stage_revision: p.revision,
-        after_revision: after,
+        scope: binding.scope.clone(),
+        processing_start: binding.processing_start,
+        expected_stage_revision: binding.expected_stage_revision,
+        after_revision: binding.after_revision,
         captured_revision: capture.recorded_revision,
         target: capture.target,
         messages,
         max_bytes,
     };
     bounded_encoding(&input, max_bytes)?;
-    Ok(InstalledObserverPreparation::Ready(input))
+    Ok(input)
 }

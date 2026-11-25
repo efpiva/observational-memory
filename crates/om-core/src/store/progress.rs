@@ -9,7 +9,9 @@ pub const MAX_REFLECTOR_INPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_REFLECTOR_RECORDS: usize = 64;
 const MAX_PROGRESS_BYTES: usize = MAX_APPEND_ENCODED_BYTES;
 pub(super) mod installed;
-pub use installed::InstalledObserverPreparation;
+pub use installed::{
+    InstalledObserverBinding, InstalledObserverPreparation, InstalledObserverSelection,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -21,6 +21,23 @@ fn next(s: &MemoryStore, expected: &MemoryOwnerBinding) -> ObserverInput {
     else {
         panic!("expected proven next delivery");
     };
+    let before = s.read_stage_progress(0, Stage::Observer).unwrap();
+    let checkpoint = s.read_checkpoint().unwrap();
+    let reads = deny_bodies(&s.connection);
+    let InstalledObserverSelection::Ready(binding) = s.select_installed_observer(expected).unwrap()
+    else {
+        panic!("expected metadata-only next delivery");
+    };
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        p
+    );
+    assert_eq!(s.read_stage_progress(0, Stage::Observer).unwrap(), before);
+    assert_eq!(s.read_checkpoint().unwrap(), checkpoint);
     p
 }
 fn observed(input: &ObserverInput, id: &str) -> MemoryRecord {
@@ -164,7 +181,10 @@ fn journey(history: bool) {
         )
         .unwrap();
     assert_eq!(count_payloads, 2);
-    assert_eq!(count(&s.connection, "record_positions"), 2 + i64::from(history));
+    assert_eq!(
+        count(&s.connection, "record_positions"),
+        2 + i64::from(history)
+    );
     assert_eq!(
         s.connection
             .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
@@ -271,6 +291,11 @@ fn ordered_conflict_after_prepare_refuses_without_writes_and_preserves_receipts(
         let b = turn(&s, "B", "A-terminal", 1, "[{}]");
         s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
         let prepared = next(&s, &expected);
+        let InstalledObserverSelection::Ready(binding) =
+            s.select_installed_observer(&expected).unwrap()
+        else {
+            panic!("B metadata");
+        };
         let mut z = turn(&s, "late", "unrelated-parent", 3, "[{}]");
         match variant {
             0 => z = turn(&s, "competing-B", "A-terminal", 1, "[{}]"),
@@ -287,6 +312,14 @@ fn ordered_conflict_after_prepare_refuses_without_writes_and_preserves_receipts(
         }
         s.capture_turn(&z, CAPTURE_FORMAT, "[{}]").unwrap();
         let before = std::fs::read(path(&d)).unwrap();
+        let reads = deny_bodies(&s.connection);
+        assert_eq!(
+            s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
+            Err(StoreError::ReadBindingMismatch)
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        s.connection
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert_eq!(
             s.commit_installed_observer(
                 &expected,
@@ -346,8 +379,25 @@ fn ordered_unrelated_future_does_not_stale_successor_but_foreign_generation_is_n
     let b = turn(&s, "B", "A-terminal", 1, "[{}]");
     s.capture_turn(&b, CAPTURE_FORMAT, "[{}]").unwrap();
     let bp = next(&s, &expected);
+    let InstalledObserverSelection::Ready(binding) =
+        s.select_installed_observer(&expected).unwrap()
+    else {
+        panic!("B metadata");
+    };
     let future = turn(&s, "D", "C-terminal", 3, "[{}]");
     s.capture_turn(&future, CAPTURE_FORMAT, "[{}]").unwrap();
+    let scope = s.scope.clone();
+    drop(s);
+    let mut s = MemoryStore::open_managed(&path(&d), scope).unwrap();
+    assert_eq!(
+        s.select_installed_observer(&expected).unwrap(),
+        InstalledObserverSelection::Ready(binding.clone())
+    );
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
+            .unwrap(),
+        bp
+    );
     s.commit_installed_observer(&expected, "B", &bp, &[])
         .unwrap();
     let mut foreign = acquire(&d, "foreign");
@@ -466,8 +516,110 @@ fn ordered_older_output_metadata_cannot_hide_behind_the_latest_receipt() {
 }
 
 #[test]
+fn ordered_bound_prepare_refuses_forged_and_stale_bindings_before_payload_lookup() {
+    let (d, mut s, expected) = fresh();
+    let InstalledObserverSelection::Ready(binding) =
+        s.select_installed_observer(&expected).unwrap()
+    else {
+        panic!("A metadata");
+    };
+    assert_eq!(
+        format!("{binding:?}"),
+        "InstalledObserverBinding(<protected>)"
+    );
+    let before = std::fs::read(path(&d)).unwrap();
+    let reads = deny_bodies(&s.connection);
+    // Both endpoints are complete protected identities, not convenient labels.
+    for variant in 0..15 {
+        let mut forged = binding.clone();
+        match variant {
+            0 => forged.owner.owner.lineage_id.push_str("-other"),
+            1 => forged.owner.active_window = MemoryWindowId::try_from(2).unwrap(),
+            2 => forged.scope.native_generation = Some("other".into()),
+            3 => forged.processing_start += 1,
+            4 => forged.expected_stage_revision += 1,
+            5 => forged.after_revision += 1,
+            6 => forged.captured_revision += 1,
+            7 => forged.target.advancement_id.push_str("-other"),
+            8 => forged.target.owner.engine_id.push_str("-other"),
+            9 => forged.target.admission.anchor.idempotency_key = Some("other".into()),
+            10 => forged.target.terminal.effective_parent_id = Some("other".into()),
+            11 => forged.target.admission.logical_turn_id.push_str("-other"),
+            12 => forged.target.delivered_messages_digest.value = "0".repeat(64),
+            13 => forged.capture_format.push_str("-other"),
+            _ => forged.target.terminal.message_position = Some(999),
+        }
+        assert_eq!(
+            s.prepare_installed_observer_bound(&forged, MAX_STAGE_INPUT_BYTES),
+            Err(StoreError::ReadBindingMismatch),
+            "variant {variant}"
+        );
+    }
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Positive control proves this guard observes an actual hydration attempt.
+    assert!(matches!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
+        Err(StoreError::Storage { .. })
+    ));
+    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(std::fs::read(path(&d)).unwrap(), before);
+    let p = s
+        .prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
+        .unwrap();
+    assert!(s.prepare_installed_observer_bound(&binding, 1).is_err());
+    s.commit_installed_observer(&expected, "A", &p, &[])
+        .unwrap();
+    let b = turn(&s, "B", "A-terminal", 1, "[{\"later\":true}]");
+    s.capture_turn(&b, CAPTURE_FORMAT, "[{\"later\":true}]")
+        .unwrap();
+    let reads = deny_bodies(&s.connection);
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    s.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(next(&s, &expected).target, b);
+}
+
+#[test]
+fn ordered_bound_prepare_refuses_gapped_successor_before_payload_lookup() {
+    let (_d, mut s, expected) = fresh();
+    let InstalledObserverSelection::Ready(binding) =
+        s.select_installed_observer(&expected).unwrap()
+    else {
+        panic!("A metadata");
+    };
+    let p = s
+        .prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES)
+        .unwrap();
+    s.commit_installed_observer(&expected, "A", &p, &[])
+        .unwrap();
+    let c = turn(&s, "C", "B-terminal", 2, "[{}]");
+    s.capture_turn(&c, CAPTURE_FORMAT, "[{}]").unwrap();
+    let reads = deny_bodies(&s.connection);
+    assert_eq!(
+        s.select_installed_observer(&expected).unwrap(),
+        InstalledObserverSelection::UnsupportedPendingDelivery
+    );
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
 fn ordered_complete_candidate_domain_overflow_is_pending_without_body_reads() {
     let (_d, mut s, expected) = fresh();
+    let InstalledObserverSelection::Ready(binding) =
+        s.select_installed_observer(&expected).unwrap()
+    else {
+        panic!("A metadata");
+    };
     let ap = next(&s, &expected);
     s.commit_installed_observer(&expected, "A", &ap, &[])
         .unwrap();
@@ -476,10 +628,19 @@ fn ordered_complete_candidate_domain_overflow_is_pending_without_body_reads() {
         let t = turn(&s, &id, &format!("parent-{n}"), n, "[{}]");
         s.capture_turn(&t, CAPTURE_FORMAT, "[{}]").unwrap();
     }
-    deny_bodies(&s.connection);
+    let reads = deny_bodies(&s.connection);
     assert_eq!(
         s.prepare_installed_observer(&expected, MAX_STAGE_INPUT_BYTES)
             .unwrap(),
         InstalledObserverPreparation::UnsupportedPendingDelivery
     );
+    assert_eq!(
+        s.select_installed_observer(&expected).unwrap(),
+        InstalledObserverSelection::UnsupportedPendingDelivery
+    );
+    assert_eq!(
+        s.prepare_installed_observer_bound(&binding, MAX_STAGE_INPUT_BYTES),
+        Err(StoreError::ReadBindingMismatch)
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
