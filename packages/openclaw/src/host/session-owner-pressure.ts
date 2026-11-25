@@ -1,4 +1,5 @@
 import type { NativeBinding } from "@efpiva/observational-memory/bridge";
+import { ownerMemoryIdentity } from "@efpiva/observational-memory/owner-memory-view";
 import type { CapturedOwnerMemoryIdentity, CurrentOwnerMemoryRendering } from "@efpiva/observational-memory/owner-memory-view";
 import type { OmConfig } from "../config.ts";
 import { collectSessionOwnerMemory } from "./session-owner-memory.ts";
@@ -17,11 +18,15 @@ export interface OwnerMemoryPressure {
   readonly underPressure: boolean;
 }
 const refuse = (): never => { throw Error("OM_OWNER_PRESSURE_REFUSED"); };
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-export async function readSessionOwnerPressure(input: OwnerMemoryReadInput & {
+type PressureInput = OwnerMemoryReadInput & {
   readonly config: OmConfig;
   loadRendering(): Promise<Pick<NativeBinding, "renderOwnerCurrentMemory">>;
-}): Promise<OwnerMemoryPressure> {
+};
+export async function readSessionOwnerPressure(input: PressureInput): Promise<OwnerMemoryPressure> {
+  return (await collectSessionOwnerPressure(input)).pressure;
+}
+/** Private shared capture. Never return this authority from SessionAccess. */
+export async function collectSessionOwnerPressure(input: PressureInput) {
   // Service-owned validated settings. These are soft targets, not input bounds.
   const { pressureTokens, targetTokens } = input.config.memory;
   const native = await input.loadRendering(); input.live();
@@ -33,12 +38,11 @@ export async function readSessionOwnerPressure(input: OwnerMemoryReadInput & {
   await memory.renew(); input.live();
   if (rendered.status !== "owner_rendered") return refuse();
   const { snapshot } = memory.captured, r = rendered.result;
-  if (!same(r.identity.owner, snapshot.owner) || r.identity.window !== snapshot.window
-    || r.identity.cut !== snapshot.cut || r.identity.viewVersion !== snapshot.viewVersion) return refuse();
-  const result: OwnerMemoryPressure = Object.freeze({ identity: r.identity, recordCount: snapshot.active.length,
+  const identity = ownerMemoryIdentity(r.identity, snapshot);
+  const result: OwnerMemoryPressure = Object.freeze({ identity, recordCount: snapshot.active.length,
     emittedBytes: r.emittedBytes, estimatedTokens: r.estimatedTokens,
     rendererVersion: r.rendererVersion, estimatorVersion: r.estimatorVersion, pressureTokens, targetTokens,
     underPressure: snapshot.active.length > 0 && r.estimatedTokens > pressureTokens });
   input.live();
-  return result;
+  return Object.freeze({ memory, pressure: result });
 }
