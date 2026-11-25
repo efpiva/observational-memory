@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
-import type { OwnerMaintenanceBatch, RuntimeResult } from "@efpiva/observational-memory/runtime-store";
+import type { OwnerMaintenanceBatch, RuntimeResult, RuntimeScope } from "@efpiva/observational-memory/runtime-store";
+import type { WorkOutcome } from "@efpiva/observational-memory/work-coordinator";
 import { registerCapturePlugin } from "./index.ts";
 import { parseOmConfig } from "./config.ts";
 import { addonPath, captureFixture, gate, target } from "./host/capture-test-fixture.ts";
@@ -47,6 +48,8 @@ for (const { conversationAccess, recentTokens, bookkeepingGap = false } of [
   let afterRendering: (() => void) | undefined;
   const transportErrors: string[] = [], maintenanceReceipts: OwnerMaintenanceBatch[] = [];
   let committedHistory: unknown;
+  const scheduledScopes: (string | null)[] = [];
+  let schedulerCounts: { liveCount: number; pendingCount: number } | undefined;
   try {
     f.api.pluginConfig.memory = { pressureTokens: 1, targetTokens: 1 };
     if (recentTokens !== undefined) f.api.pluginConfig.context = { recentTokens };
@@ -121,10 +124,28 @@ for (const { conversationAccess, recentTokens, bookkeepingGap = false } of [
         if (holdRendering) { const held = holdRendering; held.entered.release(); await held.release.promise; }
         const result = await native.renderOwnerCurrentMemory(r); afterRendering?.(); return result;
       },
-      createWorkCoordinator: (...args: Parameters<typeof native.createWorkCoordinator>) => { coordinators++; return native.createWorkCoordinator(...args); },
+      createWorkCoordinator: (...args: Parameters<typeof native.createWorkCoordinator>) => {
+        coordinators++; schedulerCounts = undefined;
+        const made = native.createWorkCoordinator(...args); if (made.status !== "ok") return made;
+        const owner = made.coordinator;
+        return { ...made, coordinator: { ...owner,
+          wake(scope: RuntimeScope) { scheduledScopes.push(scope.nativeGeneration); return owner.wake(scope); },
+          finish(attempt: string, outcome: WorkOutcome) {
+            const result = owner.finish(attempt, outcome);
+            if (result.status === "ok") schedulerCounts = { liveCount: result.liveCount, pendingCount: result.pendingCount };
+            return result;
+          },
+        } };
+      },
       async compareOwnerMaintenance(r: Parameters<typeof native.compareOwnerMaintenance>[0]) { comparisons++; return native.compareOwnerMaintenance(r); },
       async prepareInstalledMaintenanceCandidate(r: Parameters<typeof native.prepareInstalledMaintenanceCandidate>[0]) { pressureKinds.push(r.recordKind); return native.prepareInstalledMaintenanceCandidate(r); },
       runtimeStore: { ...store,
+        async discoverScopes(r: Parameters<typeof store.discoverScopes>[0]) {
+          const result = await store.discoverScopes(r);
+          if (result.status !== "ok" || result.result.status === "not_found") return result;
+          return { ...result, result: { ...result.result, scopes: [...result.result.scopes].sort((a, b) =>
+            Number(a.scope.nativeGeneration !== null) - Number(b.scope.nativeGeneration !== null)) } };
+        },
         async readProjectionState(r: Parameters<typeof store.readProjectionState>[0]) {
           legacyProjectionReads++; return store.readProjectionState(r);
         },
@@ -261,6 +282,12 @@ for (const { conversationAccess, recentTokens, bookkeepingGap = false } of [
     let readState: () => Promise<unknown>;
     try {
       const scopes = await attached.binding.discoverScopes(), scope = scopes.find(s => s.nativeGeneration !== null)!;
+      assert.equal(scopes.length, 2, "capture and linked historical source remain discoverable");
+      assert.equal(scopes.filter(s => s.nativeGeneration === null).length, 1);
+      assert.ok(scheduledScopes.length > 0);
+      assert.ok(scheduledScopes.every(generation => generation !== null), "linked history is never a separate runnable route");
+      assert.deepEqual(schedulerCounts, { liveCount: 0, pendingCount: conversationAccess ? 0 : 1 },
+        "actual native coordinator drains successful capture, but preserves blocked capture");
       const scoped = { databasePath: attached.binding.identity.databasePath, scope };
       const owned = { ...scoped, expected: ok(await store.readMemoryOwnerBinding(scoped)) };
       const history = ok(await store.readBackfillImport(owned)); assert.ok(history); assert.equal(history.storage.sealed, true);
@@ -443,6 +470,7 @@ for (const { conversationAccess, recentTokens, bookkeepingGap = false } of [
     assert.deepEqual(stages, before); assert.equal(historyReads, 1);
     assert.equal(observerWrites + reflectorWrites, writesBefore); assert.equal(maintenanceReceipts.length, maintenanceBefore);
     assert.deepEqual(await readState!(), completed);
+    assert.deepEqual(schedulerCounts, { liveCount: 0, pendingCount: conversationAccess ? 0 : 1 }, "restart and real external wakes preserve the actual settled frontier");
     assert.ok(!warnings.includes("OM_SERVICE_LOOKUP_FAILED"), JSON.stringify(warnings));
   } finally { reflectorRelease.release(); holdRendering?.release.release(); await f.registrations.dispose?.(); await f.clean(); }
 });

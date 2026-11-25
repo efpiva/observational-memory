@@ -175,6 +175,11 @@ export class MemoryService {
       lookup.binding = result.binding;
       const scopes = await result.binding.discoverScopes();
       for (const scope of scopes) {
+        // Backfill selects the installed driver in registration. Its null-generation
+        // import is a readable source, not a second work route. Keep every capture
+        // candidate: the driver verifies the saved owner/window/activation, and a
+        // refused or blocked capture must remain pending, never become idle here.
+        if (this.options.config.backfill.enabled && scope.nativeGeneration === null) continue;
         if (this.stopped || lookup.controller.signal.aborted || result.binding.signal.aborted) break;
         this.identities.set(identity(scope), scope);
         try { this.dispatch(this.observe(this.owner!.wake(scope))); }
