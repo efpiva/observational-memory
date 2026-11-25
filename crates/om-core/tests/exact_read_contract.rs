@@ -102,21 +102,105 @@ fn task_1b_accepted_terminal_exact_owner_scope_container_archive_and_retirement(
     db(&d)
         .execute("UPDATE memory_owners SET identity=?1", [identity])
         .unwrap();
-    let association: (String, String) = db(&d)
+    let mut connection = db(&d);
+    assert!(connection
+        .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
+        .unwrap());
+    let association: (String, String) = connection
         .query_row("SELECT scope,locator FROM managed_source_owners", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap();
-    db(&d)
-        .execute("DELETE FROM managed_source_owners", [])
+    let retained_evidence = |connection: &Connection| {
+        connection
+            .query_row(
+                "SELECT a.payload,a.capture_format,a.messages_json,s.binding
+                 FROM admission_targets a JOIN sources s ON s.scope=a.scope
+                 WHERE a.scope=?1 AND s.id=?2",
+                params![association.0, r.source.entry_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let evidence = retained_evidence(&connection);
+    assert!(evidence.2.contains(selected));
+    // The ordering index now references this association. Temporarily remove
+    // only its dependent rows, not the actual capture or source binding.
+    let tx = connection.transaction().unwrap();
+    tx.execute(
+        "CREATE TEMP TABLE saved_delivery_order AS
+         SELECT * FROM delivery_order WHERE scope=?1 AND owner_locator=?2",
+        params![association.0, association.1],
+    )
+    .unwrap();
+    let ordering_rows: usize = tx
+        .query_row("SELECT count(*) FROM saved_delivery_order", [], |r| {
+            r.get(0)
+        })
         .unwrap();
-    terminal::refuses(&s, &owner, &h);
-    db(&d)
-        .execute(
-            "INSERT INTO managed_source_owners(scope,locator) VALUES (?1,?2)",
+    assert!(ordering_rows > 0);
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM delivery_order WHERE scope=?1 AND owner_locator=?2",
             params![association.0, association.1],
         )
-        .unwrap();
+        .unwrap(),
+        ordering_rows
+    );
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM managed_source_owners WHERE scope=?1 AND locator=?2",
+            params![association.0, association.1],
+        )
+        .unwrap(),
+        1
+    );
+    tx.commit().unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM managed_source_owners WHERE scope=?1 AND locator=?2",
+                params![association.0, association.1],
+                |r| r.get::<_, usize>(0),
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(retained_evidence(&connection), evidence);
+    terminal::refuses(&s, &owner, &h);
+    let tx = connection.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO managed_source_owners(scope,locator) VALUES (?1,?2)",
+        params![association.0, association.1],
+    )
+    .unwrap();
+    assert_eq!(
+        tx.execute(
+            "INSERT INTO delivery_order SELECT * FROM saved_delivery_order",
+            [],
+        )
+        .unwrap(),
+        ordering_rows
+    );
+    tx.execute("DROP TABLE saved_delivery_order", []).unwrap();
+    tx.commit().unwrap();
+    assert!(connection
+        .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
+        .unwrap());
+    assert!(!connection
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    assert_eq!(terminal::exact(&s, &r, selected), h);
+    drop(connection);
     let other = MemoryStore::acquire(&path, &locator(), Some("other-generation".into())).unwrap();
     assert_eq!(other.read_memory_owner_binding().unwrap().owner, owner);
     terminal::refuses(&other, &owner, &h); // Same owner is not a SOURCE handle.
