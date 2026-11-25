@@ -26,7 +26,7 @@ fn conflict() -> StoreError {
 fn work(graph: &str) -> Result<Work> {
     Work::with_limit(graph, MAX_MEMBERSHIP_WORK_BYTES)
 }
-fn context(
+pub(super) fn context(
     c: &Connection,
     scope: &ScopeIdentity,
     key: &str,

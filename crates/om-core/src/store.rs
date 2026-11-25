@@ -22,6 +22,7 @@ mod projection;
 pub(crate) use projection::source_shape;
 pub use projection::{projection_request_digest, validate_projection_request};
 mod index;
+mod owner_index;
 mod source_read;
 pub use source_read::*;
 mod terminal_source;

@@ -700,25 +700,11 @@ impl MemoryStore {
         let mut more = false;
         let after = cursor.map_or((0, 0), |p| (p.revision as i64, p.ordinal as i64));
         let mut work = exact_read::Work::with_limit(&key, MAX_OWNER_PAGE_BYTES)?;
-        {
-            let mut statement = tx.prepare("SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=?5 THEN id END FROM records WHERE scope=?1 AND (created_revision,append_ordinal)>(?2,?3) AND created_revision<=?4 ORDER BY created_revision,append_ordinal LIMIT ?6")?;
-            let mut rows = statement.query(params![
-                key,
-                after.0,
-                after.1,
-                upper as i64,
-                MAX_ID_BYTES as i64,
-                (limit + 1) as i64
-            ])?;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let header = load_header(&tx, &key, owner, &id, current, &mut work)?
-                    .ok_or(StoreError::InvalidStoredData)?;
-                if headers.len() == limit {
-                    more = true;
-                } else {
-                    headers.push(header);
-                }
+        for header in header_range(&tx, &key, owner, current, upper, after, limit, &mut work)? {
+            if headers.len() == limit {
+                more = true;
+            } else {
+                headers.push(header);
             }
         }
         let next_cursor = if more {
@@ -767,6 +753,44 @@ impl MemoryStore {
             next_cursor,
         })
     }
+}
+
+/// Shared finite metadata query. The probe is decoded and charged too.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn header_range(
+    c: &Connection,
+    key: &str,
+    owner: &MemoryOwnerIdentity,
+    current: u64,
+    upper: u64,
+    after: (i64, i64),
+    limit: usize,
+    work: &mut exact_read::Work,
+) -> Result<Vec<OwnerRecordHeader>> {
+    let mut statement = c.prepare("SELECT typeof(id),length(CAST(id AS BLOB)),CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=?5 THEN id END FROM records WHERE scope=?1 AND (created_revision,append_ordinal)>(?2,?3) AND created_revision<=?4 ORDER BY created_revision,append_ordinal LIMIT ?6")?;
+    let mut rows = statement.query(params![
+        key,
+        after.0,
+        after.1,
+        upper as i64,
+        MAX_ID_BYTES as i64,
+        (limit + 1) as i64
+    ])?;
+    let mut headers = Vec::with_capacity(limit + 1);
+    let mut previous = after;
+    while let Some(row) = rows.next()? {
+        let id = exact_read::guarded_text(row, 0, MAX_ID_BYTES)?;
+        let header =
+            load_header(c, key, owner, id, current, work)?.ok_or(StoreError::InvalidStoredData)?;
+        work.charge(encoded_size(&header, MAX_OWNER_HEADER_BYTES)?)?;
+        let coordinate = (header.created_revision as i64, header.append_ordinal as i64);
+        if coordinate <= previous || header.created_revision > upper {
+            return Err(StoreError::InvalidStoredData);
+        }
+        previous = coordinate;
+        headers.push(header);
+    }
+    Ok(headers)
 }
 
 #[cfg(test)]

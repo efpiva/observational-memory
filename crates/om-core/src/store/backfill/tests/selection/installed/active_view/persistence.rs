@@ -1,5 +1,6 @@
 //! Real automatic attempts and structural writes. No seeded membership results.
 use super::*;
+mod owner_index;
 
 fn writer(f: &Fixture) -> MemoryStore {
     MemoryStore::open_managed(&path(&f.dir), f.boundary.capture_scope.clone()).unwrap()

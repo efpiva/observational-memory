@@ -89,6 +89,30 @@ pub struct VectorRanking {
     pub hits: Vec<RankedVector>,
     pub missing_ids: Vec<String>,
 }
+/// Owner-graph inputs retain exact owner headers, including terminal lineage.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct OwnerVectorInput {
+    pub header: crate::store::OwnerRecordHeader,
+    pub input_digest: String,
+    pub values: Vec<f64>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct OwnerRecordHeaderPage {
+    pub upper_revision: u64,
+    pub headers: Vec<crate::store::OwnerRecordHeader>,
+    pub has_more: bool,
+}
+#[derive(Clone, PartialEq, Serialize)]
+pub struct RankedOwnerVector {
+    pub header: crate::store::OwnerRecordHeader,
+    pub score: f64,
+}
+#[derive(Clone, PartialEq, Serialize)]
+pub struct OwnerVectorRanking {
+    pub upper_revision: u64,
+    pub hits: Vec<RankedOwnerVector>,
+    pub missing_ids: Vec<String>,
+}
 /// Committed metadata only, not checksum, numeric, policy or readiness proof.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct VectorMetadata {
@@ -115,6 +139,10 @@ macro_rules! protected_debug {
     })+};
 }
 protected_debug!(
+    OwnerVectorInput,
+    OwnerRecordHeaderPage,
+    RankedOwnerVector,
+    OwnerVectorRanking,
     VectorSpace,
     VectorInput,
     VectorPutOutcome,
