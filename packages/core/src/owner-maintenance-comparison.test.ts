@@ -49,7 +49,7 @@ test("owner comparison consumer: forged binding, selected order, digest, arithme
 test("owner comparison loader facade reuses prepareMemoryView with its bound receiver",async()=>{
   const dir=mkdtempSync(join(tmpdir(),"om-owner-compare-test-"));
   try {
-    const path=join(dir,"receiver.cjs"), info={apiVersion:33,coreVersion:"0.1.0",storeSchemaVersion:21,admissionWireVersion:1,recordingWireVersion:1,jsonWireVersion:1,sourceWireVersion:1,stageWireVersion:3,runtimeStoreWireVersion:3,workWireVersion:1,memoryViewWireVersion:1,historicalFragmentWireVersion:1};
+    const path=join(dir,"receiver.cjs"), info={apiVersion:34,coreVersion:"0.1.0",storeSchemaVersion:21,admissionWireVersion:1,recordingWireVersion:1,jsonWireVersion:1,sourceWireVersion:1,stageWireVersion:3,runtimeStoreWireVersion:3,workWireVersion:1,memoryViewWireVersion:1,historicalFragmentWireVersion:1};
     writeFileSync(path,`const addon=module.exports={getBindingInfo:()=>(${JSON.stringify(info)}),historicalFragmentCommand(){},prepareInstalledMaintenanceCandidate(){},prepareInstalledReflectorCandidate(){},runtimeStoreCommand(){},prepareStageCandidate(){},prepareSourceFields(){},inspectJson(){},readAdmission(){},createRecorder(){},createWorkCoordinator(){},prepareMemoryView(json){if(this!==addon||JSON.parse(json).operation!=="compare_owner_maintenance")throw Error("receiver");return '${JSON.stringify(error("CANNOT_FIT"))}';}};`);
     assert.deepEqual(await loadNativeBinding(path).compareOwnerMaintenance(ownerComparisonFixture()),error("CANNOT_FIT"));
   } finally { rmSync(dir,{recursive:true,force:true}); }

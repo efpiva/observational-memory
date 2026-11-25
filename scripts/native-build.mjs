@@ -60,7 +60,7 @@ if (process.platform === 'darwin') {
 const strings=run('strings',['-a',addon],{maxBuffer:32*1048576});
 for(const prefix of [root,cargoHome,homedir(),'/Users/','/opt/','/home/','/private/tmp/','/private/var/']) assert.ok(!strings.includes(prefix),`Private native path: ${prefix}`);
 const binding=createRequire(import.meta.url)(addon), info=binding.getBindingInfo();
-assert.equal(info.apiVersion,33); assert.equal(info.storeSchemaVersion,21); assert.equal(info.runtimeStoreWireVersion,3); assert.equal(info.historicalFragmentWireVersion,1); assert.equal(info.stageWireVersion,3);
+assert.equal(info.apiVersion,34); assert.equal(info.storeSchemaVersion,21); assert.equal(info.runtimeStoreWireVersion,3); assert.equal(info.historicalFragmentWireVersion,1); assert.equal(info.stageWireVersion,3);
 assert.equal(typeof binding.historicalFragmentCommand,'function');
 const inspected=JSON.parse(await binding.inspectJson(JSON.stringify({wireVersion:1,capturedJson:'{"hello":"雪🌿"}',objectPaths:[],valuePaths:[['hello']]})));
 assert.equal(inspected.status,'ok'); assert.deepEqual(inspected.values,['"雪🌿"']);

@@ -8,9 +8,9 @@ import { loadNativeBinding } from "./bridge.ts";
 import type { BindingInfo, NativeBinding } from "./bridge.ts";
 
 const addonPath = fileURLToPath(new URL("../../../.native/om-node.node", import.meta.url));
-const info = { apiVersion: 33, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: "0.1.0", storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+const info = { apiVersion: 34, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: "0.1.0", storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 
-test("real addon reports API 33, schema 21 and runtime wire 3 and stage wire 3 through the typed loader", () => {
+test("real addon reports API 34, schema 21 and runtime wire 3 and stage wire 3 through the typed loader", () => {
   const manifest = readFileSync(new URL("../../../Cargo.toml", import.meta.url), "utf8");
   const coreVersion = /^version = "([^"]+)"$/m.exec(manifest)?.[1];
   assert.ok(coreVersion);
@@ -96,6 +96,17 @@ test("maintenance candidates use captured legacy/installed receivers without a c
     assert.deepEqual(await binding.prepareMaintenanceCandidate({ snapshot: { scope, processingStart: "0", cut: "0", viewVersion: "0", active: [] }, bodies: [], recordKind: "observation", classificationMode: "not_configured", pressureTokens: "2", targetTokens: "1", maxCandidates: 0, maxCandidateTextBytes: 0, maxOrientationRecords: 0, maxOrientationTextBytes: 0, maxOutputBytes: 2097152 }), { wireVersion: 1, status: "error", code: "CANNOT_FIT" });
     const { nativeGeneration: _generation, ...owner } = scope;
     assert.deepEqual(await binding.prepareInstalledMaintenanceCandidate({ stage: "installed_maintenance", snapshot: { owner, window: "1", cut: "0", viewVersion: "0", active: [] }, bodies: [], recordKind: "observation", classificationMode: "not_configured", pressureTokens: "2", targetTokens: "1", maxCandidates: 0, maxCandidateTextBytes: 0, maxOrientationRecords: 0, maxOrientationTextBytes: 0, maxOutputBytes: 2097152 }), { wireVersion: 1, status: "error", code: "CANNOT_FIT" });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test("loader refuses worker-only API 33 with otherwise compatible metadata and callable exports", () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-worker-only-loader-"));
+  try {
+    const path = join(dir, "worker-only.cjs");
+    writeFileSync(path, `module.exports = {
+      prepareInstalledMaintenanceCandidate(){},prepareInstalledReflectorCandidate(){},historicalFragmentCommand(){},prepareMemoryView(){},createWorkCoordinator(){},runtimeStoreCommand(){},prepareStageCandidate(){},prepareSourceFields(){},inspectJson(){},readAdmission(){},createRecorder(){},
+      getBindingInfo: () => (${JSON.stringify({ ...info, apiVersion: 33 })})
+    };`);
+    assert.throws(() => loadNativeBinding(path), /^Error: INCOMPATIBLE_BINDING$/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test("loader refuses missing functions, extra fields, malformed versions and thrown calls using fixed errors", () => {
