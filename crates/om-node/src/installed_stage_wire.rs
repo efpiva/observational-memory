@@ -78,7 +78,7 @@ enum Origin {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Terminal {
+pub(crate) struct Terminal {
     scope: ScopeWire,
     source: SourceIn,
     origin: Origin,
@@ -147,6 +147,68 @@ fn terminal(r: &TerminalSourceReference) -> Value {
         }
     };
     json!({"scope":scope_value(&r.scope),"source":source_out(&r.source),"origin":origin})
+}
+// The exact container codec reuses the established source/descriptor/plan lanes.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ContainerIn {
+    Accepted {
+        header: crate::runtime_store::SourceHeaderIn,
+    },
+    HistoricalEvent {
+        descriptor: DescriptorIn,
+        header: historical::SourceHeaderIn,
+    },
+    HistoricalFragment {
+        descriptor: DescriptorIn,
+        plan: crate::historical_fragment_wire::PlanIn,
+    },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TerminalHeaderIn {
+    reference: Terminal,
+    container: ContainerIn,
+}
+impl TerminalHeaderIn {
+    fn core(self) -> Result<TerminalSourceHeader> {
+        let reference = self.reference.core()?;
+        let container = match self.container {
+            ContainerIn::Accepted { header } => TerminalSourceContainer::Accepted {
+                header: header.core()?,
+            },
+            ContainerIn::HistoricalEvent { descriptor, header } => {
+                TerminalSourceContainer::HistoricalEvent {
+                    descriptor: descriptor.core(&reference.scope)?,
+                    header: header.core()?,
+                }
+            }
+            ContainerIn::HistoricalFragment { descriptor, plan } => {
+                TerminalSourceContainer::HistoricalFragment {
+                    descriptor: descriptor.core(&reference.scope)?,
+                    plan: plan.core(&reference.scope)?,
+                }
+            }
+        };
+        Ok(TerminalSourceHeader {
+            reference,
+            container,
+        })
+    }
+}
+fn terminal_header(h: &TerminalSourceHeader) -> Value {
+    let container = match &h.container {
+        TerminalSourceContainer::Accepted { header } => {
+            json!({"kind":"accepted","header":crate::runtime_store::source_header_value(header)})
+        }
+        TerminalSourceContainer::HistoricalEvent { descriptor, header } => {
+            json!({"kind":"historical_event","descriptor":historical::descriptor(descriptor),"header":historical::source_header(header)})
+        }
+        TerminalSourceContainer::HistoricalFragment { descriptor, plan } => {
+            json!({"kind":"historical_fragment","descriptor":historical::descriptor(descriptor),"plan":crate::historical_fragment_wire::plan(plan)})
+        }
+    };
+    json!({"reference":terminal(&h.reference),"container":container})
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -433,6 +495,25 @@ pub(crate) enum Command {
         #[serde(deserialize_with = "nullable")]
         upper_revision: Option<Decimal>,
     },
+    ReadOwnerRecordHeader {
+        scope: ScopeWire,
+        owner: OwnerIn,
+        record_id: String,
+        upper_revision: Decimal,
+        max_bytes: u32,
+    },
+    ReadTerminalSourceHeader {
+        scope: ScopeWire,
+        owner: OwnerIn,
+        reference: Terminal,
+        max_bytes: u32,
+    },
+    ReadTerminalSourceBound {
+        scope: ScopeWire,
+        owner: OwnerIn,
+        header: TerminalHeaderIn,
+        max_bytes: u32,
+    },
     ReadOwnerRecordBound {
         scope: ScopeWire,
         header: Header,
@@ -698,6 +779,62 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
                 "read_owner_active_memory_snapshot",
                 scope_value(s.scope()),
                 crate::owner_memory_wire::snapshot(&v),
+            )
+        }
+        Command::ReadOwnerRecordHeader {
+            scope,
+            owner: o,
+            record_id,
+            upper_revision,
+            max_bytes,
+        } => {
+            let s = read!(scope);
+            let v = s
+                .read_owner_record_header(
+                    &o.core(),
+                    &record_id,
+                    Some(upper_revision.0),
+                    max_bytes as usize,
+                )
+                .map_err(stage_code)?;
+            (
+                "read_owner_record_header",
+                scope_value(s.scope()),
+                json!({"upperRevision":Decimal(v.upper_revision),"header":v.header.as_ref().map(header)}),
+            )
+        }
+        Command::ReadTerminalSourceHeader {
+            scope,
+            owner,
+            reference,
+            max_bytes,
+        } => {
+            let s = read!(scope);
+            let v = s
+                .read_terminal_source_header(&owner.core(), &reference.core()?, max_bytes as usize)
+                .map_err(stage_code)?;
+            (
+                "read_terminal_source_header",
+                scope_value(s.scope()),
+                v.as_ref().map(terminal_header).unwrap_or(Value::Null),
+            )
+        }
+        Command::ReadTerminalSourceBound {
+            scope,
+            owner,
+            header,
+            max_bytes,
+        } => {
+            let s = read!(scope);
+            let v = s
+                .read_terminal_source_bound(&owner.core(), &header.core()?, max_bytes as usize)
+                .map_err(stage_code)?;
+            (
+                "read_terminal_source_bound",
+                scope_value(s.scope()),
+                v.as_ref()
+                    .map(|v| json!({"header":terminal_header(&v.header),"body":v.body}))
+                    .unwrap_or(Value::Null),
             )
         }
         Command::ReadOwnerRecordBound {

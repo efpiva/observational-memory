@@ -9,6 +9,7 @@ export type * from "./owner-memory-wire.ts";
 export type * from "./owner-maintenance-wire.ts";
 export type * from "./owner-maintenance-store-wire.ts";
 export type * from "./installed-stage-wire.ts";
+export type * from "./terminal-source-wire.ts";
 export type * from "./historical-store-wire.ts";
 export type * from "./historical-fragment-wire.ts";
 export type * from "./inspection-wire.ts";
@@ -71,6 +72,9 @@ export function createRuntimeStore(command: RuntimeCommand, diagnosticSink?: Dia
     readOwnerReflectorProgress: input => invoke("read_owner_reflector_progress", input),
     prepareOwnerReflector: input => invoke("prepare_owner_reflector", input),
     commitOwnerReflector: input => invoke("commit_owner_reflector", input),
+    readOwnerRecordHeader: input => invoke("read_owner_record_header", input),
+    readTerminalSourceHeader: input => invoke("read_terminal_source_header", input),
+    readTerminalSourceBound: input => invoke("read_terminal_source_bound", input),
     readOwnerRecordBound: input => invoke("read_owner_record_bound", input),
     readOwnerActiveMemorySnapshot: input => invoke("read_owner_active_memory_snapshot", input),
     readMemoryOwnerBinding: input => invoke("read_memory_owner_binding", input),

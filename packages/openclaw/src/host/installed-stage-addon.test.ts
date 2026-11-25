@@ -728,6 +728,84 @@ test("owner maintenance store: actual membership-only, no-progress, exact failur
     assert.deepEqual(await ownerView(f,f.store,old.snapshot.cut),old);
   } finally { f.clean(); }
 });
+test("actual addon: exact evidence transport preserves mixed-origin identity, frozen cuts and selected payloads", async () => {
+  const f = await fixture(false, true, undefined, true);
+  try {
+    assert.equal(native.getBindingInfo().apiVersion, 35);
+    const first = await f.historyInput("0", 1);
+    ok(await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned, batchId: "exact-event", input: first, dispositions: [{ ordinal: "0", disposition: { kind: "examined" } }], records: [record("exact-event", { kind: "observation", sources: [first.entries[0].source] })] }));
+    const input = await f.historyInput("1", 1), e = input.entries[0];
+    const pure = { scope: f.described!.scope, descriptor: input.descriptor, entry: e, selection: { sourceId: e.source.entryId, capturedJson: e.rawJson, objectPaths: [[]], valuePaths: [["text"], ["context"]], excludedPaths: [] }, selectionProfile: "openclaw-2026.11.5/historical-event-v1" as const, contextPaths: [["context"]] };
+    const planned = await native.planHistoricalFragments(pure); if (planned.status !== "ok") assert.fail(JSON.stringify(planned)); const plan = planned.result;
+    assert.ok(plan.fragments.length > 1);
+    for (let i = 0; i < plan.fragments.length; i++) ok(await f.store.commitInstalledHistoricalObserverFragment({ ...f.historicalOwned, batchId: `exact-fragment-${i}`, input: { descriptor: input.descriptor, expectedStageRevision: String(i + 1), entry: e, plan, fragmentIndex: String(i) }, records: [record(`exact-fragment-${i}`, { kind: "observation", sources: [{ ...e.source, entryId: plan.fragments[i].fragmentId, contentDigest: plan.fragments[i].bodyDigest }] })] }));
+    const last = await f.historyInput("2", 1);
+    ok(await f.store.commitInstalledHistoricalObserver({ ...f.historicalOwned, batchId: "exact-tail", input: last, dispositions: [{ ordinal: "2", disposition: { kind: "excluded", reason: "generated_summary" } }], records: [] }));
+    ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "exact-history-reflected", input: await f.page(), records: [] }));
+    const live = await f.ready();
+    ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: "exact-live-0", input: live, records: [] }));
+    const next = f.capture(1), exactRaw = '{"role":"assistant","content":"雪\\u0061","timestamp":-9223372036854775808,"x":1,"x":2}', sibling = '{"role":"user","content":"DO NOT LEAK SIBLING"}';
+    next.messagesJson = `[ ${exactRaw}, ${sibling} ]`;
+    next.target.deliveredMessagesDigest.value = createHash("sha256").update("om-delivered-messages-json-v1\0").update(next.messagesJson).digest("hex");
+    ok(await f.store.captureTurnWithBackfill(next));
+    const accepted = await f.ready();
+    ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: "exact-live", input: accepted, records: [record("exact-live", { kind: "observation", sources: [accepted.messages[0].binding.source] })] }));
+    const snapshot = ok(await f.store.readOwnerActiveMemorySnapshot({ ...f.scoped, owner: f.expected.owner, window: "1", upperRevision: null }));
+    const store = loadNativeBinding(addon).runtimeStore, owner = f.expected.owner;
+    const before = readFileSync(f.databasePath);
+    for (const id of ["exact-event", "exact-fragment-0", "exact-live"]) {
+      const lookup = { ...f.scoped, owner, recordId: id, upperRevision: snapshot.cut, maxBytes: 1048576 };
+      const selected = ok(await store.readOwnerRecordHeader(lookup)); assert.ok(selected.header); const h = selected.header;
+      assert.deepEqual(h, snapshot.active.find(p => p.header.id === id)!.header);
+      assert.equal("record" in selected, false);
+      assert.equal(ok(await store.readOwnerRecordHeader({ ...lookup, upperRevision: "0" })).header, null);
+      assert.equal(ok(await store.readOwnerRecordHeader({ ...lookup, recordId: "absent" })).header, null);
+      assert.deepEqual(await store.readOwnerRecordHeader({ ...lookup, upperRevision: (BigInt(snapshot.cut) + 1n).toString() }), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
+      const edge = h.lineage[0]; if (edge.kind !== "terminal") assert.fail();
+      const scoped = { databasePath: f.databasePath, scope: edge.reference.scope, owner, maxBytes: 2097152 };
+      const request = { ...scoped, reference: edge.reference };
+      const header = ok(await store.readTerminalSourceHeader(request)); assert.ok(header);
+      const bodyRequest = { ...scoped, header }, bound = ok(await store.readTerminalSourceBound(bodyRequest)); assert.ok(bound);
+      assert.deepEqual(Object.keys(bound), ["header", "body"]); assert.deepEqual(bound.header, header);
+      if (id === "exact-event") { assert.equal(bound.body, first.entries[0].rawJson); assert.equal(header.container.kind, "historical_event"); if (header.container.kind !== "historical_event") assert.fail(); assert.equal(header.container.header.origin.acceptance, "acceptance_unknown"); }
+      if (id === "exact-live") { assert.equal(bound.body, exactRaw); assert.equal(bound.body.includes("DO NOT LEAK SIBLING"), false); assert.equal(header.container.kind, "accepted"); assert.equal(accepted.messages[0].binding.source.timestamp.kind, "unix_millis"); }
+      if (id === "exact-fragment-0") { const rendered = await native.renderHistoricalFragment({ ...pure, plan, fragmentIndex: "0" }); if (rendered.status !== "ok") assert.fail(); assert.equal(bound.body, rendered.result.body); assert.notEqual(bound.body, e.rawJson); assert.ok(bound.body.length < e.rawJson.length); assert.equal(header.container.kind, "historical_fragment"); }
+      const rawHeader = { wireVersion: 3, databasePath: f.databasePath, command: { operation: "read_terminal_source_header", scope: scoped.scope, owner, reference: edge.reference, maxBytes: scoped.maxBytes } };
+      const headerWire = JSON.stringify(rawHeader), reply = await raw.runtimeStoreCommand(headerWire);
+      for (const invalidWire of [headerWire.replace('"owner":', '"authorized":true,"owner":'), headerWire.replace('"maxBytes":', '"maxBytes":1,"maxBytes":'), headerWire.replace('"reference":{', '"reference":{"scope":{},'), headerWire.replace('"nativeGeneration":', '"nativeGeneration":null,"nativeGeneration":')]) assert.equal(JSON.parse(await raw.runtimeStoreCommand(invalidWire)).code, "INVALID_REQUEST");
+      for (const invalidReply of [reply.replace('"result":', '"result":null,"result":'), reply.replace('"reference":{', '"reference":{"authorized":true,')]) assert.deepEqual(await createRuntimeStore(() => invalidReply).readTerminalSourceHeader(request), { wireVersion: 3, status: "error", code: "INVALID_REPLY" });
+      const boundWire = JSON.stringify({ ...rawHeader, command: { operation: "read_terminal_source_bound", scope: scoped.scope, owner, header, maxBytes: scoped.maxBytes } });
+      const staleWire = JSON.parse(boundWire);
+      if (header.container.kind === "accepted") staleWire.command.header.container.header.target.owner.engineId = "stale";
+      else if (header.container.kind === "historical_event") staleWire.command.header.container.header.native.entryId = "stale";
+      else staleWire.command.header.container.descriptor.sourceFormat = "stale";
+      assert.equal(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(staleWire))).code, "READ_BINDING_MISMATCH");
+      const boundReply = JSON.parse(await raw.runtimeStoreCommand(boundWire)); boundReply.result.body += "tamper";
+      assert.deepEqual(await createRuntimeStore(() => JSON.stringify(boundReply)).readTerminalSourceBound(bodyRequest), { wireVersion: 3, status: "error", code: "INVALID_REPLY" });
+      assert.deepEqual(await store.readTerminalSourceBound({ ...bodyRequest, maxBytes: 1 }), { wireVersion: 3, status: "error", code: "TOO_LARGE" });
+      assert.deepEqual(await store.readTerminalSourceHeader({ ...request, maxBytes: 1 }), { wireVersion: 3, status: "error", code: "TOO_LARGE" });
+      assert.deepEqual(await store.readTerminalSourceHeader({ ...request, owner: { ...owner, sessionId: "foreign" } }), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
+      assert.deepEqual(await store.readTerminalSourceHeader({ ...request, scope: f.scope }), edge.reference.scope.nativeGeneration === null ? { wireVersion: 3, status: "error", code: "INVALID_REQUEST" } : await store.readTerminalSourceHeader(request));
+      if (edge.reference.origin.kind !== "accepted") {
+        const absent = { ...edge.reference, origin: { ...edge.reference.origin, importId: "absent" } };
+        assert.equal(ok(await store.readTerminalSourceHeader({ ...request, reference: absent })), null);
+      }
+      const foreign = structuredClone(rawHeader); foreign.command.owner.sessionId = "foreign";
+      assert.equal(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(foreign))).code, "READ_BINDING_MISMATCH");
+      const stale = { ...header, reference: { ...header.reference, source: { ...header.reference.source, contentDigest: "0".repeat(64) } } };
+      assert.equal((await store.readTerminalSourceBound({ ...bodyRequest, header: stale })).status, "error");
+      const mutable = structuredClone(bodyRequest), captured = createRuntimeStore(async () => { await Promise.resolve(); return JSON.stringify({ wireVersion: 3, status: "ok", operation: "read_terminal_source_bound", scope: scoped.scope, result: bound }); }).readTerminalSourceBound(mutable);
+      mutable.owner.sessionId = "mutated"; mutable.header.reference.scope.sessionId = "mutated"; assert.equal((await captured).status, "ok");
+      const ownerBody = ok(await store.readOwnerRecordBound({ ...f.scoped, header: h, upperRevision: snapshot.cut, maxBytes })); assert.ok(ownerBody); assert.equal(ownerBody.record.id, id);
+    }
+    assert.deepEqual(readFileSync(f.databasePath), before, "exact evidence reads do not write or advance progress");
+    ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "exact-suffix", input: await f.page(), records: [record("future", { kind: "reflection", observationIds: ["exact-live"] })] }));
+    assert.equal(ok(await store.readOwnerRecordHeader({ ...f.scoped, owner, recordId: "future", upperRevision: snapshot.cut, maxBytes: 1048576 })).header, null);
+    const missing = { ...f.scoped, owner, recordId: "absent", upperRevision: snapshot.cut, maxBytes: 1048576 };
+    for (const upperRevision of [undefined, null, "01", 1, "9223372036854775808"]) assert.deepEqual(await store.readOwnerRecordHeader({ ...missing, upperRevision } as any), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
+  } finally { f.clean(); }
+});
+
 test("owner maintenance store: comparison does not permit unexamined observation publication",async()=>{
   const f=await fixture(true);
   try {

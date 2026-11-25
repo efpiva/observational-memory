@@ -1,4 +1,6 @@
 // Installed checkpoint transport. No authorization, registration or source ordering in JS.
+import { captureTerminalCommand, terminalRequestFields, validateTerminalReply } from "./terminal-source-wire.ts";
+import type { TerminalSourceHeader, BoundTerminalSource } from "./terminal-source-wire.ts";
 import { ownerSnapshot } from "./owner-memory-wire.ts";
 import type { OwnerActiveMemorySnapshot } from "./owner-memory-wire.ts";
 import { createHash } from "node:crypto";
@@ -35,18 +37,21 @@ export interface PrepareInstalledObserverBoundRequest extends ScopedStoreRequest
 export interface CommitInstalledObserverRequest extends InstalledOwnerRequest { batchId: string; input: ObserverInput; records: readonly MemoryRecord[] }
 export type InstalledObserverPreparation = { readonly status: "pending_history" | "pending_reflector" | "unsupported_pending_delivery" | "drained" } | { readonly status: "ready"; readonly input: ObserverInput };
 export type TerminalOrigin = { readonly kind: "accepted"; readonly delivery: AcceptedSourceBinding } | { readonly kind: "historical_event"; readonly importId: string; readonly snapshotDigest: string; readonly ordinal: string } | { readonly kind: "historical_fragment"; readonly importId: string; readonly snapshotDigest: string; readonly ordinal: string; readonly manifestDigest: string; readonly fragmentIndex: string };
-export type OwnerRecordEdge = { readonly kind: "terminal"; readonly reference: { readonly scope: RuntimeScope; readonly source: RecorderSource; readonly origin: TerminalOrigin } } | { readonly kind: "memory"; readonly id: string; readonly recordKind: "observation" | "reflection"; readonly createdRevision: string; readonly appendOrdinal: string };
+export interface TerminalSourceReference { readonly scope: RuntimeScope; readonly source: RecorderSource; readonly origin: TerminalOrigin }
+export type OwnerRecordEdge = { readonly kind: "terminal"; readonly reference: TerminalSourceReference } | { readonly kind: "memory"; readonly id: string; readonly recordKind: "observation" | "reflection"; readonly createdRevision: string; readonly appendOrdinal: string };
 export interface OwnerRecordHeader { readonly owner: MemoryOwner; readonly birthWindow: string; readonly createdAtMs: string; readonly id: string; readonly kind: "observation" | "reflection"; readonly createdRevision: string; readonly appendOrdinal: string; readonly admittedClassification: Classification; readonly payloadDigest: string; readonly lineage: readonly OwnerRecordEdge[]; readonly integrityDigest: string }
 export interface OwnerReflectorPage { readonly binding: MemoryOwnerBinding; readonly expectedRevision: string; readonly after: CreationCoordinate | null; readonly upperGraphRevision: string; readonly sourceCut: { readonly descriptor: HistoricalDescriptor; readonly observerRevision: string } | null; readonly limit: number; readonly maxBytes: number; readonly headers: readonly OwnerRecordHeader[]; readonly frontier: { readonly kind: "end_of_cut" | "page_limit" } | { readonly kind: "blocked"; readonly at: CreationCoordinate } }
 export interface OwnerReflectorCommitResult { readonly reflectorRevision: string; readonly graphRevision: string; readonly after: CreationCoordinate; readonly recordIds: readonly string[] }
 export interface OwnerReflectorProgress { readonly revision: string; readonly after: CreationCoordinate | null; readonly lastBatchId: string | null; readonly lastBatchDigest: string | null; readonly lastResult: OwnerReflectorCommitResult | null }
 export interface PrepareOwnerReflectorRequest extends InstalledOwnerRequest { limit: number; maxBytes: number }
 export interface CommitOwnerReflectorRequest extends ScopedStoreRequest { batchId: string; input: OwnerReflectorPage; records: readonly MemoryRecord[] }
+export interface ReadOwnerRecordHeaderRequest extends ScopedStoreRequest { owner: MemoryOwner; recordId: string; upperRevision: string; maxBytes: number }
+export interface OwnerRecordLookup { readonly upperRevision: string; readonly header: OwnerRecordHeader | null }
 export interface ReadOwnerRecordBoundRequest extends ScopedStoreRequest { header: OwnerRecordHeader; upperRevision: string; maxBytes: number }
 export interface BoundOwnerRecord { readonly header: OwnerRecordHeader; readonly record: MemoryRecord }
-export const INSTALLED_STAGE_OPERATIONS = ["read_owner_active_memory_snapshot", "read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "select_installed_observer", "prepare_installed_observer_bound", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
+export const INSTALLED_STAGE_OPERATIONS = ["read_owner_record_header", "read_terminal_source_header", "read_terminal_source_bound", "read_owner_active_memory_snapshot", "read_installed_historical_observer_progress", "read_installed_historical_dispositions", "commit_installed_historical_observer", "commit_installed_historical_observer_fragment", "read_installed_observer_progress", "select_installed_observer", "prepare_installed_observer_bound", "prepare_installed_observer", "commit_installed_observer", "read_owner_reflector_progress", "prepare_owner_reflector", "commit_owner_reflector", "read_owner_record_bound"] as const;
 export type InstalledStageOperation = typeof INSTALLED_STAGE_OPERATIONS[number];
-export type InstalledStageReply = HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | InstalledObserverSelection | ObserverInput | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | OwnerActiveMemorySnapshot | null;
+export type InstalledStageReply = HistoricalStageProgress | HistoricalCommitResult | readonly InstalledHistoricalDisposition[] | StageProgress | StageCommitResult | InstalledObserverPreparation | InstalledObserverSelection | ObserverInput | OwnerReflectorProgress | OwnerReflectorPage | OwnerReflectorCommitResult | BoundOwnerRecord | OwnerRecordLookup | TerminalSourceHeader | BoundTerminalSource | OwnerActiveMemorySnapshot | null;
 type Data = Record<string, unknown>;
 const PAGE = 2 * 1024 * 1024;
 function equal(a: unknown, b: unknown): void { if (!same(a, b)) invalid(); }
@@ -89,11 +94,21 @@ export function ownerHeader(v: unknown, s: MemoryOwner): OwnerRecordHeader {
   return r;
 }
 export function coreOwner(o: MemoryOwner) { return { host_namespace: o.hostNamespace, persistence_domain: o.persistenceDomain, agent_id: o.agentId, native_store_id: o.nativeStoreId, session_key: o.sessionKey, session_id: o.sessionId, lineage_id: o.lineageId, plugin_scope_epoch: o.pluginScopeEpoch }; }
+export function terminalSourceReference(v: unknown, s: RuntimeScope): TerminalSourceReference {
+  const e = edge({ kind: "terminal", reference: v }, s); if (e.kind !== "terminal") invalid();
+  equal(e.reference.scope, s);
+  if (e.reference.source.parentEntryId !== null || e.reference.source.sequence !== null) invalid();
+  if (Buffer.byteLength(historicalCoreJson(coreTerminalSourceReference(e.reference))) > 128 * 1024) invalid();
+  return e.reference;
+}
 function coreEdge(e: OwnerRecordEdge): unknown {
   if (e.kind === "memory") return { kind: e.kind, id: e.id, record_kind: e.recordKind === "observation" ? "Observation" : "Reflection", created_revision: numeric(e.createdRevision), append_ordinal: numeric(e.appendOrdinal) };
-  const r = e.reference, o = r.origin;
+  return { kind: e.kind, reference: coreTerminalSourceReference(e.reference) };
+}
+export function coreTerminalSourceReference(r: TerminalSourceReference) {
+  const o = r.origin;
   const origin = o.kind === "accepted" ? { kind: o.kind, delivery: { ...(coreBinding(o.delivery).origin), captured_revision: numeric(o.delivery.origin.capturedRevision), message_index: numeric(o.delivery.origin.messageIndex) } } : { kind: o.kind, import_id: o.importId, snapshot_digest: o.snapshotDigest, ordinal: numeric(o.ordinal), ...(o.kind === "historical_fragment" ? { manifest_digest: o.manifestDigest, fragment_index: numeric(o.fragmentIndex) } : {}) };
-  return { kind: e.kind, reference: { scope: coreScope(r.scope), source: coreSource(r.source), origin } };
+  return { scope: coreScope(r.scope), source: coreSource(r.source), origin };
 }
 export function coreOwnerHeader(h: OwnerRecordHeader) { return { owner: coreOwner(h.owner), birth_window: numeric(h.birthWindow), created_at_ms: numeric(h.createdAtMs), id: h.id, kind: h.kind === "observation" ? "Observation" : "Reflection", created_revision: numeric(h.createdRevision), append_ordinal: numeric(h.appendOrdinal), admitted_classification: coreClassification(h.admittedClassification), payload_digest: h.payloadDigest, lineage: h.lineage.map(coreEdge), integrity_digest: h.integrityDigest }; }
 const header = ownerHeader, coreHeader = coreOwnerHeader;
@@ -179,6 +194,8 @@ export function captureOwnerBody(v: unknown, expected: OwnerRecordHeader, maxByt
 }
 export function installedStageRequestFields(op: InstalledStageOperation): readonly string[] {
   switch (op) {
+    case "read_terminal_source_header": case "read_terminal_source_bound": return terminalRequestFields(op);
+    case "read_owner_record_header": return ["owner", "recordId", "upperRevision", "maxBytes"];
     case "read_installed_historical_observer_progress": return ["expected", "descriptor"];
     case "read_installed_historical_dispositions": return ["expected", "descriptor", "startOrdinal", "limit"];
     case "commit_installed_historical_observer": return ["expected", "batchId", "input", "dispositions", "records"];
@@ -193,6 +210,8 @@ export function installedStageRequestFields(op: InstalledStageOperation): readon
   }
 }
 export function captureInstalledStageCommand(op: InstalledStageOperation, r: Data, s: RuntimeScope): Data {
+  if (op === "read_terminal_source_header" || op === "read_terminal_source_bound") return captureTerminalCommand(op, r, s);
+  if (op === "read_owner_record_header") return { owner: memoryOwner(r.owner, s), recordId: id(r.recordId), upperRevision: revision(r.upperRevision), maxBytes: bounded(r.maxBytes, 1024 * 1024) };
   if (op === "read_owner_active_memory_snapshot") return { owner: memoryOwner(r.owner, s), window: revision(r.window, true), upperRevision: r.upperRevision === null ? null : revision(r.upperRevision) };
   if (op === "read_owner_record_bound") { const h = header(r.header, s), upperRevision = revision(r.upperRevision); if (BigInt(h.createdRevision) > BigInt(upperRevision)) invalid(); return { header: h, upperRevision, maxBytes: bounded(r.maxBytes, PAGE) }; }
   if (op === "commit_owner_reflector") {
@@ -222,6 +241,16 @@ export function captureInstalledStageCommand(op: InstalledStageOperation, r: Dat
   return { expected };
 }
 export function validateInstalledStageReply(op: InstalledStageOperation, v: unknown, c: Data, s: RuntimeScope): InstalledStageReply {
+  if (op === "read_terminal_source_header" || op === "read_terminal_source_bound") return validateTerminalReply(op, v, c, s);
+  if (op === "read_owner_record_header") {
+    const r = plainData(v, ["upperRevision", "header"]), upperRevision = revision(r.upperRevision);
+    equal(upperRevision, c.upperRevision);
+    const h = r.header === null ? null : header(r.header, c.owner as MemoryOwner);
+    if (h !== null && (h.id !== c.recordId || BigInt(h.createdRevision) > BigInt(upperRevision))) invalid();
+    const result = Object.freeze({ upperRevision, header: h });
+    if (Buffer.byteLength(historicalCoreJson({ upper_revision: numeric(upperRevision), header: h === null ? null : coreHeader(h) })) > (c.maxBytes as number)) invalid();
+    return result;
+  }
   if (op === "read_owner_active_memory_snapshot") { const result = ownerSnapshot(v, c.owner as MemoryOwner); if (result.window !== c.window || (c.upperRevision !== null && result.cut !== c.upperRevision)) invalid(); return result; }
   if (op === "read_installed_historical_observer_progress") return validateHistoricalReply("read_historical_stage_progress", v, { ...c, stage: "observer" }, s) as HistoricalStageProgress;
   if (op === "commit_installed_historical_observer" || op === "commit_installed_historical_observer_fragment") return validateHistoricalReply(op === "commit_installed_historical_observer" ? "commit_historical_observer" : "commit_historical_observer_fragment", v, c, s) as HistoricalCommitResult;
