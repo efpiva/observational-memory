@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import type { OwnerMaintenanceBatch, RuntimeResult } from "@efpiva/observational-memory/runtime-store";
 import { registerCapturePlugin } from "./index.ts";
-import { registerEnabledCapturePlugin } from "./registration.ts";
 import { parseOmConfig } from "./config.ts";
 import { addonPath, captureFixture, gate, target } from "./host/capture-test-fixture.ts";
 import { createSessionAccess } from "./host/session-access.ts";
@@ -20,31 +19,35 @@ function ok<T>(reply: RuntimeResult<T>): T {
 }
 const activation = { agentId: "main", sessionKey: "agent:main:main", sessionId: "old" };
 
-// The public entry still refuses opt-in. This calls the exact enabled-registration
-// body used by that entry, not createDrive, a private importer or a replacement
-// service. Only the public host/SDK and model transport are synthetic.
-for (const conversationAccess of [false, true]) test(`installed normal registration body: ${conversationAccess ? "ordered stages, both maintenance kinds and reopen" : "model policy denial preserves captured input"}`, async () => {
+// Public entrypoint, real addon/store and registered service/worker composition.
+// Only the public host/SDK and model transport are synthetic.
+for (const conversationAccess of [false, true]) test(`installed public registration: ${conversationAccess ? "restart after Observer, ordered stages, pressure and proven replacement" : "model policy denial preserves captured input"}`, async () => {
   const f = await captureFixture({ enabled: true }), native = loadNativeBinding(addonPath), store = native.runtimeStore;
   const warnings: string[] = [], stages: string[] = [], orientations: number[] = [], pressureKinds: string[] = [];
   let historyReads = 0, legacyWrites = 0, observerWrites = 0, reflectorWrites = 0, comparisons = 0, coordinators = 0, legacyProjectionReads = 0;
-  let registering = false, historicalContextChecked = false, refuseOwnerRead = false, refuseExposureCheckpoint = false, refuseSelectionRead = false;
+  let registering = false, refuseOwnerRead = false, refuseExposureCheckpoint = false, refuseSelectionRead = false;
+  let interruptReflector = conversationAccess, refuseCorrespondence = false, retainedNativePrefix = false, reflectorHeld = false;
+  const reflectorEntered = gate(), reflectorRelease = gate();
   let holdRendering: { entered: ReturnType<typeof gate>; release: ReturnType<typeof gate> } | undefined;
   let afterRendering: (() => void) | undefined;
   const transportErrors: string[] = [], maintenanceReceipts: OwnerMaintenanceBatch[] = [];
+  let committedHistory: unknown;
   try {
     f.api.pluginConfig.memory = { pressureTokens: 1, targetTokens: 1 };
     const parsed = parseOmConfig(f.api.pluginConfig); if (parsed.status !== "enabled") assert.fail();
     const config = parsed.config;
     f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: conversationAccess };
     f.api.logger = { warn(line: string) { warnings.push(line); } };
-    // Prove the public activation gate has not been bypassed or relaxed.
-    assert.throws(() => registerCapturePlugin(f.api), /^Error: OM_BACKFILL_NOT_READY$/);
-    assert.deepEqual(f.registrations, {});
     const raw = f.turn();
     const first = { ...raw, admission: { ...raw.admission, effectiveParentId: "retained-1" },
       messages: [{ role: "user", content: raw.messages[0].content }, { role: "assistant", content: [{ type: "text", text: "answer" }] }] };
     first.admission.rawSeq = 2; first.admission.activeMessagePosition = 2;
     first.terminal.rawSeq = 3; first.terminal.activeMessagePosition = 3;
+    const second = { ...first, advancementKey: "accepted-second",
+      admission: { ...first.admission, entryId: "user-second", effectiveParentId: first.terminal.entryId, logicalTurnId: "logical-second", rawSeq: 4, activeMessagePosition: 4 },
+      terminal: { ...first.terminal, entryId: "terminal-second", effectiveParentId: "user-second", rawSeq: 5, activeMessagePosition: 5 },
+      messages: [{ role: "user", content: "accepted é second turn" }, { role: "assistant", content: [{ type: "text", text: "second answer" }] }] };
+    const visibleTurns = [first];
     const events = [
       { type: "message", id: "retained-0", parentId: null, message: { role: "user", content: "earliest retained evidence" } },
       { type: "message", id: "retained-1", parentId: "retained-0", message: { role: "assistant", content: [{ type: "text", text: "retained response" }] } },
@@ -55,7 +58,12 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
     f.api.runtime.modelAuth.resolveApiKeyForProvider = () => assert.fail("no credentials may be resolved");
     f.api.runtime.agent.runEmbeddedAgent = async function(p: NativeStageParams) {
       assert.equal(this, f.api.runtime.agent); assert.equal(registering, false);
-      const body = JSON.parse(p.prompt); stages.push(body.stage);
+      const body = JSON.parse(p.prompt);
+      if (body.stage === "reflector" && interruptReflector) {
+        interruptReflector = false; reflectorHeld = true; reflectorEntered.release(); await reflectorRelease.promise;
+        throw new Error("synthetic host interrupted before Reflector commit");
+      }
+      stages.push(body.stage);
       const hooks = {
         toolFactory: f.registrations.tools.factory, inputObserver: f.registrations.llm_input,
         messageObserver: f.registrations.before_message_write,
@@ -76,7 +84,12 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
         if (orientations.length === 1) {
           assert.ok(p.prompt.includes("earliest retained evidence"));
           assert.ok(!p.prompt.includes("accepted é"), "first dispatch must not jump to the activation capture");
-        } else assert.ok(p.prompt.includes("accepted é"));
+        } else {
+          assert.ok(!p.prompt.includes("earliest retained evidence"), "committed historical input is never dispatched again");
+          assert.ok(p.prompt.includes("accepted é"));
+          if (orientations.length === 2) assert.ok(!p.prompt.includes("second turn"), "live input remains ordered");
+          if (orientations.length === 3) assert.ok(p.prompt.includes("accepted é second turn"));
+        }
       }
       const ids = observer ? body.sourceFields.sources.map((s: { sourceId: string }) => s.sourceId)
         : body.observations.map((o: { id: string }) => o.id);
@@ -117,7 +130,7 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
         async commitInstalledHistoricalObserver(r: Parameters<typeof store.commitInstalledHistoricalObserver>[0]) { observerWrites++; return store.commitInstalledHistoricalObserver(r); },
         async commitInstalledObserver(r: Parameters<typeof store.commitInstalledObserver>[0]) {
           const checkpoint = ok(await store.readCheckpoint({ databasePath: r.databasePath, scope: r.scope }));
-          assert.equal(checkpoint.current, checkpoint.start, "historical-only progress never invents accepted-source coverage");
+          assert.equal(checkpoint.current, String(observerWrites - 1), "accepted coverage advances only once per completed live batch");
           observerWrites++; return store.commitInstalledObserver(r);
         },
         async commitOwnerReflector(r: Parameters<typeof store.commitOwnerReflector>[0]) { reflectorWrites++; return store.commitOwnerReflector(r); },
@@ -126,9 +139,27 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
     function register() {
       registering = true;
       try {
-        registerEnabledCapturePlugin(f.api, config, { environment: target, loadBinding: () => binding, loadSdk: async () => f.sdk,
+        registerCapturePlugin(f.api, { environment: target, loadBinding: () => binding, loadSdk: async () => f.sdk,
           loadMemoryPromptSdk: async () => ({ buildMemorySystemPromptAddition: () => "native workspace guidance" }),
-          loadProjectionSdk: async () => assert.fail("no accepted-source replacement may read native history here"),
+          loadProjectionSdk: async () => ({
+            SessionTranscriptReadFenceError: class extends Error {},
+            async readSessionTranscriptVisibleMessageDelta(r) {
+              assert.equal(r.sessionId, activation.sessionId); assert.equal(r.storePath, f.legacyStore);
+              if (refuseCorrespondence) return { kind: "missing" };
+              const accepted = visibleTurns.flatMap(t => t.messages.map((message, i) => ({
+                entryId: i === 0 ? t.admission.entryId : t.terminal.entryId,
+                parentId: i === 0 ? t.admission.effectiveParentId : t.terminal.effectiveParentId,
+                message, role: message.role,
+              })));
+              const entries = [...(retainedNativePrefix ? events.slice(0, 2).map(e => ({
+                entryId: e.id, parentId: e.parentId, message: e.message, role: e.message.role,
+              })) : []), ...accepted].map((entry, i) => ({ ...entry, seq: i + 1 }));
+              const start = r.cursor === undefined ? 0 : Number(r.cursor), page = entries.slice(start, start + r.maxMessages);
+              return { kind: "page", cursor: String(start + page.length), entries: page,
+                hasMore: start + page.length < entries.length,
+                serializedBytes: page.reduce((n, entry) => n + Buffer.byteLength(JSON.stringify(entry)), 0) };
+            },
+          }),
           async loadHistoryIntakeModule(specifier) {
             assert.equal(specifier, "openclaw/plugin-sdk/session-store-runtime");
             const module = { async loadTranscriptEvents(request: unknown) {
@@ -144,34 +175,50 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
       for (let i = from; i < transport.jobs.length; i++) {
         assert.ok(i < from + 16, "finite registration drain budget");
         const job = transport.jobs[i]; if (!job.started && !job.canceled) await job.run();
-        if (conversationAccess && observerWrites === 1 && reflectorWrites === 1 && !historicalContextChecked) {
-          const params = { ...first, tokenBudget: 100000 };
-          const assembled = await engine.assemble(params);
-          assert.equal(assembled.messages.length, first.messages.length + 1);
-          assert.equal(JSON.stringify(assembled.messages.slice(1)), JSON.stringify(first.messages), "history-only context preserves even the unexamined activation");
-          assert.ok(assembled.messages[0].content[0].text.includes("Synthetic registered observer evidence"));
-          assert.equal(assembled.compacted, undefined);
-          const attached = await createSessionAccess(activation, { host: f.host, config, environment: target,
-            loadSdk: async () => f.sdk, loadStore: async () => store });
-          if (attached.status !== "attached") assert.fail();
-          try {
-            for (const scope of await attached.binding.discoverScopes()) {
-              const checkpoint: { current: string; start: string } = ok(await store.readCheckpoint({ databasePath: attached.binding.identity.databasePath, scope }));
-              assert.equal(checkpoint.current, checkpoint.start, "additive history cannot claim accepted examination");
-            }
-          } finally { await attached.binding.dispose(); }
-          historicalContextChecked = true;
-        }
       }
     }
-    const transport = register();
+    let transport = register();
     assert.equal(coordinators, 0); assert.equal(stages.length, 0); assert.equal(historyReads, 0);
     f.registrations.service.start({ scheduler: transport.scheduler });
     assert.equal(coordinators, 1); assert.equal(transport.jobs.length, 0);
-    const engine = f.registrations.engine.factory();
+    let engine = f.registrations.engine.factory();
     assert.deepEqual(await engine.commitTurn(first), { status: "committed" });
     assert.equal(historyReads, 0, "foreground capture never reads full history or invokes workers");
     assert.equal(stages.length, 0);
+    if (conversationAccess) {
+      let running: Promise<unknown> | undefined;
+      for (let i = 0; i < transport.jobs.length && !reflectorHeld; i++) {
+        assert.ok(i < 16, "finite host scheduler budget before interruption");
+        running = transport.jobs[i].run();
+        await Promise.race([reflectorEntered.promise, running]);
+      }
+      assert.equal(reflectorHeld, true, JSON.stringify({ stages, warnings, observerWrites, reflectorWrites, transportErrors }));
+      assert.equal(observerWrites, 1); assert.equal(reflectorWrites, 0); assert.equal(historyReads, 1);
+      assert.deepEqual(stages, ["observer"], "historical Observer is durable before interrupted handoff");
+      const rawContext = { ...first, tokenBudget: 100000 };
+      assert.equal((await engine.assemble(rawContext)).messages, first.messages, "history-only progress cannot remove unexamined activation");
+      const interrupted = await createSessionAccess(activation, { host: f.host, config, environment: target,
+        loadSdk: async () => f.sdk, loadStore: async () => store });
+      if (interrupted.status !== "attached") assert.fail();
+      try {
+        const scope = (await interrupted.binding.discoverScopes()).find(s => s.nativeGeneration !== null)!;
+        const scoped = { databasePath: interrupted.binding.identity.databasePath, scope };
+        const expected = ok(await store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+        const imported = ok(await store.readBackfillImport(owned)); assert.ok(imported);
+        const progress = ok(await store.readInstalledHistoricalObserverProgress({ ...owned,
+          scope: imported.storage.descriptor.scope, descriptor: imported.storage.descriptor }));
+        assert.equal(progress.revision, "1");
+        assert.equal(ok(await store.readOwnerReflectorProgress(owned)).revision, "0", "durable handoff is pending at restart");
+        assert.equal(ok(await store.readCheckpoint(scoped)).current, "0", "history cannot invent live coverage");
+        committedHistory = progress;
+      } finally { await interrupted.binding.dispose(); }
+      const closing = f.registrations.dispose(); reflectorRelease.release();
+      await running; await closing;
+      assert.equal(reflectorWrites, 0, "stopped service cannot publish held Reflector");
+      transport = register(); f.registrations.service.start({ scheduler: transport.scheduler });
+      engine = f.registrations.engine.factory(); visibleTurns.push(second);
+      assert.deepEqual(await engine.commitTurn(second), { status: "committed" }, "ordinary accepted turn wakes reopened service/store");
+    }
     await drain(transport);
     const attached = await createSessionAccess(activation, { host: f.host, config, environment: target,
       loadSdk: async () => f.sdk, loadStore: async () => store });
@@ -187,23 +234,29 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
       readState = async () => ({ observer: ok(await store.readInstalledObserverProgress(owned)), reflector: ok(await store.readOwnerReflectorProgress(owned)),
         history: ok(await store.readInstalledHistoricalObserverProgress({ ...owned, scope: history.storage.descriptor.scope, descriptor: history.storage.descriptor })) });
       completed = await readState();
+      if (conversationAccess) assert.deepEqual((completed as any).history, committedHistory, "reopen preserves the exact committed historical receipt");
       const checkpoint = ok(await store.readCheckpoint(scoped));
-      assert.equal(checkpoint.current, conversationAccess ? "1" : checkpoint.start, "only the actually examined activation advances accepted coverage");
+      assert.equal(checkpoint.current, conversationAccess ? "2" : checkpoint.start, JSON.stringify({ stages, warnings, completed, comparisons, observerWrites, reflectorWrites, transportErrors }));
       const records = ok(await store.readOwnerRecordHeaders({ ...owned, after: null, upperRevision: null, limit: 64, maxBytes: 2 * 1024 * 1024 }));
-      assert.equal(records.headers.length, conversationAccess ? 4 : 0, JSON.stringify({ stages, warnings, completed, comparisons, observerWrites, reflectorWrites, transportErrors }));
+      assert.equal(records.headers.length, conversationAccess ? 6 : 0, JSON.stringify({ stages, warnings, completed, comparisons, observerWrites, reflectorWrites, transportErrors }));
       if (conversationAccess) {
-        assert.deepEqual(stages.filter(s => !s.endsWith("_maintenance")), ["observer", "reflector", "observer", "reflector"]);
-        assert.deepEqual(orientations, [0, 2]);
+        assert.deepEqual(stages.filter(s => !s.endsWith("_maintenance")), ["observer", "reflector", "observer", "reflector", "observer", "reflector"]);
+        assert.deepEqual(orientations, [0, 2, 4]);
         assert.ok(stages.includes("observation_maintenance")); assert.ok(stages.includes("reflection_maintenance"));
         assert.ok(pressureKinds.includes("observation") && pressureKinds.includes("reflection"));
-        assert.equal(comparisons, 4); assert.equal(observerWrites, 2); assert.equal(reflectorWrites, 2);
+        assert.equal(comparisons, 6); assert.equal(observerWrites, 3); assert.equal(reflectorWrites, 3);
         assert.deepEqual(maintenanceReceipts.map(r => [r.attempt.kind, r.outcome]), [
+          ["observation", "no_progress"], ["reflection", "no_progress"],
           ["observation", "no_progress"], ["reflection", "no_progress"],
           ["observation", "no_progress"], ["reflection", "no_progress"],
         ]);
         for (const receipt of maintenanceReceipts) assert.deepEqual(ok(await store.readOwnerMaintenanceBatch({
           ...scoped, owner: receipt.attempt.owner, window: receipt.attempt.window, batchId: receipt.batchId, expectedDigest: receipt.digest,
         })), receipt);
+        const captures = ok(await store.page({ ...scoped, afterRevision: checkpoint.start, upperRevision: checkpoint.current,
+          limit: 64, maxBytes: 1024 * 1024 }));
+        assert.equal(captures.hasMore, false); assert.equal(captures.targets.length, 2);
+        assert.deepEqual(captures.targets.map(t => JSON.parse(t.messagesJson)), [first.messages, second.messages], "both accepted payloads remain durably recallable, in order");
         const sources = records.headers.flatMap(h => h.lineage).filter(e => e.kind === "terminal");
         assert.ok(sources.some(e => e.reference.scope.nativeGeneration === null));
         assert.ok(sources.some(e => e.reference.scope.nativeGeneration !== null));
@@ -218,18 +271,17 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
       // Missing input-budget evidence cannot be replaced by configured soft targets.
       const assembled = await engine.assemble(first); assert.equal(assembled.messages, first.messages);
       const params = { ...first, messages: [
-        { role: "user", content: "unmatched leading" }, ...first.messages,
+        { role: "user", content: "unmatched leading" }, ...visibleTurns.flatMap(t => t.messages),
         { role: "assistant", content: [{ type: "toolCall", id: "pending", name: "untouched", arguments: {} }] },
         { role: "user", content: "current message" },
       ], tokenBudget: 100000 };
       const snapshot = structuredClone(params.messages), result = await engine.assemble(params);
       if (conversationAccess) {
-        assert.equal(historicalContextChecked, true, "registered history-only path was exercised before accepted examination");
-        assert.equal(result.messages.length, params.messages.length + 1);
-        assert.equal(JSON.stringify(result.messages.slice(1)), JSON.stringify(snapshot), "all original/unmatched/current messages retain their order and content");
+        assert.equal(result.messages.length, 4, "positive replacement removes only the two independently proven accepted turns");
+        assert.deepEqual(JSON.parse(JSON.stringify(result.messages.filter((m: any) => !JSON.stringify(m).includes("<om-context-v2>")))), [snapshot[0], ...snapshot.slice(-2)], "unmatched leading, pending call and current input retain order and content");
         assert.deepEqual(params.messages, snapshot, "caller input is not mutated");
         assert.equal(result.systemPromptAddition, "native workspace guidance");
-        const carrier = result.messages[0].content[0].text;
+        const carrier = result.messages[1].content[0].text;
         assert.ok(carrier.startsWith("<om-context-v2>")); assert.ok(carrier.endsWith("</om-context-v2>"));
         assert.ok(carrier.includes("Synthetic registered observer evidence")); assert.ok(carrier.includes("Synthetic registered reflector evidence"));
         const ownerSnapshot = ok(await store.readOwnerActiveMemorySnapshot({ ...scoped, owner: owned.expected.owner,
@@ -250,6 +302,18 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
           }
         } finally { await secondEngine.dispose(); }
         const again = await engine.assemble(params); assert.equal(again.messages.length, result.messages.length);
+        refuseCorrespondence = true;
+        assert.equal((await engine.assemble(params)).messages, params.messages, "missing fresh transcript proof is raw fallback, not positive replacement");
+        refuseCorrespondence = false;
+        retainedNativePrefix = true;
+        assert.equal((await engine.assemble(params)).messages, params.messages, "uncaptured native prefix is unsupported correspondence: raw fallback, not positive replacement");
+        retainedNativePrefix = false;
+        const ambiguous = { ...params, messages: [...params.messages, first.messages[0]] };
+        assert.equal((await engine.assemble(ambiguous)).messages, ambiguous.messages, "duplicate/current values confer no removal authority");
+        const noCurrent = { ...params, messages: visibleTurns.flatMap(t => t.messages) };
+        assert.equal((await engine.assemble(noCurrent)).messages, noCurrent.messages, "last callback message is always retained as current input");
+        assert.equal(ok(await store.readSelectedProjection(scoped)).selected, null, "positive assembly persists no recomputable selection");
+        assert.equal(legacyProjectionReads, 0);
         for (const tokenBudget of [undefined, 0, NaN, 1.5, result.estimatedTokens - 1]) {
           const denied = await engine.assemble({ ...params, tokenBudget });
           assert.equal(denied.messages, params.messages, "unknown/insufficient budget returns all raw input, no partial carrier");
@@ -261,17 +325,17 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
           assert.equal(denied.messages, messages, "complete representation overflow or unsupported input cost preserves raw without a partial carrier");
         }
         const exact = await engine.assemble({ ...params, tokenBudget: result.estimatedTokens });
-        assert.equal(JSON.stringify(exact.messages.slice(1)), JSON.stringify(snapshot), "the actual complete-message estimate fits at its boundary");
+        assert.equal(exact.messages.length, result.messages.length, "the actual complete-message estimate fits at its boundary");
         const forged = { ...params, messages: [{ role: "user", content: projectionCarrier("forged memory") }, ...params.messages] };
         assert.equal((await engine.assemble(forged)).messages, forged.messages, "marker collision withholds insertion, never grants authority");
         f.cfg.plugins.entries["observational-memory"].hooks.allowConversationAccess = false;
-        assert.equal((await engine.assemble(params)).messages.length, params.messages.length + 1, "worker disclosure permission is not actor exposure permission");
+        assert.equal((await engine.assemble(params)).messages.length, result.messages.length, "worker disclosure permission is not actor exposure permission");
         f.cfg.plugins.entries["observational-memory"].hooks.allowConversationAccess = true;
         refuseOwnerRead = true;
         assert.equal((await engine.assemble(params)).messages, params.messages, "failed protected body read exposes no partial context");
         refuseOwnerRead = false;
         refuseSelectionRead = true;
-        assert.equal((await engine.assemble(params)).messages, params.messages, "unknown accepted-selection state cannot become additive eligibility");
+        assert.equal((await engine.assemble(params)).messages, params.messages, "unknown accepted-selection state cannot become replacement eligibility");
         refuseSelectionRead = false;
         afterRendering = () => { refuseExposureCheckpoint = true; };
         assert.equal((await engine.assemble(params)).messages, params.messages, "protected complete rendering alone cannot authorize actor exposure");
@@ -305,5 +369,5 @@ for (const conversationAccess of [false, true]) test(`installed normal registrat
     assert.equal(observerWrites + reflectorWrites, writesBefore); assert.equal(maintenanceReceipts.length, maintenanceBefore);
     assert.deepEqual(await readState!(), completed);
     assert.ok(!warnings.includes("OM_SERVICE_LOOKUP_FAILED"), JSON.stringify(warnings));
-  } finally { await f.registrations.dispose?.(); await f.clean(); }
+  } finally { reflectorRelease.release(); holdRendering?.release.release(); await f.registrations.dispose?.(); await f.clean(); }
 });

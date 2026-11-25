@@ -34,4 +34,4 @@ Synthetic tests in `packages/openclaw/src/host/session-owner-index.test.ts` use 
 
 Recovery tests also cover reopened synthetic Rust stores and later adapter invocations after abandoned begin, known failure, lost publication replies with committed or absent batches, and unreadable confirmation. They check stale-proposal fencing and single publication. Local validation uses locked offline Rust builds and a worktree-local test addon, not an installed host.
 
-This does not register a scheduler, tool, command or normal dispatch path. `OM_BACKFILL_NOT_READY` and normal dispatch remain unchanged. No live data, provider calls, host installation or semantic-quality qualification are included.
+This maintenance-publication slice did not register a scheduler, tool, command or normal dispatch path. Subsequent [public-entrypoint local qualification](local-public-entrypoint-qualification.md) enables explicit backfill opt-in through the existing registered composition. No live data, provider calls, host installation or semantic-quality qualification are included.

@@ -12,12 +12,15 @@ import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store";
 import type { CapturedOwnerMemoryIdentity } from "@efpiva/observational-memory/owner-memory-view";
 import type { prepareSessionOwnerContext } from "./session-owner-context.ts";
 import type { ProtectedProjectionMemory } from "./session-access.ts";
-import type { ProjectionState } from "@efpiva/observational-memory/runtime-store";
+import type { ProcessingCheckpoint, ProjectionState } from "@efpiva/observational-memory/runtime-store";
+import type { ProjectionCorrespondence } from "./projection-source.ts";
 import type { PreparedProjectionSource, ProjectionSourcePreparation } from "./projection-native-source.ts";
 
 export interface PreparedOwnerContext {
   readonly identity: CapturedOwnerMemoryIdentity;
-  /** Inert assembly only. No replacement selection or removal authority. */
+  /** Fresh source correspondence, bounded by the committed accepted checkpoint. */
+  readonly correspondence: ProjectionCorrespondence;
+  /** Inert assembly only. No persisted replacement selection. */
   expose<T>(consumer: (text: string) => T): Promise<T>;
 }
 
@@ -61,7 +64,7 @@ export function createProjectionScopeAccess(hooks: {
   noteFailure?: ProjectionFailureNote;
   /** Legacy manifests bind a source graph, never the common owner graph. */
   legacyReplacement?: boolean;
-  prepareOwnerContext?: () => ReturnType<typeof prepareSessionOwnerContext>;
+  prepareOwnerContext?: () => Promise<(NonNullable<Awaited<ReturnType<typeof prepareSessionOwnerContext>>> & { checkpoint: ProcessingCheckpoint }) | undefined>;
   scope: Readonly<RuntimeScope>;
   revision: string;
   live(): void;
@@ -76,14 +79,18 @@ export function createProjectionScopeAccess(hooks: {
   render(input: CapturedMemoryInput): Promise<CurrentMemoryRendering>;
   prepareProjectionMemory(): Promise<ProtectedProjectionMemory>;
   checkWindow(start: string): Promise<void>;
-  prepareSource<M>(memory: M, state: ProjectionState, saved: ProjectionSourceBinding | undefined, check: () => Promise<void>, selectedTurnCount?: number): Promise<ProjectionSourcePreparation<M>>;
+  prepareSource<M>(memory: M, state: Pick<ProjectionState, "checkpoint">, saved: ProjectionSourceBinding | undefined, check: () => Promise<void>, selectedTurnCount?: number): Promise<ProjectionSourcePreparation<M>>;
   expose<T>(manifest: InputManifest, digest: string, check: () => Promise<void>, consumer: () => T | Promise<T>): Promise<T>;
 }): ProjectionScopeAccess {
   const ownerContext = hooks.prepareOwnerContext ? {
     prepareOwnerContext: () => hooks.supervise(async (): Promise<PreparedOwnerContext | undefined> => {
       const prepared = await hooks.prepareOwnerContext!(); hooks.live();
-      if (!prepared) return undefined;
-      return Object.freeze({ identity: prepared.identity, expose: <T>(consumer: (text: string) => T) => hooks.supervise(async () => {
+      if (!prepared || prepared.checkpoint.current === prepared.checkpoint.start) return undefined;
+      const check = async () => { await hooks.checkWindow(prepared.checkpoint.start); await prepared.renew(); hooks.live(); };
+      const source = await hooks.prepareSource(prepared, { checkpoint: prepared.checkpoint }, undefined, check);
+      hooks.live();
+      if (source.status !== "prepared") return undefined;
+      return Object.freeze({ identity: prepared.identity, correspondence: source.bundle.correspondence, expose: <T>(consumer: (text: string) => T) => hooks.supervise(async () => {
         await prepared.renew(); hooks.live();
         const result = await hooks.expose(prepared.manifest, prepared.digest, prepared.renew, () => {
           hooks.live(); return consumer(prepared.text);

@@ -708,9 +708,16 @@ export async function createSessionAccess(activation: SessionActivation, options
         scope, revision: env.revision, live, supervise, capturedMemoryInput, prepareProjectionMemory, noteFailure: projectionNote,
         legacyReplacement: !options.config.backfill.enabled,
         ...(options.config.backfill.enabled && options.loadOwnerMemoryRendering ? {
-          prepareOwnerContext: () => prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
-            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
-            loadRendering: options.loadOwnerMemoryRendering! }),
+          async prepareOwnerContext() {
+            // Capture coverage before the owner cut. A later Observer may add
+            // memory, but cannot make this earlier source boundary overclaim it.
+            const covered = await checkpoint(scope);
+            const prepared = await prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
+              live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+              loadRendering: options.loadOwnerMemoryRendering! });
+            if (!prepared) return undefined;
+            return Object.freeze({ ...prepared, checkpoint: covered });
+          },
         } : {}),
         checkWindow: start => projectionGuard(projectionNote, "WINDOW", async () => {
           if ((await checkpoint(scope)).start !== start) return refuse();

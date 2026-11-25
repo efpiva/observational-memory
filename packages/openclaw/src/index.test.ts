@@ -349,22 +349,20 @@ test("live-only default and explicit false reach normal native initialization wi
   } finally { await f.clean(); }
 });
 
-test("backfill opt-in refuses before any profile/host/native/registration effects or drive override", () => {
-  const effects: string[] = [];
-  const api = new Proxy({ id: "observational-memory", pluginConfig: {
-    enabled: true, worker: { agentId: "om-worker", sourceAgentIds: ["main"] }, backfill: { enabled: true },
-  } }, { get(target, key) {
-    if (key === "id" || key === "pluginConfig") return target[key];
-    effects.push(String(key)); throw Error("unexpected host access");
-  } });
-  const dependencies = new Proxy({ createDrive() { assert.fail("drive override bypassed backfill readiness"); } }, {
-    get(_target, key) { effects.push(`dependency:${String(key)}`); throw Error("unexpected dependency access"); },
-  });
-  for (const register of [() => definition.register(api), () => registerCapturePlugin(api),
-    () => registerCapturePlugin(api, dependencies)]) {
-    assert.throws(register, /^Error: OM_BACKFILL_NOT_READY$/);
-    assert.deepEqual(effects, []);
-  }
+test("backfill opt-in still refuses unsupported profiles before native loading or registration", async () => {
+  const f = await captureFixture({ enabled: true });
+  try {
+    f.api.runtime.version = "unsupported";
+    for (const register of [() => definition.register(f.api), () => registerCapturePlugin(f.api),
+      () => registerCapturePlugin(f.api, { environment: target,
+        loadBinding() { assert.fail("native loading before profile selection"); },
+        createDrive() { assert.fail("drive override before profile selection"); },
+      })]) {
+      assert.throws(register, /^Error: OM_UNSUPPORTED_TARGET$/);
+      assert.deepEqual(f.registrations, {}); assert.deepEqual(f.lookups, []);
+    }
+    assert.deepEqual(await readdir(f.stateRoot), []);
+  } finally { await f.clean(); }
 });
 
 test("disabled nested backfill opt-in is inert while invalid config still refuses before host effects", () => {

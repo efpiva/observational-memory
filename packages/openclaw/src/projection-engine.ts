@@ -8,7 +8,7 @@ import type { SessionAccess, SessionAccessOptions, SessionActivation, ProtectedP
 import type { PreparedOwnerContext, ProjectionScopeAccess, SelectedProjectionPreparation, PreparedSelectedProjection } from "./host/projection-access.ts";
 import type { PreparedProjectionSource, ProjectionSdk } from "./host/projection-native-source.ts";
 import { ProjectionJsonBudget, mapProjectionAssembly } from "./host/projection-source.ts";
-import { additiveProjectionMessageSnapshot, assertProjectionContinuation, projectionAssemblyEstimate, projectionCarrier, projectionContent, projectionMessageSnapshot, recentProjectionTurnCount } from "./host/projection-content.ts";
+import { assertProjectionContinuation, projectionAssemblyEstimate, projectionCarrier, projectionContent, projectionMessageSnapshot, recentProjectionTurnCount } from "./host/projection-content.ts";
 import { createSourceEnvironment } from "./host/source-environment.ts";
 
 export interface MemoryPromptContext { readonly availableTools: unknown; readonly citationsMode: unknown; readonly agentSessionKey: string }
@@ -142,8 +142,8 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
       async function compact(access: SessionAccess): Promise<boolean> {
         // This selection format commits the legacy source graph. The common
         // Observer's accepted receipts do not make that graph a replacement for
-        // its raw input. Until an owner-cut selection is available, delegate
-        // compaction and keep common context strictly additive on assembly.
+        // its raw input. Common assembly recomputes owner context and fresh
+        // correspondence; compaction still delegates without saving a selection.
         if (options.config.backfill.enabled) return false;
         phase = "CATALOG";
         const scopes = await access.discoverScopes(); current();
@@ -238,15 +238,21 @@ export function createProjectionEngineManager(options: SessionAccessOptions & {
             const prepared = await scope.prepareOwnerContext(); current();
             if (!prepared) continue;
             // Multiple source generations may attach the same common owner. A
-            // different owner/window/cut is ambiguous, not a second carrier.
-            if (owner && !same(owner.identity, prepared.identity)) return unavailable();
+            // different owner/window/cut or source proof is ambiguous, not a
+            // second carrier or permission to borrow another scope's coverage.
+            if (owner && (!same(owner.identity, prepared.identity) || !same(owner.correspondence, prepared.correspondence))) return unavailable();
             owner ??= prepared;
           }
           if (!owner) return undefined;
+          const mapped = mapProjectionAssembly({ correspondence: owner.correspondence, assembly: frozen });
+          // No proof, no removal. The last callback message is always retained
+          // as current input, even if its value also occurs in captured history.
+          if (mapped.status !== "ok" || mapped.value.selectedIndices.includes(frozen.length - 1)) return undefined;
+          assertProjectionContinuation(frozen, mapped.value.selectedIndices);
           phase = "EXPOSURE";
           const result = await owner.expose(text => {
             current();
-            const messages = additiveProjectionMessageSnapshot(frozen!, text);
+            const messages = projectionMessageSnapshot(frozen!, mapped.value.selectedIndices, text);
             if (projectionAssemblyEstimate(messages, addition) > (tokenBudget as number)) return unavailable();
             return { messages };
           });

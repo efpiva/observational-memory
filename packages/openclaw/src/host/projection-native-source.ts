@@ -31,7 +31,7 @@ const unavailable = (): never => { throw new Error("OM_PROJECTION_UNAVAILABLE");
 /** Data recipe only. The caller privately owns every effect and current-authority check. */
 export async function prepareNativeProjectionSource<M>(hooks: {
   readonly noteFailure?: ProjectionFailureNote;
-  readonly memory: M; readonly scope: Readonly<RuntimeScope>; readonly state: ProjectionState;
+  readonly memory: M; readonly scope: Readonly<RuntimeScope>; readonly state: Pick<ProjectionState, "checkpoint">;
   readonly saved?: ProjectionSourceBinding;
   readonly selectedTurnCount?: number;
   check(): Promise<void>;

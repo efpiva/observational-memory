@@ -57,9 +57,9 @@ export interface RegistrationDependencies {
     telemetry: ReturnType<typeof createTelemetry>;
   }>) => ServiceOptions["drive"];
 }
-/** Internal enabled-registration body shared with local synthetic-host qualification.
- * The public index owns configuration admission and keeps installed opt-in closed.
- * This is the same service/capture/worker composition, not an alternate drive. */
+/** Enabled registration composed by the public index after configuration admission.
+ * Profile selection precedes native loading; service/capture/worker ownership is
+ * identical for opt-in and default live-only operation. */
 export function registerEnabledCapturePlugin(apiValue: unknown, config: OmConfig, dependencies: RegistrationDependencies = {}): void {
   const api = apiValue as Facade;
   if (!api || api.id !== PLUGIN_ID || !config.enabled || !config.worker) return refuse();
