@@ -78,6 +78,11 @@ protected_debug!(
     OwnerRecordPage
 );
 
+mod active;
+pub use active::*;
+pub(in crate::store) use active::{bind_position, inherit_positions};
+pub(crate) use active::{owner_snapshot_digest, validate_position as validate_owner_position};
+
 fn namespace(locator: &str) -> String {
     format!("owner:{locator}")
 }
@@ -567,7 +572,7 @@ fn load_header(
     encoded_size(&header, MAX_OWNER_HEADER_BYTES)?;
     Ok(Some(header))
 }
-fn matches_lineage(record: &MemoryRecord, edges: &[OwnerRecordEdge]) -> bool {
+pub(crate) fn matches_owner_lineage(record: &MemoryRecord, edges: &[OwnerRecordEdge]) -> bool {
     match &record.derivation {
         Derivation::Observation { sources } => sources.len() == edges.len() && sources.iter().zip(edges).all(|(s,e)| matches!(e, OwnerRecordEdge::Terminal { reference } if reference.source == *s)),
         other => memory_parents(other).is_some_and(|(ids,kind)| ids.len() == edges.len() && ids.iter().zip(edges).all(|(id,e)| matches!(e, OwnerRecordEdge::Memory { id: actual, record_kind, .. } if actual == id && *record_kind == kind))),
@@ -648,7 +653,7 @@ impl MemoryStore {
                 || record.metadata.admitted_classification != header.admitted_classification
                 || record.text.len() > MAX_APPEND_TEXT_BYTES
                 || encode(&record)? != payload
-                || !matches_lineage(&record, &header.lineage)
+                || !matches_owner_lineage(&record, &header.lineage)
             {
                 return Err(StoreError::InvalidStoredData);
             }

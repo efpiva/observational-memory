@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 mod history;
 pub use history::*;
 mod inspection;
@@ -1216,9 +1216,19 @@ CREATE TABLE record_positions (
     processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
     bounds TEXT NOT NULL,
     origin TEXT NOT NULL CHECK(origin IN ('observer','reflector','maintenance')),
+    owner_locator TEXT,
+    owner_integrity TEXT,
+    CHECK((owner_locator IS NULL AND owner_integrity IS NULL) OR (owner_locator IS NOT NULL AND typeof(owner_integrity)='text' AND length(owner_integrity)=64)),
     PRIMARY KEY(scope,id),
-    FOREIGN KEY(scope,id) REFERENCES records(scope,id) ON DELETE CASCADE
+    FOREIGN KEY(scope,id) REFERENCES records(scope,id) ON DELETE CASCADE,
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,processing_start) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER position_namespace_kind BEFORE INSERT ON record_positions
+WHEN NOT EXISTS(SELECT 1 FROM records WHERE scope=NEW.scope AND id=NEW.id AND owner_locator IS NEW.owner_locator AND (NEW.owner_locator IS NULL OR birth_window=NEW.processing_start))
+BEGIN SELECT RAISE(ABORT,'position namespace mismatch'); END;
+CREATE TRIGGER owner_position_immutable BEFORE UPDATE ON record_positions WHEN OLD.owner_locator IS NOT NULL OR NEW.owner_locator IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'immutable owner position'); END;
 CREATE TABLE stage_progress (
     scope TEXT NOT NULL REFERENCES scopes(identity) ON DELETE CASCADE,
     processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
@@ -1238,19 +1248,37 @@ CREATE TABLE maintenance_attempts (
     trigger_digest TEXT NOT NULL, descriptor TEXT NOT NULL,
     outcome TEXT NOT NULL CHECK(outcome IN ('started','failed','no_progress','completed')),
     batch_id TEXT,
+    owner_locator TEXT,
     PRIMARY KEY(scope,processing_start,kind,attempt_id),
     UNIQUE(scope,processing_start,kind,attempt_revision),
     UNIQUE(scope,processing_start,kind,trigger_digest),
-    FOREIGN KEY(scope) REFERENCES scopes(identity)
+    FOREIGN KEY(scope) REFERENCES record_namespaces(identity),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,processing_start) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER maintenance_attempt_namespace BEFORE INSERT ON maintenance_attempts
+WHEN NOT EXISTS(SELECT 1 FROM record_namespaces WHERE identity=NEW.scope AND owner_locator IS NEW.owner_locator)
+ OR (NEW.owner_locator IS NULL AND (SELECT count(*) FROM stage_progress WHERE scope=NEW.scope AND processing_start=NEW.processing_start)!=2)
+BEGIN SELECT RAISE(ABORT,'attempt namespace window mismatch'); END;
+CREATE TRIGGER maintenance_attempt_binding BEFORE UPDATE OF scope,processing_start,owner_locator ON maintenance_attempts
+BEGIN SELECT RAISE(ABORT,'immutable attempt binding'); END;
 CREATE TABLE maintenance_batches (
     scope TEXT NOT NULL, processing_start INTEGER NOT NULL, batch_id TEXT NOT NULL,
     committed_revision INTEGER NOT NULL CHECK(committed_revision>0),
     digest TEXT NOT NULL, result TEXT NOT NULL,
+    owner_locator TEXT,
     PRIMARY KEY(scope,processing_start,batch_id),
     UNIQUE(scope,committed_revision),
-    FOREIGN KEY(scope) REFERENCES scopes(identity)
+    FOREIGN KEY(scope) REFERENCES record_namespaces(identity),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,processing_start) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER maintenance_batch_namespace BEFORE INSERT ON maintenance_batches
+WHEN NOT EXISTS(SELECT 1 FROM record_namespaces WHERE identity=NEW.scope AND owner_locator IS NEW.owner_locator)
+ OR (NEW.owner_locator IS NULL AND (SELECT count(*) FROM stage_progress WHERE scope=NEW.scope AND processing_start=NEW.processing_start)!=2)
+BEGIN SELECT RAISE(ABORT,'batch namespace window mismatch'); END;
+CREATE TRIGGER maintenance_batch_binding BEFORE UPDATE OF scope,processing_start,owner_locator ON maintenance_batches
+BEGIN SELECT RAISE(ABORT,'immutable batch binding'); END;
 CREATE TABLE membership_events (
     scope TEXT NOT NULL, processing_start INTEGER NOT NULL, record_id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision>0), ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<64),

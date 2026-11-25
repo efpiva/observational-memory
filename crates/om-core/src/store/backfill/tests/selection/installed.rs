@@ -2,6 +2,7 @@ use super::*;
 use crate::{source_json::PathPart, source_prepare::SourceFields};
 mod reflector;
 mod accepted;
+mod active_view;
 
 fn install(f: &mut Fixture) {
     f.bind().unwrap();
@@ -670,6 +671,7 @@ fn failed_checkpoint_rolls_back_graph_positions_dispositions_and_fragment_instal
             "records",
             "sources",
             "terminal_bindings",
+            "record_positions",
             "historical_owner_outputs",
             "historical_dispositions",
             "historical_fragment_plans",

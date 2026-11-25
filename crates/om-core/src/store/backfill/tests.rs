@@ -403,7 +403,7 @@ fn whole_owner_metadata_guards_do_not_query_historical_bodies_or_other_sessions(
         "UPDATE stage_progress SET revision=1,last_batch_id='empty',last_batch_digest='digest',last_result='{}' WHERE scope IN (SELECT identity FROM scopes WHERE json_extract(identity,'$.native_generation')='old')",
         "UPDATE memory_owners SET graph_revision=1",
         // An ordinary clean-empty maintenance result is still a prior result.
-        "INSERT INTO maintenance_batches SELECT identity,0,'empty-maintenance',1,'digest','unreadable' FROM scopes WHERE json_extract(identity,'$.native_generation')='old'",
+        "INSERT INTO maintenance_batches(scope,processing_start,batch_id,committed_revision,digest,result) SELECT identity,0,'empty-maintenance',1,'digest','unreadable' FROM scopes WHERE json_extract(identity,'$.native_generation')='old'",
         // Result presence itself is sufficient, without trusting a body decoder.
         "INSERT INTO records(scope,id,kind,payload,admitted_classification,payload_digest,created_revision,append_ordinal) SELECT identity,'old',0,'unreadable','null','x',1,0 FROM scopes WHERE json_extract(identity,'$.native_generation')='old'",
         // Metadata-only evidence for old isolated historical examination.

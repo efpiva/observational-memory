@@ -135,8 +135,64 @@ pub(super) fn publish(
     if records.len() != spans.len() {
         return Err(StoreError::InvalidStoredData);
     }
+    let graph = format!("owner:{locator}");
+    let mut work = exact_read::Work::with_limit(&graph, MAX_EXACT_READ_WORK_BYTES)?;
     for (ordinal, (record, span)) in records.iter().zip(spans).enumerate() {
         if tx.execute("INSERT INTO historical_owner_outputs(scope,import_id,observer_revision,append_ordinal,owner_locator,window,graph_scope,id,graph_revision,graph_ordinal,start_ordinal,end_ordinal,fragment_index,encoded_bytes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?4,?10,?11,?12,?13)",params![key,d.import_id,revision as i64,ordinal as i64,locator,binding.boundary.window.get() as i64,format!("owner:{locator}"),record.id,graph_revision as i64,span.start_ordinal as i64,span.end_ordinal as i64,fragment_index.map(|i|i as i64),encode(record)?.len() as i64])?!=1 { return Err(StoreError::InvalidStoredData); }
+        let h = result_graph::load_owner_header(
+            tx,
+            &graph,
+            &binding.boundary.owner,
+            &record.id,
+            graph_revision,
+            &mut work,
+        )?
+        .ok_or(StoreError::InvalidStoredData)?;
+        let positions = lineage[ordinal]
+            .iter()
+            .map(|r| {
+                let (item, fragment) = match &r.origin {
+                    TerminalSourceOrigin::HistoricalEvent { ordinal, .. } => (*ordinal, None),
+                    TerminalSourceOrigin::HistoricalFragment {
+                        ordinal,
+                        fragment_index,
+                        ..
+                    } => (*ordinal, Some(*fragment_index)),
+                    _ => return Err(StoreError::InvalidStoredData),
+                };
+                Ok(OwnerSourcePosition {
+                    window: binding.boundary.window,
+                    segment: OwnerSourceSegment::History,
+                    item,
+                    message: 0,
+                    fragment,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bounds = OwnerSourceBounds {
+            start: *positions
+                .iter()
+                .min()
+                .ok_or(StoreError::InvalidStoredData)?,
+            end: *positions
+                .iter()
+                .max()
+                .ok_or(StoreError::InvalidStoredData)?,
+        };
+        if bounds.start.item != span.start_ordinal
+            || bounds.end.item != span.end_ordinal
+            || bounds.start.fragment != fragment_index
+            || bounds.end.fragment != fragment_index
+        {
+            return Err(StoreError::InvalidStoredData);
+        }
+        result_graph::bind_position(
+            tx,
+            &graph,
+            h,
+            bounds,
+            crate::membership::CreationOrigin::Observer,
+        )?;
     }
     Ok(())
 }

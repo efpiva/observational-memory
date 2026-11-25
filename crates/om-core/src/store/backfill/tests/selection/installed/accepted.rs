@@ -216,7 +216,7 @@ fn first_accepted_reopens_in_one_graph_then_same_reflector_without_history_reexa
     );
     assert_eq!(count(&s.connection, "accepted_owner_outputs"), 1);
     assert_eq!(count(&s.connection, "historical_records"), 0);
-    assert_eq!(count(&s.connection, "record_positions"), 0);
+    assert_eq!(count(&s.connection, "record_positions"), 2);
     let payloads: i64 = s
         .connection
         .query_row(

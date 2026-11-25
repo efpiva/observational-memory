@@ -137,10 +137,10 @@ pub struct MaintenanceProposal {
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MaintenanceBatch {
+pub struct MaintenanceBatch<A = MaintenanceAttempt> {
     pub batch_id: String,
     pub digest: String,
-    pub attempt: MaintenanceAttempt,
+    pub attempt: A,
     pub before_version: u64,
     pub after_version: u64,
     pub committed_revision: u64,

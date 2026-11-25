@@ -511,6 +511,13 @@ impl MemoryStore {
             records,
             &vec![vec![]; records.len()],
         )?;
+        result_graph::inherit_positions(
+            &tx,
+            &graph,
+            &input.binding.owner,
+            graph_revision,
+            records,
+        )?;
         let revision = progress::next_revision(p.revision)?;
         for h in &input.headers {
             if tx.execute("INSERT INTO owner_reflector_examinations(locator,window,graph_scope,id,created_revision,append_ordinal,first_reflector_revision) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![locator,input.binding.active_window.get() as i64,graph,h.id,h.created_revision as i64,h.append_ordinal as i64,revision as i64])?!=1 {return Err(StoreError::InvalidStoredData);}

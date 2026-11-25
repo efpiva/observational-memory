@@ -164,7 +164,7 @@ fn journey(history: bool) {
         )
         .unwrap();
     assert_eq!(count_payloads, 2);
-    assert_eq!(count(&s.connection, "record_positions"), 0);
+    assert_eq!(count(&s.connection, "record_positions"), 2 + i64::from(history));
     assert_eq!(
         s.connection
             .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
@@ -318,6 +318,7 @@ fn ordered_receipt_failure_rolls_back_graph_sources_and_checkpoint() {
         "CREATE TRIGGER fail BEFORE INSERT ON accepted_receipts BEGIN SELECT RAISE(ABORT,'test'); END",
         "CREATE TRIGGER fail BEFORE INSERT ON accepted_receipts BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fail BEFORE INSERT ON accepted_owner_outputs BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fail BEFORE INSERT ON record_positions BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fail BEFORE UPDATE OF processed_through ON scopes BEGIN SELECT RAISE(IGNORE); END",
     ] {
         let (d, mut s, expected) = fresh();
@@ -326,7 +327,7 @@ fn ordered_receipt_failure_rolls_back_graph_sources_and_checkpoint() {
         let before = std::fs::read(path(&d)).unwrap();
         assert!(s.commit_installed_observer(&expected, "A", &ap, &[observed(&ap, "A-output")]).is_err(), "{trigger}");
         assert_eq!(std::fs::read(path(&d)).unwrap(), before);
-        for table in ["records", "source_bindings", "accepted_owner_outputs", "accepted_receipts"] {
+        for table in ["records", "record_positions", "source_bindings", "accepted_owner_outputs", "accepted_receipts"] {
             assert_eq!(count(&s.connection, table), 0);
         }
         assert_eq!(s.read_checkpoint().unwrap().current, 0);

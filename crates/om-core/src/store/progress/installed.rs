@@ -5,7 +5,7 @@ mod order;
 mod receipts;
 /// Development bound on the complete captured domain, not just unread work.
 /// Overflow is an explicit hold until a separately reviewed indexed strategy.
-pub(super) const MAX_ORDERED_DELIVERIES: usize = 256;
+pub(in crate::store) const MAX_ORDERED_DELIVERIES: usize = 256;
 pub(in crate::store) use activation::{bind_history, bind_live, LiveRequest};
 pub(in crate::store) use activation::{destination, route, Activation, Route};
 pub(super) use receipts::{
@@ -152,8 +152,46 @@ pub(super) fn publish(
         &lineage,
         verified,
     )?;
+    let mut work = exact_read::Work::with_limit(&graph, MAX_EXACT_READ_WORK_BYTES)?;
     for (ordinal, (record, bounds)) in records.iter().zip(positions).enumerate() {
         tx.execute("INSERT INTO accepted_owner_outputs(scope,processing_start,observer_revision,source_revision,captured_revision,append_ordinal,owner_locator,window,graph_scope,id,graph_revision,bounds,encoded_bytes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![key,p.processing_start as i64,next_revision(p.revision)? as i64,source_revision as i64,verified.0.captured_revision as i64,ordinal as i64,locator,b.window.get() as i64,graph,record.id,graph_revision as i64,encode(bounds)?,encode(record)?.len() as i64])?;
+        let h = result_graph::load_owner_header(
+            tx,
+            &graph,
+            &b.owner,
+            &record.id,
+            graph_revision,
+            &mut work,
+        )?
+        .ok_or(StoreError::InvalidStoredData)?;
+        let position = |pos: SourcePosition| -> Result<OwnerSourcePosition> {
+            // Ordered examination, not the capture-arrival revision. The exact
+            // receipt is saved and independently validated in this transaction.
+            if pos.segment != 1
+                || pos.item != next_revision(p.revision)?
+                || pos.fragment != 0
+                || pos.message >= MAX_CAPTURE_MESSAGES as u64
+            {
+                return Err(StoreError::InvalidStoredData);
+            }
+            Ok(OwnerSourcePosition {
+                window: b.window,
+                segment: OwnerSourceSegment::Accepted,
+                item: pos.item,
+                message: pos.message,
+                fragment: None,
+            })
+        };
+        result_graph::bind_position(
+            tx,
+            &graph,
+            h,
+            OwnerSourceBounds {
+                start: position(bounds.start)?,
+                end: position(bounds.end)?,
+            },
+            crate::membership::CreationOrigin::Observer,
+        )?;
     }
     Ok(())
 }

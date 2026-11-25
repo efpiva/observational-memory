@@ -1045,6 +1045,15 @@ fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
     c.execute("DELETE FROM backfill_boundaries WHERE locator=?1", [key])?;
     // Common graph dependencies must go before any terminal source association.
     let graph_key = format!("owner:{key}");
+    for table in [
+        "membership_events",
+        "maintenance_examination",
+        "maintenance_batches",
+        "maintenance_attempts",
+        "record_positions",
+    ] {
+        c.execute(&format!("DELETE FROM {table} WHERE scope=?1"), [&graph_key])?;
+    }
     c.execute("DELETE FROM edges WHERE scope=?1", [&graph_key])?;
     c.execute("DELETE FROM records WHERE scope=?1", [&graph_key])?;
     for table in [

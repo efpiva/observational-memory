@@ -134,22 +134,63 @@ fn membership(
     r: PositionedRecord,
     w: &mut Work,
 ) -> Result<RecordMembership> {
-    if r.header.created_revision > cut || r.birth_window > window {
-        return Ok(RecordMembership {
-            record: r,
-            state: MembershipState::NotYetInWindow,
-            event: None,
-        });
+    let (state, event) = membership_at(
+        c,
+        key,
+        window,
+        cut,
+        &r.header.id,
+        r.header.kind,
+        r.header.created_revision,
+        r.birth_window,
+        w,
+        |c, key, window, id, w| {
+            let b = read_batch(c, key, window, id, w)?.ok_or(StoreError::InvalidStoredData)?;
+            Ok(BatchBinding {
+                committed_revision: b.committed_revision,
+                kind: b.attempt.kind,
+                changes: b.changes,
+            })
+        },
+    )?;
+    Ok(RecordMembership {
+        record: r,
+        state,
+        event,
+    })
+}
+pub(super) struct BatchBinding {
+    pub committed_revision: u64,
+    pub kind: RecordKind,
+    pub changes: Vec<MembershipChange>,
+}
+/// One latest-event-at-cut reducer for scope and owner namespaces. The caller
+/// supplies a typed, namespace-bound batch decoder, never fabricated scope data.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn membership_at(
+    c: &Connection,
+    key: &str,
+    window: u64,
+    cut: u64,
+    id: &str,
+    kind: RecordKind,
+    created: u64,
+    birth: u64,
+    w: &mut Work,
+    read: impl FnOnce(&Connection, &str, u64, &str, &mut Work) -> Result<BatchBinding>,
+) -> Result<(MembershipState, Option<MembershipEvent>)> {
+    if created > cut || birth > window {
+        return Ok((MembershipState::NotYetInWindow, None));
     }
     let mut statement=c.prepare("SELECT CASE WHEN typeof(revision)='integer' THEN revision END,CASE WHEN typeof(ordinal)='integer' THEN ordinal END,typeof(batch_id),length(CAST(batch_id AS BLOB)),CASE WHEN typeof(batch_id)='text' AND length(CAST(batch_id AS BLOB))<=1024 THEN batch_id END,typeof(action),length(CAST(action AS BLOB)),CASE WHEN typeof(action)='text' AND length(CAST(action AS BLOB))<=1048576 THEN action END FROM membership_events WHERE scope=?1 AND processing_start=?2 AND record_id=?3 AND revision<=?4 ORDER BY revision DESC,ordinal DESC LIMIT 1")?;
-    let mut rows = statement.query(params![key, window as i64, r.header.id, cut as i64])?;
+    let mut rows = statement.query(params![key, window as i64, id, cut as i64])?;
     let event = if let Some(row) = rows.next()? {
         let revision: i64 = row.get(0)?;
         let ordinal: i64 = row.get(1)?;
         let batch_id = guarded_text(row, 2, MAX_ID_BYTES)?.to_owned();
         let action: MembershipAction = json_cell(row, 5, MAX_ACTION_BYTES, w)?;
         validate_action(&action).map_err(|_| StoreError::InvalidStoredData)?;
-        if revision <= r.header.created_revision as i64
+        if revision <= created as i64
             || ordinal < 0
             || ordinal >= MAX_MEMBERSHIP_CHANGES as i64
             || !valid_id(&batch_id)
@@ -157,13 +198,12 @@ fn membership(
             return Err(StoreError::InvalidStoredData);
         }
         // Metadata binding to the immutable batch, without record/source bodies.
-        let batch =
-            read_batch(c, key, window, &batch_id, w)?.ok_or(StoreError::InvalidStoredData)?;
+        let batch = read(c, key, window, &batch_id, w)?;
         if batch.committed_revision != revision as u64
-            || batch.attempt.kind != r.header.kind
+            || batch.kind != kind
             || batch.changes.get(ordinal as usize)
                 != Some(&MembershipChange {
-                    record_id: r.header.id.clone(),
+                    record_id: id.to_owned(),
                     action: action.clone(),
                 })
         {
@@ -181,14 +221,10 @@ fn membership(
     let state = match event.as_ref().map(|e| &e.action) {
         Some(MembershipAction::Remove { .. }) => MembershipState::Removed,
         Some(MembershipAction::Restore { .. }) => MembershipState::Active,
-        None if r.birth_window == window => MembershipState::Active,
+        None if birth == window => MembershipState::Active,
         None => MembershipState::ArchivedByReset,
     };
-    Ok(RecordMembership {
-        record: r,
-        state,
-        event,
-    })
+    Ok((state, event))
 }
 // Finite candidate scan includes archived/removed metadata. Exhaustion refuses,
 // including the lookahead, rather than silently returning an active prefix.
@@ -199,10 +235,31 @@ fn candidates(
     _cut: u64,
     w: &mut Work,
 ) -> Result<Vec<String>> {
-    let mut statement=c.prepare("SELECT typeof(r.id),length(CAST(r.id AS BLOB)),CASE WHEN typeof(r.id)='text' AND length(CAST(r.id AS BLOB))<=1024 THEN r.id END FROM records r JOIN record_positions p ON p.scope=r.scope AND p.id=r.id WHERE r.scope=?1 AND (p.processing_start<=?2 OR typeof(p.processing_start)!='integer' OR p.processing_start>=r.created_revision) ORDER BY r.created_revision,r.append_ordinal LIMIT ?3")?;
+    // Legacy raw appends deliberately have no stage membership. Preserve that
+    // contract; unlike owners, scope inventory includes non-stage records.
+    scan_candidates(c,key,window,w,"SELECT typeof(r.id),length(CAST(r.id AS BLOB)),CASE WHEN typeof(r.id)='text' AND length(CAST(r.id AS BLOB))<=1024 THEN r.id END FROM records r JOIN record_positions p ON p.scope=r.scope AND p.id=r.id WHERE r.scope=?1 AND (p.processing_start<=?2 OR typeof(p.processing_start)!='integer' OR p.processing_start>=r.created_revision) ORDER BY r.created_revision,r.append_ordinal LIMIT ?3")
+}
+pub(super) fn owner_candidates(
+    c: &Connection,
+    key: &str,
+    cut: u64,
+    w: &mut Work,
+) -> Result<Vec<String>> {
+    // Owner records are the complete inventory. A missing position must refuse,
+    // not disappear through an inner join, including archived/removed records.
+    scan_candidates(c,key,cut,w,"SELECT typeof(id),length(CAST(id AS BLOB)),CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=1024 THEN id END FROM records WHERE scope=?1 AND created_revision<=?2 ORDER BY created_revision,append_ordinal LIMIT ?3")
+}
+fn scan_candidates(
+    c: &Connection,
+    key: &str,
+    bound: u64,
+    w: &mut Work,
+    sql: &str,
+) -> Result<Vec<String>> {
+    let mut statement = c.prepare(sql)?;
     let mut rows = statement.query(params![
         key,
-        window as i64,
+        bound as i64,
         (MAX_MEMBERSHIP_NODES + 1) as i64
     ])?;
     let mut ids = Vec::new();
@@ -216,7 +273,7 @@ fn candidates(
     }
     Ok(ids)
 }
-fn view_version(c: &Connection, key: &str, window: u64, cut: u64) -> Result<u64> {
+pub(super) fn view_version(c: &Connection, key: &str, window: u64, cut: u64) -> Result<u64> {
     let v:i64=c.query_row("SELECT max(coalesce((SELECT max(r.created_revision) FROM records r JOIN record_positions p ON p.scope=r.scope AND p.id=r.id WHERE r.scope=?1 AND p.processing_start=?2 AND r.created_revision<=?3),0),coalesce((SELECT max(revision) FROM membership_events WHERE scope=?1 AND processing_start=?2 AND revision<=?3),0))",params![key,window as i64,cut as i64],|r|r.get(0))?;
     if v < 0 || v as u64 > cut {
         return Err(StoreError::InvalidStoredData);
@@ -645,25 +702,51 @@ fn read_batch(
     id: &str,
     w: &mut Work,
 ) -> Result<Option<MaintenanceBatch>> {
+    read_batch_in(
+        c,
+        key,
+        window,
+        id,
+        admission_revision(c, key)?,
+        w,
+        |a: &MaintenanceAttempt| {
+            validate_attempt(a, &a.scope).map_err(|_| StoreError::InvalidStoredData)?;
+            if a.processing_start != window || scope_key(&a.scope)? != key {
+                return Err(StoreError::InvalidStoredData);
+            }
+            Ok((a.view_version, a.cut))
+        },
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn read_batch_in<A: Serialize + DeserializeOwned>(
+    c: &Connection,
+    key: &str,
+    window: u64,
+    id: &str,
+    current: u64,
+    w: &mut Work,
+    validate: impl FnOnce(&A) -> Result<(u64, u64)>,
+) -> Result<Option<MaintenanceBatch<A>>> {
     let mut statement=c.prepare("SELECT typeof(result),length(CAST(result AS BLOB)),CASE WHEN typeof(result)='text' AND length(CAST(result AS BLOB))<=8388608 THEN result END,CASE WHEN typeof(committed_revision)='integer' THEN committed_revision END,CASE WHEN typeof(digest)='text' AND length(CAST(digest AS BLOB))=64 THEN digest END FROM maintenance_batches WHERE scope=?1 AND processing_start=?2 AND batch_id=?3")?;
     let mut rows = statement.query(params![key, window as i64, id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let b: MaintenanceBatch = json_cell(row, 0, MAX_MEMBERSHIP_BYTES, w)?;
+    let b: MaintenanceBatch<A> = json_cell(row, 0, MAX_MEMBERSHIP_BYTES, w)?;
+    let (version, cut) = validate(&b.attempt)?;
     let revision: i64 = row.get(3)?;
     let hash: String = row.get(4)?;
     if b.batch_id != id
-        || b.attempt.processing_start != window
-        || scope_key(&b.attempt.scope)? != key
         || revision <= 0
         || revision as u64 != b.committed_revision
-        || b.committed_revision > admission_revision(c, key)?
+        || b.committed_revision > current
+        || b.committed_revision <= cut
         || b.digest != hash
         || !valid_hash(&hash)
         || b.added_ids.len() > MAX_APPEND_RECORDS
         || b.changes.len() > MAX_MEMBERSHIP_CHANGES
-        || b.before_version != b.attempt.view_version
+        || b.before_version != version
         || b.after_version > b.committed_revision
         || !matches!(
             b.outcome,
@@ -672,7 +755,6 @@ fn read_batch(
     {
         return Err(StoreError::InvalidStoredData);
     }
-    validate_attempt(&b.attempt, &b.attempt.scope).map_err(|_| StoreError::InvalidStoredData)?;
     if b.added_ids.iter().any(|id| !valid_id(id))
         || b.added_ids.iter().collect::<HashSet<_>>().len() != b.added_ids.len()
         || b.changes
@@ -699,6 +781,55 @@ fn read_batch(
         return Err(StoreError::InvalidStoredData);
     }
     Ok(Some(b))
+}
+
+/// Same batch envelope, distinct owner descriptor. No legacy scope coercion.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_owner_batch(
+    c: &Connection,
+    key: &str,
+    owner: &MemoryOwnerIdentity,
+    window: u64,
+    id: &str,
+    current: u64,
+    w: &mut Work,
+) -> Result<BatchBinding> {
+    let validate = |a: &OwnerMaintenanceAttempt| {
+        a.owner
+            .validate()
+            .map_err(|_| StoreError::InvalidStoredData)?;
+        if a.owner != *owner
+            || a.window.get() != window
+            || !valid_id(&a.id)
+            || a.revision == 0
+            || a.revision > i64::MAX as u64
+            || a.cut > current
+            || a.view_version > a.cut
+            || !valid_hash(&a.trigger_digest)
+            || !valid_hash(&a.snapshot_digest)
+        {
+            return Err(StoreError::InvalidStoredData);
+        }
+        let valid: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM maintenance_batches b JOIN record_namespaces n ON n.identity=b.scope WHERE b.scope=?1 AND b.processing_start=?2 AND b.batch_id=?3 AND n.kind=1 AND n.owner_locator=b.owner_locator)", params![key,window as i64,id], |r|r.get(0))?;
+        if !valid {
+            return Err(StoreError::InvalidStoredData);
+        }
+        Ok((a.view_version, a.cut))
+    };
+    let b: OwnerMaintenanceBatch = read_batch_in(c, key, window, id, current, w, validate)?
+        .ok_or(StoreError::InvalidStoredData)?;
+    // Bind the terminal attempt and batch bidirectionally as well as action,
+    // ordinal, kind and graph revision. No source or result bodies are read.
+    let descriptor:String=c.query_row("SELECT CASE WHEN typeof(descriptor)='text' AND length(CAST(descriptor AS BLOB))<=32768 THEN descriptor END FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND attempt_id=?4 AND attempt_revision=?5 AND trigger_digest=?6 AND outcome=?7 AND batch_id=?8 AND owner_locator=(SELECT owner_locator FROM record_namespaces WHERE identity=?1)",params![key,window as i64,kind_code(b.attempt.kind),b.attempt.id,b.attempt.revision as i64,b.attempt.trigger_digest,match b.outcome {MaintenanceOutcome::Completed=>"completed",MaintenanceOutcome::NoProgress=>"no_progress",_=>return Err(StoreError::InvalidStoredData)},id],|r|r.get(0))?;
+    w.charge(descriptor.len() * 2)?;
+    if encode(&b.attempt)? != descriptor {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(BatchBinding {
+        committed_revision: b.committed_revision,
+        kind: b.attempt.kind,
+        changes: b.changes,
+    })
 }
 
 /// Immediate immutable parent metadata only. Every returned edge is committed,
