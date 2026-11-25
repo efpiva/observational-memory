@@ -68,7 +68,7 @@ async function fixture(live = false) {
 test("actual addon: first lazy capture-to-prefix association, interrupted partial, suffix growth and sealed restart without loads", async () => {
   const f = await fixture();
   try {
-    const info = loadNativeBinding(addon).getBindingInfo(); assert.equal(info.apiVersion, 35); assert.equal(info.storeSchemaVersion, 21); assert.equal(info.runtimeStoreWireVersion, 3);
+    const info = loadNativeBinding(addon).getBindingInfo(); assert.equal(info.apiVersion, 35); assert.equal(info.storeSchemaVersion, 22); assert.equal(info.runtimeStoreWireVersion, 3);
     assert.equal(ok(await f.store.readBackfillImport(f.owned)), null);
     const interrupted: RuntimeStore = { ...f.store, async appendHistoricalEntries(r) { const result = await f.store.appendHistoricalEntries(r); f.state.closed = true; return result; } };
     await assert.rejects(f.run(interrupted), /^Error: OM_HISTORY_INTAKE_STORAGE_UNAVAILABLE$/);

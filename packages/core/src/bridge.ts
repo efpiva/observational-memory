@@ -62,7 +62,7 @@ export interface BindingInfo {
   sourceWireVersion: 1;
   jsonWireVersion: 1;
   coreVersion: string;
-  storeSchemaVersion: 21;
+  storeSchemaVersion: 22;
   admissionWireVersion: 1;
   recordingWireVersion: 1;
 }
@@ -94,10 +94,10 @@ const require = createRequire(import.meta.url);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 function bindingInfo(value: unknown): BindingInfo {
   const info = plainData(value, ["apiVersion", "historicalFragmentWireVersion", "coreVersion", "storeSchemaVersion", "admissionWireVersion", "recordingWireVersion", "jsonWireVersion", "sourceWireVersion", "stageWireVersion", "runtimeStoreWireVersion", "workWireVersion", "memoryViewWireVersion"]);
-  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 35 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 3 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 21 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
+  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 35 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 3 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 22 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
     || typeof info.coreVersion !== "string" || info.coreVersion.length > 256
     || info.coreVersion.trim() !== info.coreVersion || !semver.test(info.coreVersion)) throw new Error("INCOMPATIBLE_BINDING");
-  return { apiVersion: 35, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+  return { apiVersion: 35, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 22, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 }
 
 /** Load only the explicit development addon. Never builds/downloads or falls back. */

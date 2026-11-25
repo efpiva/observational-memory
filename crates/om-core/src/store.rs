@@ -13,7 +13,7 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 mod history;
 pub use history::*;
 mod inspection;
@@ -1044,6 +1044,34 @@ CREATE TABLE admission_targets (
     UNIQUE(scope,advancement_id,recorded_revision)
 ) WITHOUT ROWID;
 CREATE INDEX captured_delivery_metadata ON admission_targets(scope,recorded_revision) WHERE capture_format IS NOT NULL;
+-- Transactional metadata index of retained captures, not another source cursor.
+-- Coordinates are fixed-width hexadecimal TEXT to preserve the entire u64 domain.
+CREATE TABLE delivery_order (
+    scope TEXT NOT NULL, owner_locator TEXT NOT NULL,
+    captured_revision INTEGER NOT NULL CHECK(captured_revision>0),
+    anchor TEXT NOT NULL CHECK(typeof(anchor)='text' AND length(CAST(anchor AS BLOB)) BETWEEN 1 AND 1024),
+    terminal TEXT NOT NULL CHECK(typeof(terminal)='text' AND length(CAST(terminal AS BLOB)) BETWEEN 1 AND 1024),
+    parent TEXT CHECK(parent IS NULL OR (typeof(parent)='text' AND length(CAST(parent AS BLOB)) BETWEEN 1 AND 1024)),
+    sequence_start TEXT CHECK(sequence_start IS NULL OR (typeof(sequence_start)='text' AND length(sequence_start)=16 AND sequence_start NOT GLOB '*[^0-9a-f]*')),
+    sequence_end TEXT CHECK(sequence_end IS NULL OR (typeof(sequence_end)='text' AND length(sequence_end)=16 AND sequence_end NOT GLOB '*[^0-9a-f]*')),
+    position_start TEXT CHECK(position_start IS NULL OR (typeof(position_start)='text' AND length(position_start)=16 AND position_start NOT GLOB '*[^0-9a-f]*')),
+    position_end TEXT CHECK(position_end IS NULL OR (typeof(position_end)='text' AND length(position_end)=16 AND position_end NOT GLOB '*[^0-9a-f]*')),
+    pending INTEGER NOT NULL CHECK(pending IN (0,1)),
+    conflict INTEGER NOT NULL CHECK(conflict IN (0,1)),
+    PRIMARY KEY(scope,captured_revision),
+    FOREIGN KEY(scope,captured_revision) REFERENCES admission_targets(scope,recorded_revision) ON DELETE CASCADE,
+    FOREIGN KEY(scope,owner_locator) REFERENCES managed_source_owners(scope,locator)
+) WITHOUT ROWID;
+CREATE INDEX delivery_order_locator_pending ON delivery_order(owner_locator,pending);
+CREATE INDEX delivery_order_anchor ON delivery_order(scope,anchor);
+CREATE INDEX delivery_order_terminal ON delivery_order(scope,terminal);
+CREATE INDEX delivery_order_parent ON delivery_order(scope,parent);
+CREATE INDEX delivery_order_sequence ON delivery_order(scope,sequence_start,sequence_end) WHERE sequence_start IS NOT NULL AND sequence_end IS NOT NULL;
+CREATE INDEX delivery_order_position ON delivery_order(scope,position_start,position_end) WHERE position_start IS NOT NULL AND position_end IS NOT NULL;
+CREATE INDEX delivery_order_pending ON delivery_order(scope,pending,captured_revision);
+CREATE INDEX delivery_order_pending_sequence ON delivery_order(scope,pending,sequence_start);
+CREATE INDEX delivery_order_pending_position ON delivery_order(scope,pending,position_start);
+CREATE INDEX delivery_order_conflict ON delivery_order(scope) WHERE conflict=1;
 -- One immutable initial cut, referencing rather than copying the saved delivery.
 CREATE TABLE backfill_boundaries (
     locator TEXT NOT NULL,

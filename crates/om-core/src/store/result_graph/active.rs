@@ -127,7 +127,7 @@ pub(crate) fn validate_position(p: &PositionedOwnerRecord) -> Result<()> {
             }
             OwnerSourceSegment::Accepted => {
                 pos.item > 0
-                    && pos.item <= progress::installed::MAX_ORDERED_DELIVERIES as u64
+                    && pos.item <= i64::MAX as u64
                     && pos.message < MAX_CAPTURE_MESSAGES as u64
                     && pos.fragment.is_none()
             }

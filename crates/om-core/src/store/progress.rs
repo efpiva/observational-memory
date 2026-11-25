@@ -851,14 +851,13 @@ pub(super) fn read_progress(
     }
     if stage == Stage::Observer && window == active_start as u64 {
         if installed::destination(c, key, window)?.is_some() {
-            let (count, max): (u64, u64) = c.query_row(
-                "SELECT count(*),coalesce(max(ordinal),0) FROM accepted_receipts WHERE scope=?1",
-                [key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+            // Predecessor foreign keys and immutable receipts establish the
+            // committed chain. Reopen validates its tip, not its lifetime size.
+            let max: u64 = c.query_row(
+                "SELECT coalesce(max(ordinal),0) FROM accepted_receipts WHERE scope=?1",
+                [key], |r| r.get(0),
             )?;
-            if rev as u64 > installed::MAX_ORDERED_DELIVERIES as u64
-                || count != rev as u64
-                || max != rev as u64
+            if max != rev as u64
                 || installed::arrival_frontier(c, key)? != active_current as u64
             {
                 return Err(StoreError::InvalidStoredData);

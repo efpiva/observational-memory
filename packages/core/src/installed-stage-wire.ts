@@ -148,7 +148,7 @@ function observerBinding(v: unknown, s: RuntimeScope): InstalledObserverBinding 
   const b = plainData(v, ["owner", "scope", "processingStart", "expectedStageRevision", "afterRevision", "capturedRevision", "target", "captureFormat"]);
   const scope = Object.freeze(runtimeScope(b.scope)); equal(scope, s);
   const owner = memoryOwnerBinding(b.owner, scope), processingStart = revision(b.processingStart), expectedStageRevision = revision(b.expectedStageRevision), afterRevision = revision(b.afterRevision), capturedRevision = revision(b.capturedRevision, true);
-  if (owner.activeWindow !== "1" || processingStart !== "0" || BigInt(expectedStageRevision) >= 256n || (expectedStageRevision === "0") !== (afterRevision === "0") || capturedRevision === afterRevision || b.captureFormat !== "delivered-messages-json-v1") invalid();
+  if (owner.activeWindow !== "1" || processingStart !== "0" || expectedStageRevision === "9223372036854775807" || (expectedStageRevision === "0") !== (afterRevision === "0") || capturedRevision === afterRevision || b.captureFormat !== "delivered-messages-json-v1") invalid();
   const target = admissionDescriptor(b.target, scope as unknown as Data);
   if (Buffer.byteLength(JSON.stringify(target)) > 32768) invalid();
   Object.freeze(target.owner); Object.freeze(target.admission.anchor); Object.freeze(target.admission); Object.freeze(target.terminal); Object.freeze(target.deliveredMessagesDigest); Object.freeze(target);
@@ -165,7 +165,7 @@ function observer(v: unknown, s: RuntimeScope): ObserverInput {
   const messages = Object.freeze(array(o.messages, 4096).map((v, i) => { const m = plainData(v, ["rawJson", "binding", "position"]), rawJson = text(m.rawJson, 4 * 1024 * 1024), b = binding(m.binding), p = plainData(m.position, ["segment", "item", "message", "fragment"]); rawBytes += Buffer.byteLength(rawJson);
     if (p.segment !== "1" || p.item !== (BigInt(expectedStageRevision) + 1n).toString() || p.message !== String(i) || p.fragment !== "0" || b.origin.advancementId !== target.advancementId || b.origin.capturedRevision !== capturedRevision || b.origin.messageIndex !== String(i) || !rawJson.startsWith("{") || !rawJson.endsWith("}")) invalid();
     verifyMessage(scope, rawJson, b); return Object.freeze({ rawJson, binding: b, position: Object.freeze({ segment: "1", item: p.item as string, message: String(i), fragment: "0" }) }); }));
-  if (!messages.length || rawBytes > 4 * 1024 * 1024 || BigInt(expectedStageRevision) >= 256n) invalid();
+  if (!messages.length || rawBytes > 4 * 1024 * 1024 || expectedStageRevision === "9223372036854775807") invalid();
   const core = { scope: coreScope(scope), processing_start: processingStart, expected_stage_revision: expectedStageRevision, after_revision: afterRevision, captured_revision: capturedRevision, target: coreTarget(target), messages: messages.map(m => ({ raw_json: m.rawJson, binding: coreBinding(m.binding), position: m.position })), max_bytes: maxBytes };
   const decimals = 4 + [target.admission.anchor, target.terminal].reduce((n, a) => n + Number(a.sequence !== null) + Number(a.messagePosition !== null), 0) + messages.reduce((n, m) => n + 6 + sourceDecimals(m.binding.source), 0);
   if (Buffer.byteLength(JSON.stringify(core)) - 2 * decimals > maxBytes) invalid();

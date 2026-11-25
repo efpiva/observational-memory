@@ -22,7 +22,6 @@ pub(in crate::store) fn read_receipt(c: &Connection, key: &str, ordinal: u64) ->
         .map_err(|_| StoreError::InvalidStoredData)?;
     let result: StageCommitResult = decode(&encoded)?;
     if ordinal == 0
-        || ordinal > MAX_ORDERED_DELIVERIES as u64
         || predecessor != (ordinal > 1).then(|| ordinal - 1)
         || locator != NativeSessionLocator::from_scope(&b.capture_scope).key()?
         || window != b.window.get()
@@ -93,6 +92,13 @@ pub(in crate::store) fn save_receipt(
     if c.execute("INSERT INTO accepted_receipts(scope,owner_locator,window,ordinal,predecessor,advancement_id,captured_revision,delivery_digest,batch_id,batch_digest,result) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![key,NativeSessionLocator::from_scope(&route.boundary.capture_scope).key()?,route.boundary.window.get() as i64,ordinal as i64,(ordinal>1).then(||(ordinal-1) as i64),input.target.advancement_id,input.captured_revision as i64,input.target.delivered_messages_digest.value,batch,digest,encode(result)?])? != 1 {
         return Err(StoreError::InvalidStoredData);
     }
+    if c.execute(
+        "UPDATE delivery_order SET pending=0 WHERE scope=?1 AND captured_revision=?2 AND pending=1",
+        params![key, input.captured_revision as i64],
+    )? != 1
+    {
+        return Err(StoreError::InvalidStoredData);
+    }
     let saved = read_receipt(c, key, ordinal)?;
     if saved.result != *result || saved.batch_id != batch || saved.batch_digest != digest {
         return Err(StoreError::InvalidStoredData);
@@ -103,7 +109,7 @@ pub(in crate::store) fn save_receipt(
 /// The arrival frontier stops before the first captured hole. Revision gaps
 /// caused by store-only work do not count as deliveries.
 pub(in crate::store) fn arrival_frontier(c: &Connection, key: &str) -> Result<u64> {
-    c.query_row("SELECT coalesce(max(a.recorded_revision),0) FROM admission_targets a JOIN accepted_receipts r ON r.scope=a.scope AND r.captured_revision=a.recorded_revision WHERE a.scope=?1 AND a.recorded_revision<coalesce((SELECT min(x.recorded_revision) FROM admission_targets x WHERE x.scope=?1 AND x.capture_format IS NOT NULL AND NOT EXISTS(SELECT 1 FROM accepted_receipts q WHERE q.scope=x.scope AND q.captured_revision=x.recorded_revision)),9223372036854775807)",[key],|r|r.get(0)).map_err(Into::into)
+    c.query_row("SELECT coalesce((SELECT captured_revision FROM delivery_order WHERE scope=?1 AND pending=0 AND captured_revision<coalesce((SELECT captured_revision FROM delivery_order WHERE scope=?1 AND pending=1 ORDER BY captured_revision LIMIT 1),9223372036854775807) ORDER BY captured_revision DESC LIMIT 1),0)",[key],|r|r.get(0)).map_err(Into::into)
 }
 
 pub(in crate::store) fn source_ordinal(c: &Connection, key: &str, revision: u64) -> Result<u64> {
