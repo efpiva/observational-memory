@@ -8,6 +8,10 @@ Initial citable support comes from the checked initial prompt. Additional suppor
 
 Worker handoff does not authorize a write. Each write has its own exact commitment. Publication and failure handling reauthorize the cumulative initial and tool-delivery requests, including terminal-source grants at their original scopes. Earlier grant invalidation flags and the exact write fence remain live through issue. Source authority is not replaced with the owner record's scope or an empty manifest.
 
+## Recovery requirement versus this implementation snapshot
+
+The authoritative [recovery contract](architecture.md#recovery-contract) permits recomputation on a later ordinary wake. At `5984c43` the store refuses even an abandoned or failed attempt for an unchanged trigger. That is a known implementation defect, not an admission requirement. The outcomes below describe this commit; `started` or `failed` is not a completed batch. A later wake does not require a new trigger fingerprint or operator intervention when durable readback establishes there is no committed result.
+
 ## Outcomes and uncertainty
 
 - `skipped`: below pressure or the unchanged automatic trigger.

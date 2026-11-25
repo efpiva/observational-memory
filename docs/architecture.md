@@ -36,6 +36,14 @@ Core APIs are low-level embedding APIs. A scope or record ID is not authorizatio
 
 The plugin does not replace the native memory-provider slot. It registers a context engine and optional tools, and requires explicit conversation access and a dedicated worker configuration. Unsupported identity or source evidence preserves raw context or uses native fallback rather than claiming examination or safe replacement.
 
+## Recovery contract
+
+This is the original session-processing requirement, not an optional optimization. On a later ordinary wake, read each stage's durable checkpoint. If committed, continue from there. If not committed, redo the work from retained input under current authority. After a lost write reply, reconcile the exact checkpoint or batch first: matching commit means continue; confirmed absence once the write has settled means redo; unreadable or conflicting state means leave pending. Keep earlier successful stages. A committed no-progress maintenance result is complete for that input; a `started` or failed attempt is not.
+
+Keep one worker per logical session in this runtime. New arrivals stay pending while it runs. Never self-spin on failure, but never require changed input, an operator retry, or a new session solely to recover unfinished work. Bound each read, not the lifetime of the session. Duplicate computation is acceptable; duplicate durable publication is not. No application locks, leases, second scheduler or exactly-once inference protocol. This does not relax source ordering, deletion, disclosure checks, or raw-history preservation.
+
+Review recovery changes against three outcomes: committed, confirmed absent, still unknown. Any proposed stronger coordination rule must identify the requirement it serves and be approved as a design change; a new test or implementation note cannot redefine the contract.
+
 ## Persistence and context
 
 Each stage saves records with its own completion checkpoint. Later-stage failure does not erase earlier committed progress. Captured deliveries are not automatically proof of current native transcript coverage.

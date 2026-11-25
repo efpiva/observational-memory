@@ -1,5 +1,7 @@
 # Beacon historical-backfill continuation roadmap
 
+**Production recovery direction:** the [installed-plugin plan](2026-11-23-installed-session-backfill.md#recovery-acceptance-gate-original-requirement) and [architecture contract](../../architecture.md#recovery-contract) govern ordinary session wakes. Resume from committed progress and redo confirmed unfinished work. Do not generalize the historical pilot's one-shot launch/reconciliation controls into runtime retry restrictions.
+
 **Goal:** Process the authorized retained direct-conversation and topic histories through the shared background Observer/Reflector pipeline, validate examination and fidelity separately, and qualify same-session use without granting historical memory native-prefix replacement authority.
 
 ## Current approved objective: installed-plugin on-demand migration

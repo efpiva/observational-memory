@@ -1,5 +1,13 @@
 # Installed-plugin session backfill implementation plan
 
+## Recovery acceptance gate (original requirement)
+
+Follow the [checkpoint-and-redo contract](../../architecture.md#recovery-contract). The following items are implementation repairs, not new product requirements. Complete them before enabling installed backfill:
+
+- [ ] **Maintenance:** simulate a crash after begin but before commit; reopen and issue an ordinary wake with unchanged inputs. Redo unfinished work. Repeat with a saved batch and a lost reply: confirm by identity without publishing twice. If readback cannot distinguish the outcomes, leave it pending. No immediate self-retry or operator-only recovery gate.
+- [ ] **Live ordering:** process more than 256 accepted deliveries, reopen, and resume from the saved predecessor without enumerating the committed past. Bound each lookup; do not skip a gap, invent ordering, or make arrival revision proof of examination.
+- [ ] **Review:** verify both on the integrated build and distinguish synthetic tests from installed-host acceptance. A stage attempt is not a completed checkpoint. Review any proposed departure against this rule before encoding it in storage, tests or plans.
+
 **Goal:** Enabling existing-history processing on an eligible session builds its memory incrementally through the same Observer, Reflector, orientation and budget-maintenance loop as live turns. An ordinary activation starts the work; restart resumes durable progress. No private importer, driver substitution or manual adoption is required.
 
 **Architecture:** One exact managed-session result owner, independent of source generation. Historical snapshots/events/fragments and accepted deliveries retain their exact source scopes and checkpoints. One owner-bound service drive selects the next source unit, publishes to the common result graph, runs the common Reflector and checks both maintenance kinds. Initial historical intake uses a saved accepted admission anchor and a fresh service-owned public reader, not retained callback authority.
@@ -90,7 +98,7 @@
 - [ ] Make Rust dispatch owner-bound work while retaining the existing logical-session exclusion key, exact-incarnation revocation, capacity default four and lifecycle settlement. Select intake/history/accepted source work inside the drive; captures do not create an independent worker lane.
 - [ ] For each finite source unit: prepare authorized evidence and bounded prior-memory orientation, run Observer, confirm its atomic publication, run eligible common Reflector work, then observation and reflection maintenance under actual pressure. Preserve Observer progress if Reflector/maintenance fails. Continue via ordinary yield semantics, not an unbounded in-call loop.
 - [ ] Apply `observer.batchMaxTokens` to the canonical rendered source estimate, explicitly using the shared bytes/4 heuristic. Select an oldest fitting whole-event prefix; use saved deterministic fragments when one event exceeds that source budget. Keep actual native model-window/input/output checks separate and never truncate source fields or mark unsupported fragmentation complete.
-- [ ] Maintenance triggers bind the actual source-examination frontier, effective budget/policy and owner window. Run one bounded pass per kind per episode; no unchanged-failure/self-output retry. Incomplete embedding indexes cannot prove absence of supporting memory. Search/read remains exact-record/policy guarded across both source origins.
+- [ ] Maintenance triggers bind the actual source-examination frontier, effective budget/policy and owner window. Run one bounded pass per kind per episode; no immediate self-retry. A later ordinary wake can recompute an unfinished pass without changing its trigger after verifying durable state. Incomplete embedding indexes cannot prove absence of supporting memory. Search/read remains exact-record/policy guarded across both source origins.
 
 #### Task 7: configuration, ordinary context/recall and inspection
 
