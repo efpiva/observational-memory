@@ -1,3 +1,5 @@
+import type { ReadOwnerRecordHeaderRequest, OwnerRecordLookup } from "./installed-stage-wire.ts";
+import type { ReadTerminalSourceHeaderRequest, ReadTerminalSourceBoundRequest, TerminalSourceHeader, BoundTerminalSource } from "./terminal-source-wire.ts";
 import { OWNER_VECTOR_OPERATIONS, ownerVectorRequestFields, captureOwnerVectorCommand, validateOwnerVectorReply } from "./owner-vector-wire.ts";
 import type { OwnerVectorOperation, OwnerVectorReply, OwnerRecordHeadersRequest, OwnerRecordHeaderPage, OwnerVectorMetadataRequest, OwnerVectorMetadataPage, PutOwnerVectorsRequest, OwnerVectorPutOutcome, RankOwnerVectorsRequest, OwnerVectorRanking } from "./owner-vector-wire.ts";
 import { OWNER_MAINTENANCE_OPERATIONS, ownerMaintenanceRequestFields, captureOwnerMaintenanceCommand, validateOwnerMaintenanceReply } from "./owner-maintenance-store-wire.ts";
@@ -96,6 +98,12 @@ export interface RuntimeStore {
   /** Metadata only. Authorize each exact header before the separate body read. */
   prepareOwnerReflector(input: PrepareOwnerReflectorRequest): Promise<RuntimeResult<OwnerReflectorPage>>;
   commitOwnerReflector(input: CommitOwnerReflectorRequest): Promise<RuntimeResult<OwnerReflectorCommitResult>>;
+  /** Metadata only at the mandatory frozen cut. No owner-index scan or body read. */
+  readOwnerRecordHeader(input: ReadOwnerRecordHeaderRequest): Promise<RuntimeResult<OwnerRecordLookup>>;
+  /** Exact source scope and stored owner association, never authority or a graph cut. */
+  readTerminalSourceHeader(input: ReadTerminalSourceHeaderRequest): Promise<RuntimeResult<TerminalSourceHeader | null>>;
+  /** Separately authorize the complete container and selected evidence before calling. */
+  readTerminalSourceBound(input: ReadTerminalSourceBoundRequest): Promise<RuntimeResult<BoundTerminalSource | null>>;
   readOwnerRecordBound(input: ReadOwnerRecordBoundRequest): Promise<RuntimeResult<BoundOwnerRecord | null>>;
   /** Complete metadata only. Selected retained window is not the active binding. */
   readOwnerActiveMemorySnapshot(input: ReadOwnerActiveMemorySnapshotRequest): Promise<RuntimeResult<OwnerActiveMemorySnapshot>>;
@@ -293,7 +301,7 @@ function captured(input: unknown, s: RuntimeScope, revision: string, expectedId?
 export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "error", code }; }
 export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | OwnerVectorReply | OwnerMaintenanceReply | InstalledStageReply | InstalledReply | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
   const encoded = text(input, MAX_WIRE);
-  const parsed: unknown = (request.operation === "read_owner_active_memory_snapshot" || OWNER_VECTOR_OPERATIONS.includes(request.operation as OwnerVectorOperation) || OWNER_MAINTENANCE_OPERATIONS.includes(request.operation as OwnerMaintenanceOperation)) ? parseOwnerReply(encoded) : JSON.parse(encoded);
+  const parsed: unknown = (["read_owner_record_header", "read_terminal_source_header", "read_terminal_source_bound"].includes(request.operation) || request.operation === "read_owner_active_memory_snapshot" || OWNER_VECTOR_OPERATIONS.includes(request.operation as OwnerVectorOperation) || OWNER_MAINTENANCE_OPERATIONS.includes(request.operation as OwnerMaintenanceOperation)) ? parseOwnerReply(encoded) : JSON.parse(encoded);
   const p = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result", "code", "locator", "outcome"], ["operation", "scope", "result", "code", "locator", "outcome"]);
   if (p.wireVersion !== RUNTIME_STORE_WIRE_VERSION) invalid();
   if (p.status === "error") {

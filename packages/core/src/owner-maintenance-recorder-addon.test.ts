@@ -42,7 +42,7 @@ function inactive(kind:"observation"|"reflection"="observation") {
 }
 
 test("installed maintenance: actual constructor-owned pair for both kinds preserves unsafe numbers and noncitable orientation",async()=>{
-  assert.equal(native.getBindingInfo().apiVersion,34);
+  assert.equal(native.getBindingInfo().apiVersion,35);
   for(const kind of ["observation","reflection"] as const){
     const r=input(kind),c=candidate(await native.prepareInstalledMaintenanceCandidate(r)),pins=MAINTENANCE_FINGERPRINTS[kind];
     assert.equal(c.wireVersion,3);assert.equal(c.stage,`${kind}_maintenance`);

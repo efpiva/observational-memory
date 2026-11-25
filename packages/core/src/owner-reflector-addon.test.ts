@@ -46,7 +46,7 @@ const error=(code:string)=>({wireVersion:1,status:"error",code});
 
 test("owner Reflector: actual mixed-origin addon pair preserves unsafe scalars, exact overlap and frozen table through finish",async()=>{
   const r=input(),c=candidate(await native.prepareInstalledReflectorCandidate(r));
-  assert.equal(native.getBindingInfo().apiVersion,34);assert.equal(native.getBindingInfo().stageWireVersion,3);
+  assert.equal(native.getBindingInfo().apiVersion,35);assert.equal(native.getBindingInfo().stageWireVersion,3);
   assert.equal(c.wireVersion,3);assert.equal(c.stage,"installed_reflector");assert.equal("registerFullReads" in c.recorder,false);
   assert.deepEqual(c.recorderRequest.binding,captureInstalledReflector(r).binding);
   assert.equal(c.recorderRequest.binding.owner.activeWindow,unsafe);

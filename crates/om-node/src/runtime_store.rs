@@ -244,14 +244,14 @@ fn nullable_header<'de, D: Deserializer<'de>>(
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SourceHeaderIn {
+pub(crate) struct SourceHeaderIn {
     scope: ScopeWire,
     binding: crate::stage_store_wire::BindingIn,
     target: Target,
     capture_format: String,
 }
 impl SourceHeaderIn {
-    fn core(self) -> std::result::Result<CapturedSourceHeader, &'static str> {
+    pub(crate) fn core(self) -> std::result::Result<CapturedSourceHeader, &'static str> {
         Ok(CapturedSourceHeader {
             scope: self.scope.into(),
             binding: self.binding.core()?,
@@ -260,7 +260,7 @@ impl SourceHeaderIn {
         })
     }
 }
-fn source_header_value(h: &CapturedSourceHeader) -> Value {
+pub(crate) fn source_header_value(h: &CapturedSourceHeader) -> Value {
     let mut target = recorded(RecordedAdmissionTarget {
         recorded_revision: 1,
         target: h.target.clone(),

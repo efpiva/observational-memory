@@ -36,7 +36,7 @@ async function fixture() {
 test("real addon metadata-first source reads retain exact selected bytes across cut, reset, reopen and generations without writes", async () => {
   const f = await fixture();
   try {
-    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 34);
+    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 35);
     assert.deepEqual(ok(await f.store.readSourceBound(f.bound)), { header: f.header, rawJson: f.raw });
     assert.equal(f.header.binding.source.timestamp.kind, "unix_millis");
     assert.deepEqual(ok(await f.store.readSourceHeader({ ...f.request, upperRevision: "0" })), { upperRevision: "0", header: null });
