@@ -97,6 +97,12 @@ async function readNode(scoped: SessionScopeAccess, state: RecallState, next: Pe
     return fail(error instanceof Error && error.message === "OM_RECALL_DENIED" ? "denied" : "unavailable");
   }
 }
+/** Shared finite expansion rule; callers retain their own scoped node identity. */
+export function recallExpansionLimit(references: number, children: number, pendingAfter: number): "reference_limit" | "pending_limit" | undefined {
+  if (references + children > RECALL_LIMITS.references) return "reference_limit";
+  if (pendingAfter > RECALL_LIMITS.pending) return "pending_limit";
+  return undefined;
+}
 /** State contains IDs/counters only. A body that does not fit is reread on the next page. */
 export async function readRecallPage(access: Pick<SessionAccess, "forScope">, state: RecallState, nextCursor: string, current: () => void, exposure?: RecallExposure, pageFits?: (page: RecallPage) => boolean): Promise<RecallPage> {
   const scoped = access.forScope(state.scope), nodes: RecallNode[] = [];
@@ -111,9 +117,7 @@ export async function readRecallPage(access: Pick<SessionAccess, "forScope">, st
     if (state.visited.has(key)) { state.pending.shift(); continue; }
     let { node, children } = await readNode(scoped, state, next, current, exposure); current();
     let fresh = children.filter(c => !state.visited.has(`${c.kind}:${c.id}`) && !state.pending.some(p => p.kind === c.kind && p.id === c.id));
-    let limit: RecallIssue | undefined;
-    if (state.references + children.length > RECALL_LIMITS.references) limit = "reference_limit";
-    else if (state.pending.length - 1 + fresh.length > RECALL_LIMITS.pending) limit = "pending_limit";
+    const limit = recallExpansionLimit(state.references, children.length, state.pending.length - 1 + fresh.length);
     if (limit) node = { ...node, expansion: limit };
     let dataBytes = node.status === "ok" ? Buffer.byteLength(JSON.stringify(node)) : 0;
     // Never truncate an individual record/source or exceed the aggregate budget.

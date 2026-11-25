@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { counter, plainData } from "@efpiva/observational-memory/admission-wire";
 import { memoryOwner, ownerHeader } from "@efpiva/observational-memory/runtime-store-wire";
+import { captureMaintenanceToolDelivery } from "./maintenance-tool-delivery-binding.ts";
 import { captureMaintenanceDisclosure } from "./installed-maintenance-binding.ts";
 import { captureReflectorDisclosure } from "./installed-reflector-binding.ts";
 import { captureInstalledDisclosure } from "./installed-observer-binding.ts";
@@ -117,6 +118,13 @@ function exposureRequest(value: unknown, expected: PolicyScope): ExposureRequest
 function guardRequest(value: unknown, expected: PolicyScope): GuardRequest {
   const r = object(value);
   switch (r.action) {
+    case "installed_maintenance_tool_delivery": {
+      try {
+        const d = plainData(value, ["action", "manifest", "delivery"]), inventory = manifest(d.manifest, expected);
+        return Object.freeze({ action: "installed_maintenance_tool_delivery", manifest: inventory,
+          delivery: captureMaintenanceToolDelivery(d.delivery, inventory, expected) });
+      } catch { return invalid(); }
+    }
     case "installed_maintenance_disclosure": {
       try {
         const d = plainData(value, ["action", "manifest", "disclosure"]);
@@ -257,6 +265,7 @@ export function createPolicyBoundary(
     const installedDisclosure = object(trustedHost).installedObserverDisclosureVersion === 1 && object(policyInstance).installedObserverDisclosureVersion === 1;
     const reflectorDisclosure = object(trustedHost).installedReflectorDisclosureVersion === 1 && object(policyInstance).installedReflectorDisclosureVersion === 1;
     const maintenanceDisclosure = object(trustedHost).installedMaintenanceDisclosureVersion === 1 && object(policyInstance).installedMaintenanceDisclosureVersion === 1;
+    const maintenanceDelivery = object(trustedHost).installedMaintenanceToolDeliveryVersion === 1 && object(policyInstance).installedMaintenanceToolDeliveryVersion === 1;
     let invalidated = false;
     let disposed = false;
     const unsubscribe = host.subscribeInvalidation(bound, () => { invalidated = true; });
@@ -320,6 +329,7 @@ export function createPolicyBoundary(
       guard<T>(request: GuardRequest, effect: (binding: AccessBinding) => T | Promise<T>) {
         return run(async () => {
           const captured = guardRequest(request, bound);
+          if (captured.action === "installed_maintenance_tool_delivery" && !maintenanceDelivery) return refuse("denied", "policy_denied");
           if (captured.action === "installed_maintenance_disclosure" && !maintenanceDisclosure) return refuse("denied", "policy_denied");
           if (captured.action === "installed_reflector_disclosure" && !reflectorDisclosure) return refuse("denied", "policy_denied");
           if (captured.action === "installed_observer_disclosure" && !installedDisclosure) return refuse("denied", "policy_denied");
