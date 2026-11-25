@@ -976,6 +976,107 @@ for (const mode of ["before", "frontier", "lost", "malformed", "stale", "dispose
   } finally { release.release(); await runner.worker.dispose(); await access?.dispose(); await x.f.clean(); }
 });
 
+test("protected accepted delivery: both startup modes authorize only the selected container without progress or worker effects", async () => {
+  for (const history of [false, true]) {
+    const x = await fixture(history, 2, true); let access: SessionAccess | undefined;
+    try {
+      const a = await x.attach(); access = a.access;
+      if (history) {
+        assert.deepEqual(await access.prepareInstalledAcceptedDelivery!(a.scope), { status: "pending_history" });
+        for (const event of x.events) delete (event as { timestamp?: number }).timestamp;
+        await access.intakeHistory!(a.scope);
+        const unit = await access.prepareHistoricalObserver!(a.scope); if (unit.kind !== "whole") assert.fail();
+        const expected = ok(await x.store.readMemoryOwnerBinding({ databasePath: access.identity.databasePath, scope: a.scope }));
+        ok(await x.store.commitInstalledHistoricalObserver({ databasePath: access.identity.databasePath, scope: unit.input.descriptor.scope, expected, batchId: "accepted-source-history", input: unit.input, dispositions: unit.dispositions,
+          records: [priorRecord("accepted-source-history", "synthetic history", { kind: "observation", sources: [unit.input.entries[0].source] })] }));
+        assert.deepEqual(await access.prepareInstalledAcceptedDelivery!(a.scope), { status: "pending_reflector" });
+        const page = ok(await x.store.prepareOwnerReflector({ databasePath: access.identity.databasePath, scope: a.scope, expected, limit: 64, maxBytes: ownerBytes }));
+        ok(await x.store.commitOwnerReflector({ databasePath: access.identity.databasePath, scope: a.scope, batchId: "accepted-source-reflect", input: page, records: [] }));
+      }
+      const scoped = { databasePath: access.identity.databasePath, scope: a.scope }, expected = ok(await x.store.readMemoryOwnerBinding(scoped));
+      const selected = ok(await x.store.selectInstalledObserver({ ...scoped, expected })); if (selected.status !== "ready") assert.fail();
+      const plain = ok(await x.store.prepareInstalledObserverBound({ ...scoped, binding: selected.binding, maxBytes: 8 * 1024 * 1024 }));
+      await access.dispose(); let selections = 0, bodies = 0;
+      const forbidden = async (): Promise<never> => assert.fail("no other source/model/publication operation");
+      const b = await x.attach({ ...x.store, read: forbidden, prepareInstalledObserver: forbidden, readHistoricalEntriesBound: forbidden, acquire: forbidden,
+        commitInstalledObserver: forbidden, commitInstalledHistoricalObserver: forbidden, commitOwnerReflector: forbidden,
+        async selectInstalledObserver(r) { selections++; return x.store.selectInstalledObserver(r); },
+        async prepareInstalledObserverBound(r) { bodies++; assert.equal(selections, 1); assert.deepEqual(r.binding, selected.binding); assert.equal(r.maxBytes, 8 * 1024 * 1024); return x.store.prepareInstalledObserverBound(r); },
+      }, { loadHistoryIntakeModule: forbidden, installedObserverWorkers: { runInstalledObserver: forbidden } }); access = b.access;
+      const before = await readFile(scoped.databasePath), supplied = { ...b.scope }, pending = access.prepareInstalledAcceptedDelivery!(supplied);
+      supplied.lineageId = "late-caller-change";
+      assert.deepEqual(await pending, { status: "ready", input: plain }); assert.equal(bodies, 1); assert.equal(selections, 1);
+      assert.deepEqual(await readFile(scoped.databasePath), before);
+      assert.throws(() => access!.prepareInstalledAcceptedDelivery!({ ...b.scope, lineageId: "foreign" }));
+      assert.equal(x.state.reads, history ? 1 : 0);
+      await access.dispose();
+      ok(await x.store.commitInstalledObserver({ ...scoped, expected, batchId: "accepted-source-synthetic-examination", input: plain, records: [] }));
+      const c = await x.attach({ ...x.store, prepareInstalledObserverBound: forbidden }); access = c.access;
+      assert.deepEqual(await access.prepareInstalledAcceptedDelivery!(c.scope), { status: "drained" });
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("protected accepted delivery: unready, unavailable, malformed and foreground access never hydrate", async () => {
+  for (const mode of ["pending_history", "pending_reflector", "unsupported_pending_delivery", "drained", "owner", "old_window", "required", "old_binary", "absent_activation", "actor", "projection"] as const) {
+    const x = await fixture(false, 2, mode !== "absent_activation"); let access: SessionAccess | undefined;
+    try {
+      let bodies = 0;
+      if (mode === "required") {
+        await assert.rejects(x.attach({ ...x.store, async prepareInstalledObserverBound() { bodies++; assert.fail("policy denied"); } }, { policy: { mode: "required" } }));
+        assert.equal(bodies, 0); continue;
+      }
+      const b = await x.attach({ ...x.store,
+        async readMemoryOwnerBinding(r) { const reply = await x.store.readMemoryOwnerBinding(r); return mode === "old_window" && reply.status === "ok" ? { ...reply, result: { ...reply.result, activeWindow: "2" } } : reply; },
+        async selectInstalledObserver(r) {
+          if (mode === "old_binary") return { wireVersion: 3, status: "error", code: "INVALID_REQUEST" };
+          if (["pending_history", "pending_reflector", "unsupported_pending_delivery", "drained"].includes(mode)) return { wireVersion: 3, status: "ok", scope: r.scope, result: { status: mode } } as any;
+          const reply = await x.store.selectInstalledObserver(r);
+          if (mode === "owner" && reply.status === "ok" && reply.result.status === "ready") return { ...reply, result: { ...reply.result, binding: { ...reply.result.binding, owner: { ...reply.result.binding.owner, activeWindow: "2" } } } };
+          return reply;
+        },
+        async prepareInstalledObserverBound() { bodies++; assert.fail("refused/unready scope cannot hydrate"); },
+      }, { ...(mode === "actor" ? { assertActorInvocationCurrent() {} } : mode === "projection" ? { assertProjectionInvocationCurrent() {} } : {}) }); access = b.access;
+      if (mode === "actor" || mode === "projection") assert.equal(access.prepareInstalledAcceptedDelivery, undefined);
+      else if (mode === "owner" || mode === "old_window" || mode === "old_binary" || mode === "absent_activation") await assert.rejects(access.prepareInstalledAcceptedDelivery!(b.scope));
+      else assert.deepEqual(await access.prepareInstalledAcceptedDelivery!(b.scope), { status: mode });
+      assert.equal(bodies, 0); assert.equal(x.state.reads, 0);
+    } finally { await access?.dispose(); await x.f.clean(); }
+  }
+});
+
+test("protected accepted delivery: late closure joins issued reads and stale authority or body replies are withheld", async () => {
+  for (const phase of ["select_close", "body_close", "session", "config", "reset", "body_target"] as const) {
+    const x = await fixture(false, 2, true), entered = gate(), release = gate(); let access: SessionAccess | undefined;
+    try {
+      let bodies = 0;
+      const a = await x.attach({ ...x.store,
+        async selectInstalledObserver(r) {
+          const reply = await x.store.selectInstalledObserver(r);
+          if (phase === "select_close") { entered.release(); await release.promise; }
+          if (phase === "session") x.f.setSession("replacement");
+          if (phase === "config") x.f.cfg.plugins.entries["observational-memory"].config.observer = { batchMaxTokens: 1 };
+          if (phase === "reset") assert.equal((await x.store.resetLocator({ databasePath: r.databasePath, locator: access!.locator })).status, "ok");
+          return reply;
+        },
+        async prepareInstalledObserverBound(r) {
+          bodies++; const reply = await x.store.prepareInstalledObserverBound(r);
+          if (phase === "body_close") { entered.release(); await release.promise; }
+          if (phase === "body_target" && reply.status === "ok") return { ...reply, result: { ...reply.result, target: { ...reply.result.target, terminal: { ...reply.result.target.terminal, idempotencyKey: "substituted" } } } };
+          return reply;
+        },
+      }); access = a.access;
+      const pending = access.prepareInstalledAcceptedDelivery!(a.scope), rejected = assert.rejects(pending);
+      if (phase === "select_close" || phase === "body_close") {
+        await entered.promise; let settled = false;
+        const disposed = access.dispose().then(() => { settled = true; }); await Promise.resolve(); assert.equal(settled, false);
+        release.release(); await rejected; await disposed; assert.equal(settled, true);
+      } else await rejected;
+      assert.equal(bodies, phase === "body_close" || phase === "body_target" ? 1 : 0);
+    } finally { release.release(); await access?.dispose(); await x.f.clean(); }
+  }
+});
+
 test("common Reflector: one background method reads frozen historical and live originals without progress or source reads", async () => {
   for (const history of [false, true]) {
     const x = await fixture(history, 2, true); let access: SessionAccess | undefined;

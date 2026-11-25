@@ -10,7 +10,7 @@ import type { CaptureHost, PublicCaptureSdk } from "./accepted-capture.ts";
 import type { CapturePolicySelection } from "./standalone-policy.ts";
 
 export const target = { nodeVersion: "v24.22.2", platform: "darwin", arch: "arm64" };
-export const addonPath = fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
+export const addonPath = process.env.OM_TEST_ADDON ?? fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
 export const actualStore = () => loadNativeBinding(addonPath).runtimeStore;
 export function gate() {
   let release!: () => void;
