@@ -429,6 +429,58 @@ fn owner_maintenance_reopened_abandoned_begin_redoes_without_duplicate_publicati
 }
 
 #[test]
+fn owner_maintenance_committed_batch_independently_fences_corrupt_attempt_reclaim() {
+    for mutation in [
+        "UPDATE maintenance_attempts SET outcome='failed',batch_id=NULL",
+        "DELETE FROM maintenance_attempts",
+    ] {
+        let f = populated();
+        let mut w = writer(&f);
+        let mut p = begin(&f, &mut w, RecordKind::Reflection, "attempt", 1);
+        p.batch_id = "caller-chosen-not-attempt-id".into();
+        let batch = publish(&mut w, &p);
+        assert_eq!(batch.outcome, MaintenanceOutcome::NoProgress);
+        let original: String = w
+            .connection
+            .query_row("SELECT result FROM maintenance_batches", [], |r| r.get(0))
+            .unwrap();
+        w.connection.execute_batch(mutation).unwrap();
+        drop(w);
+        let mut w = writer(&f);
+        let s = snapshot(&f, f.expected.active_window, None);
+        assert_eq!(
+            w.begin_owner_maintenance(&s, p.attempt.kind, "duplicate", &identity(1)),
+            Err(StoreError::InvalidStoredData),
+            "{mutation}"
+        );
+        let mut duplicate = p.clone();
+        duplicate.attempt.id = "duplicate".into();
+        duplicate.batch_id = "second".into();
+        assert!(w
+            .publish_owner_maintenance(&duplicate, &digest(&duplicate))
+            .is_err());
+        assert!(w
+            .read_owner_maintenance_attempt(
+                &f.expected.owner,
+                f.expected.active_window,
+                p.attempt.kind,
+                "duplicate"
+            )
+            .unwrap()
+            .is_none());
+        let results: Vec<String> = w
+            .connection
+            .prepare("SELECT result FROM maintenance_batches")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(results, vec![original]);
+    }
+}
+
+#[test]
 fn owner_maintenance_unreadable_checkpoint_does_not_grant_redo() {
     for committed in [false, true] {
         let f = populated();

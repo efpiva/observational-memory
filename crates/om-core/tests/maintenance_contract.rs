@@ -837,6 +837,69 @@ fn reopened_unpublished_attempts_redo_but_committed_checkpoint_does_not() {
 }
 
 #[test]
+fn committed_batch_independently_fences_corrupt_attempt_reclaim() {
+    for mutation in [
+        "UPDATE maintenance_attempts SET outcome='failed',batch_id=NULL",
+        "DELETE FROM maintenance_attempts",
+    ] {
+        let (d, mut s) = fixture();
+        let scope = s.scope().clone();
+        let config = identity("recovery");
+        let snapshot = s.read_active_memory_snapshot(0).unwrap();
+        let attempt = s
+            .begin_maintenance(&snapshot, RecordKind::Reflection, "attempt", &config)
+            .unwrap();
+        let p = MaintenanceProposal {
+            attempt,
+            snapshot,
+            batch_id: "caller-chosen-not-attempt-id".into(),
+            fully_read: vec![],
+            additions: vec![],
+            changes: vec![],
+        };
+        let batch = s.publish_maintenance(&p).unwrap();
+        assert_eq!(batch.outcome, MaintenanceOutcome::NoProgress);
+        let original: String = db(&d)
+            .query_row("SELECT result FROM maintenance_batches", [], |r| r.get(0))
+            .unwrap();
+        db(&d).execute_batch(mutation).unwrap();
+        drop(s);
+        let mut s = MemoryStore::open_managed(&d.path().join("memory.sqlite"), scope).unwrap();
+        assert_eq!(
+            s.begin_maintenance(
+                &s.read_active_memory_snapshot(0).unwrap(),
+                p.attempt.kind,
+                "duplicate",
+                &config,
+            ),
+            Err(StoreError::InvalidStoredData),
+            "{mutation}"
+        );
+        let mut duplicate = p.clone();
+        duplicate.attempt.id = "duplicate".into();
+        duplicate.batch_id = "second".into();
+        assert!(s.publish_maintenance(&duplicate).is_err());
+        assert!(s
+            .read_maintenance_attempt(0, p.attempt.kind, "duplicate")
+            .unwrap()
+            .is_none());
+        let results: Vec<String> = db(&d)
+            .prepare("SELECT result FROM maintenance_batches")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(results, vec![original]);
+        assert_eq!(
+            s.read_maintenance_batch(0, &p.batch_id, &batch.digest)
+                .unwrap(),
+            Some(batch)
+        );
+    }
+}
+
+#[test]
 fn metadata_ignores_corrupt_bodies_but_refuses_corrupt_metadata_and_bounds() {
     let (d, mut s) = fixture();
     originals(&mut s, 0, "A", &["a", "b"]);
@@ -1125,6 +1188,41 @@ fn complete_snapshot_output_and_cumulative_publication_work_refuse() {
 }
 
 #[test]
+fn schema_twenty_two_without_batch_trigger_index_refuses_without_mutation() {
+    let (d, s) = fixture();
+    let scope = s.scope().clone();
+    let path = d.path().join("memory.sqlite");
+    drop(s);
+    let c = db(&d);
+    c.execute_batch("DROP INDEX maintenance_batches_trigger; PRAGMA user_version=22;")
+        .unwrap();
+    drop(c);
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        MemoryStore::acquire(&path, &locator(), None),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    ));
+    assert!(matches!(
+        MemoryStore::open_managed(&path, scope.clone()),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    ));
+    assert!(matches!(
+        MemoryStore::open_managed_read_only(&path, scope),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    ));
+    assert_eq!(
+        MemoryStore::reset_locator(&path, &locator()),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    );
+    assert_eq!(
+        MemoryStore::retire_locator(&path, &locator()),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn retirement_schema_and_reserved_writer_boundaries() {
     let (d, mut s) = fixture();
     originals(&mut s, 0, "A", &["a", "b"]);
@@ -1165,7 +1263,7 @@ fn retirement_schema_and_reserved_writer_boundaries() {
             0
         );
     }
-    assert_eq!(SCHEMA_VERSION, 22);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert_eq!(om_core::BINDING_API_VERSION, 35);
     for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();

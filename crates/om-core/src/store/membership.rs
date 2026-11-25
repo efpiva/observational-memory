@@ -444,6 +444,13 @@ impl MemoryStore {
             ),
         )?;
         let last = latest_progress(&tx, &self.scope_key, s.processing_start, kind, &mut w)?;
+        let committed = batch_for_trigger(
+            &tx,
+            &self.scope_key,
+            s.processing_start,
+            kind,
+            &trigger_digest,
+        )?;
         if let Some(prior_id) = attempt_for_trigger(
             &tx,
             &self.scope_key,
@@ -460,6 +467,9 @@ impl MemoryStore {
                 &mut w,
             )?
             .ok_or(StoreError::InvalidStoredData)?;
+            if prior.batch_id != committed {
+                return Err(StoreError::InvalidStoredData);
+            }
             if let Some(batch_id) = &prior.batch_id {
                 let batch = read_batch(&tx, &self.scope_key, s.processing_start, batch_id, &mut w)?
                     .ok_or(StoreError::InvalidStoredData)?;
@@ -471,6 +481,9 @@ impl MemoryStore {
             // Reclaim the unique unpublished trigger slot, not its revision or
             // any committed receipt. Latest-attempt fencing rejects old proposals.
             tx.execute("DELETE FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND attempt_id=?4", params![self.scope_key, s.processing_start as i64, kind_name(kind), prior_id])?;
+        }
+        if committed.is_some() {
+            return Err(StoreError::InvalidStoredData);
         }
         let attempt = MaintenanceAttempt {
             scope: self.scope.clone(),
@@ -610,6 +623,60 @@ fn validate_attempt(a: &MaintenanceAttempt, scope: &ScopeIdentity) -> Result<()>
     }
     Ok(())
 }
+const BATCH_FOR_TRIGGER_SQL: &str = "SELECT CASE WHEN typeof(batch_id)='text' AND length(CAST(batch_id AS BLOB))<=1024 THEN batch_id END FROM maintenance_batches INDEXED BY maintenance_batches_trigger WHERE scope=?1 AND processing_start=?2 AND json_extract(CASE WHEN json_valid(result) THEN result END,'$.attempt.kind')=json_extract(?3,'$') AND json_extract(CASE WHEN json_valid(result) THEN result END,'$.attempt.trigger_digest')=?4 LIMIT 1";
+
+/// One indexed durable-result lookup, independent of the mutable attempt row.
+/// The result envelope owns the caller-supplied batch ID; never derive it from
+/// the trigger or attempt ID. The unique index also bounds this read to one row.
+pub(super) fn batch_for_trigger(
+    c: &Connection,
+    key: &str,
+    window: u64,
+    kind: RecordKind,
+    trigger: &str,
+) -> Result<Option<String>> {
+    let id: Option<String> = c
+        .query_row(
+            BATCH_FOR_TRIGGER_SQL,
+            params![key, window as i64, encode(&kind)?, trigger],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if id.as_ref().is_some_and(|id| !valid_id(id)) {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod trigger_query_tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_batch_trigger_lookup_is_an_exact_index_search() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        let mut stmt = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {BATCH_FOR_TRIGGER_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(
+                params![
+                    "scope",
+                    0,
+                    encode(&RecordKind::Reflection).unwrap(),
+                    "trigger"
+                ],
+                |r| r.get(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].contains("SEARCH maintenance_batches USING INDEX maintenance_batches_trigger (scope=? AND processing_start=? AND <expr>=? AND <expr>=?)"), "{plan:?}");
+    }
+}
+
 /// The schema has one slot per trigger. Resolve it through the typed attempt
 /// reader before deciding whether it has a durable publication checkpoint.
 pub(super) fn attempt_for_trigger(

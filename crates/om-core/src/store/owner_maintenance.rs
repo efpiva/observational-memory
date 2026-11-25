@@ -228,6 +228,7 @@ impl MemoryStore {
             .as_bytes()],
         );
         let last = lookup(&tx, &graph, &s.owner, s.window, kind, None, &mut w)?;
+        let committed = membership::batch_for_trigger(&tx, &graph, s.window.get(), kind, &trigger)?;
         if let Some(prior_id) =
             membership::attempt_for_trigger(&tx, &graph, s.window.get(), kind, &trigger)?
         {
@@ -241,6 +242,9 @@ impl MemoryStore {
                 &mut w,
             )?
             .ok_or(StoreError::InvalidStoredData)?;
+            if prior.batch_id != committed {
+                return Err(StoreError::InvalidStoredData);
+            }
             if let Some(batch_id) = &prior.batch_id {
                 let batch = read_batch(&tx, &graph, &s.owner, s.window, batch_id, current, &mut w)?
                     .ok_or(StoreError::InvalidStoredData)?;
@@ -253,6 +257,9 @@ impl MemoryStore {
             // unpublished slot; retain terminal receipts. Read the latest revision
             // before deletion so even a same-trigger redo fences every old proposal.
             tx.execute("DELETE FROM maintenance_attempts WHERE scope=?1 AND processing_start=?2 AND kind=?3 AND attempt_id=?4", params![graph, s.window.get() as i64, kind_code(kind), prior_id])?;
+        }
+        if committed.is_some() {
+            return Err(StoreError::InvalidStoredData);
         }
         let a = OwnerMaintenanceAttempt {
             owner: s.owner.clone(),
