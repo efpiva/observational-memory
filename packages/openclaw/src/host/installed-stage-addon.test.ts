@@ -11,6 +11,8 @@ import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import type { CapturedOwnerMemoryInput, RenderOwnerCurrentMemoryResult, SelectOwnerMemoryOrientationResult } from "@efpiva/observational-memory/bridge";
 import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import type { OwnerMaintenanceProposal } from "../../../core/src/owner-maintenance-wire.ts";
+import { finalizeOwnerMaintenanceProposal } from "../../../core/src/owner-maintenance-finalization.ts";
+import { captureInstalledMaintenance, validateInstalledMaintenance } from "../../../core/src/owner-maintenance-candidate.ts";
 import type { BackfillSetup, HistoricalDescriptor, HistoricalEntry, HistoricalObserverInput, MemoryRecord, ObserverInput, OwnerReflectorPage, RuntimeResult } from "@efpiva/observational-memory/runtime-store";
 import { renderOwnerCurrentMemory, selectOwnerMemoryOrientation } from "../../../core/src/owner-memory-view.ts";
 import { descriptor, ownTurn } from "./capture-data.ts";
@@ -647,6 +649,50 @@ async function seedMixedMaintenance(f: Awaited<ReturnType<typeof fixture>>) {
   ok(await f.store.commitInstalledObserver({ ...f.owned,batchId:"maintenance-live",input:live,records:["live-a","live-b"].map(id=>record(id,{kind:"observation",sources:[live.messages[0].binding.source]})) }));
   ok(await f.store.commitOwnerReflector({ ...f.scoped,batchId:"maintenance-reflect-live",input:await f.page(),records:[record("reflection-live",{kind:"reflection",observationIds:["live-a","live-b"]})] }));
 }
+test("owner finalization store: real recorder conversion compares once, stays read-only and saves the unchanged exact proposal for both kinds", async () => {
+  for (const kind of ["observation", "reflection"] as const) {
+    const f = await fixture(true);
+    try {
+      function clean(id: string, derivation: MemoryRecord["derivation"]): MemoryRecord {
+        const r = record(id, derivation); return { ...r, text: `${id} synthetic before `.repeat(100), metadata: { ...r.metadata,
+          proposedClassification: { kind: "not_configured" }, admittedClassification: { kind: "not_configured" } } };
+      }
+      const accepted = await f.ready();
+      ok(await f.store.commitInstalledObserver({ ...f.owned, batchId: "finalize-seed", input: accepted,
+        records: ["one", "two", "unused"].map(id => clean(id, { kind: "observation", sources: [accepted.messages[0].binding.source] })) }));
+      ok(await f.store.commitOwnerReflector({ ...f.scoped, batchId: "finalize-reflect", input: await f.page(),
+        records: ["r1", "r2", "unused-r"].map(id => clean(id, { kind: "reflection", observationIds: ["one", "two"] })) }));
+      const view = await ownerView(f), request = { ...view, stage: "installed_maintenance" as const, recordKind: kind, classificationMode: "not_configured" as const,
+        pressureTokens: "100000", targetTokens: "1", maxCandidates: 2, maxCandidateTextBytes: 65536, maxOrientationRecords: 64, maxOrientationTextBytes: 65536, maxOutputBytes: maxBytes };
+      const result = await native.prepareInstalledMaintenanceCandidate(request); if (result.status !== "candidate") assert.fail(JSON.stringify(result));
+      const { recorder, ...candidate } = result, [first, second] = candidate.recorderRequest.references.map(r => r.id);
+      const captured = validateInstalledMaintenance(JSON.stringify(candidate), captureInstalledMaintenance(request)).captured;
+      const memberships = ok(await f.store.readOwnerMemberships({ ...f.scoped, owner: view.snapshot.owner, window: view.snapshot.window, cut: view.snapshot.cut, headers: view.snapshot.active.map(p => p.header) }));
+      assert.equal((await recorder.submit(JSON.stringify({ outcome: "complete", additions: [{ localKey: second, text: "short", importance: "high", proposedClassification: { state: "not_configured" }, parentIds: [second, first] }], changes: [
+        { recordId: first, action: { action: "remove", reason: "superseded", rationale: "synthetic", replacements: [{ kind: "addition", localKey: second }, { kind: "existing", id: second }] } },
+        { recordId: second, action: { action: "remove", reason: "superseded", rationale: "synthetic", replacements: [{ kind: "addition", localKey: second }] } }] }))).status, "complete");
+      const draft = await recorder.finish("clean"); if (draft.status !== "draft") assert.fail();
+      const attempt = ok(await f.store.beginOwnerMaintenance({ ...f.scoped, snapshot: view.snapshot, kind, attemptId: `${kind}-finalize`, identity: maintenanceIdentity() }));
+      const before = readFileSync(f.databasePath); let calls = 0;
+      const finalized = await finalizeOwnerMaintenanceProposal({ request, candidate, draft, recorded: captured,
+        fullReads: memberships.map(membership => ({ membership, body: view.bodies.find(b => b.header.id === membership.record.header.id)! })), attempt,
+        batchId: `${kind}-finalize-batch`, additionIds: [{ localKey: second, id: `${kind}-durable` }], policyRevision: "synthetic-policy-v1",
+        admissions: [{ localKey: second, admission: { proposed: { kind: "not_configured" }, admitted: { kind: "not_configured" } } }] },
+      { async compareOwnerMaintenance(input) { calls++; assert.deepEqual(input.supportBodies.map(b => b.header.id), [second, first]); return native.compareOwnerMaintenance(input); } });
+      assert.equal(calls, 1); assert.deepEqual(readFileSync(f.databasePath), before, "the finalizer performs no store effect");
+      const saved = ok(await f.store.publishOwnerMaintenance({ ...f.scoped, proposal: finalized.proposal, expectedComparedDigest: finalized.expectedComparedDigest }));
+      assert.deepEqual(saved.addedIds, [`${kind}-durable`]); assert.equal(saved.digest, finalized.expectedComparedDigest);
+      const reopened = loadNativeBinding(addon).runtimeStore;
+      assert.deepEqual(ok(await reopened.readOwnerMaintenanceBatch({ ...f.scoped, owner: view.snapshot.owner, window: view.snapshot.window,
+        batchId: finalized.proposal.batchId, expectedDigest: finalized.expectedComparedDigest })), saved);
+      const after = await ownerView(f, reopened), rendered = await native.renderOwnerCurrentMemory(after); if (rendered.status !== "owner_rendered") assert.fail();
+      assert.deepEqual(pressureSummary(rendered), finalized.comparison.hypotheticalAfter);
+      const added = after.bodies.find(b => b.header.id === `${kind}-durable`)!; assert.deepEqual(added.record, finalized.proposal.additions[0]);
+      assert.deepEqual(await ownerView(f, reopened, view.snapshot.cut), view);
+    } finally { f.clean(); }
+  }
+});
+
 test("owner maintenance store: actual compare-save-reopen-render both kinds with mixed history/live and retained fixed cuts",async()=>{
   for(const kind of ["observation","reflection"] as const) {
     const f=await fixture();

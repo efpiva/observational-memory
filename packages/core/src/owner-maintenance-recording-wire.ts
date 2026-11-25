@@ -78,7 +78,7 @@ export function captureOwnerFullReads(input: unknown, c: CapturedOwnerMaintenanc
   // Rust owns atomic registration/refusal. Validate a claimed success against
   // compact captured references afterward, then discard the exact read bodies.
   const json=text(JSON.stringify({wireVersion:3,profile:"installed_owner_maintenance_v1",identity:i,reads}),OWNER_MAINTENANCE_INPUT_BYTES,false);
-  return {json,references};
+  return {json,references,reads:Object.freeze(reads)};
 }
 export function validateOwnerMaintenanceReply(input: unknown, operation: "registerFullReads" | "preflight" | "submit" | "finish", c: CapturedOwnerMaintenanceRecorder, ending?: RecorderTerminal): PreflightResult | MaintenanceSubmitResult | OwnerMaintenanceFinishResult {
   const parsed=canonicalReply(input,RECORDING_BYTES);
