@@ -658,7 +658,7 @@ type InstalledMaintenancePayload = Readonly<{
   candidate:OwnerMaintenanceCandidate;recorder:OwnerMaintenanceRecorder;scope:PolicyScope;
   request:ReturnType<typeof maintenanceDisclosureRequest>;policy:PolicyBoundary;host:PolicyHost;
   prepared:MaintenancePrepared;index:Awaited<ReturnType<typeof createSessionOwnerIndex>>;
-  signal:AbortSignal;configuration:string;consumer:symbol;live():void;claim(id:string):void;dispose():Promise<void>;
+  signal:AbortSignal;configuration:string;consumer:symbol;live():void;claim(id:string):void;quiesce():Promise<void>;dispose():void;
   supervise<T>(operation:()=>Promise<T>):Promise<T>;
 }>;
 const maintenanceIssuer=Symbol("installed-maintenance"),maintenanceConsumers=new WeakMap<object,symbol>();
@@ -666,7 +666,7 @@ let consumeInstalledMaintenance:(ticket:PreparedInstalledMaintenance,consumer:sy
 class PreparedInstalledMaintenance {
   #payload:InstalledMaintenancePayload|undefined;
   constructor(token:symbol,payload:InstalledMaintenancePayload){if(token!==maintenanceIssuer)throw Error("OM_INSTALLED_MAINTENANCE_REFUSED");this.#payload=payload;Object.freeze(this);}
-  async dispose(){const p=this.#payload;this.#payload=undefined;await p?.dispose();}
+  async dispose(){const p=this.#payload;this.#payload=undefined;try{await p?.quiesce();}finally{p?.dispose();}}
   static {consumeInstalledMaintenance=(ticket,consumer)=>{
     if(!ticket||typeof ticket!=="object"||!(#payload in ticket)||!(ticket instanceof PreparedInstalledMaintenance))throw Error("OM_INSTALLED_MAINTENANCE_REFUSED");
     const p=ticket.#payload;if(!p||p.consumer!==consumer)throw Error("OM_INSTALLED_MAINTENANCE_REFUSED");ticket.#payload=undefined;
@@ -728,7 +728,7 @@ export async function prepareSessionInstalledMaintenance(input:InstalledMaintena
     await renew();
     const payload:InstalledMaintenancePayload=Object.freeze({candidate:prepared.candidate,recorder:prepared.candidate.recorder,scope,request,policy:guarded,host,prepared,index,
       consumer,signal:input.signal,configuration:JSON.stringify(config),live,claim(id){if(invocationId)return refuse();invocationId=id;},supervise:input.supervise,
-      async dispose(){prepared.dispose();await index!.dispose();policy!.dispose();}});
+      quiesce:()=>index!.dispose(),dispose(){prepared.dispose();policy!.dispose();}});
     return Object.freeze({kind:"prepared" as const,prepared:new PreparedInstalledMaintenance(maintenanceIssuer,payload)});
   }catch(error){prepared.dispose();await index?.dispose();policy?.dispose();throw error;}
 }
@@ -902,6 +902,7 @@ export function createNativeStageWorkers(input: {
     const revoke = () => inv.close("POLICY_REFUSED");
     installed?.signal.addEventListener("abort", revoke, { once: true });
     const deadline = setTimeout(() => inv.close("TIMEOUT"), timeoutMs);
+    const execute = async (): Promise<WorkerResult> => {
     try {
       if (disposed || signal.aborted) shutdown();
       if (options.signal?.aborted) cancel();
@@ -988,7 +989,7 @@ export function createNativeStageWorkers(input: {
           inv.ledger=createMaintenanceInputLedger({candidate:ownerMaintenance.candidate,maxTurns:config.work.maxModelTurns});
           const search=await createInstalledMaintenanceSearch({maintenance:ownerMaintenance.prepared,index:ownerMaintenance.index,config,signal:controller.signal,live:ownerMaintenance.live});
           inv.installedTools=await createInstalledMaintenanceReadTool({prepared:ownerMaintenance.prepared,scope:{...ownerMaintenance.scope,nativeGeneration:ownerMaintenance.scope.nativeGeneration??null},worker:{agentId:selected.worker.agentId,...route},invocationId:id,ledger:inv.ledger,host:ownerMaintenance.host,
-            current(){ownerMaintenance.live();if(inv.reason||controller.signal.aborted||disposed)throw Error("om_worker_closed");},
+            current(){ownerMaintenance.live();if(inv.reason||controller.signal.aborted||disposed||signal.aborted||options.signal?.aborted||ownerMaintenance.signal.aborted)throw Error("om_worker_closed");},
             admit(){if(!inv.admission)throw Error("om_worker_closed");},search});
         }
         if (inv.maintenance || inv.installedTools) {
@@ -1104,16 +1105,33 @@ export function createNativeStageWorkers(input: {
       if (guarded.status !== "allowed") { inv.close("POLICY_REFUSED"); return failure(inv.reason!); }
       return inv.reason ? failure(inv.reason) : guarded.value;
     } catch { inv.close("NATIVE_FAILURE"); return failure(inv.reason!); }
-    finally {
-      inv.close();
-      if (!installed) inv.recorder?.abandon();
-      await Promise.allSettled([...inv.issued]);
-      if (installed) { inv.recorder?.abandon(); if ("recorder" in installed && inv.recorder !== installed.recorder) installed.recorder.abandon(); }
-      inv.installedTools?.dispose();if(ownerMaintenance)await ownerMaintenance.dispose();
+    };
+    let tornDown = false;
+    function teardown() {
+      if (tornDown) return; tornDown = true;
+      inv.installedTools?.dispose(); ownerMaintenance?.dispose();
       invocations.delete(id); ownedPolicy?.dispose(); clearTimeout(deadline);
       signal.removeEventListener("abort", shutdown); options.signal?.removeEventListener("abort", cancel);
       installed?.signal.removeEventListener("abort", revoke);
     }
+    let handoff: Awaited<ReturnType<NonNullable<Invocation["installedTools"]>["prepareHandoff"]>> | undefined;
+    try {
+      const result = await execute();
+      inv.close();
+      if (!installed) inv.recorder?.abandon();
+      await Promise.allSettled([...inv.issued]);
+      if (installed) { inv.recorder?.abandon(); if ("recorder" in installed && inv.recorder !== installed.recorder) installed.recorder.abandon(); }
+      // Settle all awaited teardown before acquiring the final cumulative grant.
+      // Drafts and read/delivery evidence remain private until synchronous release.
+      if (ownerMaintenance) await ownerMaintenance.quiesce();
+      if (ownerMaintenance && result.status === "finished") {
+        handoff = await inv.installedTools!.prepareHandoff();
+        if (inv.reason) return failure(inv.reason);
+        return handoff.release(result, teardown);
+      }
+      return inv.reason ? failure(inv.reason) : result;
+    } catch { return failure(inv.reason ?? (ownerMaintenance ? "POLICY_REFUSED" : "NATIVE_FAILURE")); }
+    finally { teardown(); handoff?.dispose(); }
   }
   const worker=Object.freeze({
     toolFactory, toolOptions, inputObserver, messageObserver: ownedMessage,
@@ -1150,7 +1168,7 @@ export function createNativeStageWorkers(input: {
     runInstalledMaintenance(ticket:PreparedInstalledMaintenance):Promise<NativeInstalledMaintenanceResult>{
       let installed:InstalledMaintenancePayload;try{installed=consumeInstalledMaintenance(ticket,maintenanceConsumer);}catch{return Promise.resolve(failure("POLICY_REFUSED"));}
       let run:Promise<NativeInstalledMaintenanceResult>;
-      try{run=installed.supervise(()=>perform(undefined,installed.policy,{},"maintenance",installed) as Promise<NativeInstalledMaintenanceResult>);}catch{run=installed.dispose().then(()=>failure("POLICY_REFUSED"));}
+      try{run=installed.supervise(()=>perform(undefined,installed.policy,{},"maintenance",installed) as Promise<NativeInstalledMaintenanceResult>);}catch{run=installed.quiesce().then(()=>failure("POLICY_REFUSED")).finally(()=>installed.dispose());}
       runs.add(run);void run.then(()=>runs.delete(run),()=>runs.delete(run));return run;
     },
     runMaintenance(request: MaintenanceCandidateRequest, access: SessionScopeAccess, options: NativeStageOptions = {}): Promise<NativeMaintenanceResult> {

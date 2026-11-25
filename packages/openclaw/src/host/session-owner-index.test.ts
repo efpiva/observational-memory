@@ -22,7 +22,7 @@ import { createPolicyBoundary } from "../policy/boundary.ts";
 import { standalonePolicyFactory } from "../policy/standalone.ts";
 import { responsesToolId } from "../responses-content.ts";
 import type { InstalledMaintenanceToolDeliveryRequest, PolicyHost } from "@efpiva/observational-memory/policy/types";
-import { createNativeStageWorkers } from "../workers.ts";
+import { createNativeStageWorkers, prepareSessionInstalledMaintenance } from "../workers.ts";
 import { driveMaintenance } from "../maintenance-worker-test-fixture.ts";
 import type { Context } from "../maintenance-worker-test-fixture.ts";
 
@@ -181,6 +181,46 @@ test("installed worker reauthorizes each delivered source owner independently be
     await c.call("record_observation_maintenance",{outcome:"complete",additions:[],changes:[]});c.turn([]);return c.finish();},store=>({...store,async readMemoryOwnerBinding(r){const reply=await store.readMemoryOwnerBinding(r);
       if(revoke&&r.scope.nativeGeneration===null&&reply.status==="ok"){checks++;return {...reply,result:{...reply.result,activeWindow:"2"}};}return reply;}}));
   try{const before=await readFile(f.f.scoped.databasePath),result=await f.runner.runInstalledMaintenance(await f.ticket());assert.equal(result.status,"error");assert.ok(checks>0);assert.deepEqual(await readFile(f.f.scoped.databasePath),before);}finally{await f.close();}
+});
+
+test("installed worker final handoff rechecks delivered source authority after outer renewals and awaited teardown",async()=>{
+  // All policy, lifecycle, model and embedding operations are local synthetic
+  // doubles. Only status is asserted on refusal; no protected output is shown.
+  for(const mode of ["allowed","outer-denial","teardown-denial"] as const){
+    let finished=false,sourceAfterFinish=false,armed=false,denied=false,teardownEntered=false,lateChecks=0;
+    const f=await installedWorker("observation",async c=>{
+      await c.call("read_memory",{ids:["historical"]});
+      await c.call("record_observation_maintenance",{outcome:"complete",additions:[],changes:[]});c.turn([]);return c.finish();
+    },store=>({...store,async readMemoryOwnerBinding(r){
+      const reply=await store.readMemoryOwnerBinding(r);
+      if(finished&&r.scope.nativeGeneration===null){sourceAfterFinish=true;if(armed)lateChecks++;}
+      if(denied&&r.scope.nativeGeneration===null&&reply.status==="ok")return {...reply,result:{...reply.result,activeWindow:"2"}};
+      return reply;
+    }}),false);
+    try{
+      const resolver=f.f.f.api.runtime.modelConfig.resolveDefaultModelForAgent;
+      f.f.f.api.runtime.modelConfig.resolveDefaultModelForAgent=function(...args:any[]){
+        if(sourceAfterFinish){armed=true;if(mode==="outer-denial")denied=true;}
+        return resolver.apply(this,args);
+      };
+      const input={...f.a.input,recordKind:"observation" as const,loadRendering:async()=>native,
+        loadCandidate:async()=>({...native,async prepareInstalledMaintenanceCandidate(r:Parameters<typeof native.prepareInstalledMaintenanceCandidate>[0]){
+          const c=await native.prepareInstalledMaintenanceCandidate(r);if(c.status!=="candidate")return c;
+          return {...c,recorder:{...c.recorder,async finish(...args:Parameters<typeof c.recorder.finish>){const result=await c.recorder.finish(...args);finished=true;return result;}}};
+        }}),
+        subscribe(invalidate:()=>void){const unsubscribe=f.a.input.subscribe(invalidate);return ()=>{
+          unsubscribe();
+          if(armed&&!teardownEntered){teardownEntered=true;if(mode==="teardown-denial")denied=true;}
+        };}};
+      const ticket=await prepareSessionInstalledMaintenance(input,f.runner);assert.equal(ticket.kind,"prepared");if(ticket.kind!=="prepared")assert.fail();
+      const before=await readFile(f.f.scoped.databasePath),result=await f.runner.runInstalledMaintenance(ticket.prepared);
+      assert.equal(armed,true);assert.equal(teardownEntered,true);assert.ok(lateChecks>0,"source grant must be checked after the outer attachment renewals");
+      assert.equal(result.status,mode==="allowed"?"finished":"error");
+      if(result.status==="finished"){assert.equal(result.fullReads.length,1);assert.ok(result.delivery.evidence.some(e=>e.kind==="terminal_source"));}
+      else assert.deepEqual(result,{status:"error",code:"POLICY_REFUSED"});
+      assert.deepEqual(await readFile(f.f.scoped.databasePath),before);
+    }finally{await f.close();}
+  }
 });
 
 test("installed worker accounts and guards an explicitly unavailable search without embedding traffic",async()=>{

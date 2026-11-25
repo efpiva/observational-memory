@@ -67,8 +67,10 @@ async function prepareReadTool(input: ReadToolInput) {
   }
   // Retain actual host receivers, but put the exact method-owned request behind
   // the boundary. Neither tool arguments nor the model can supply a grant.
-  async function guard<T>(bound: PolicyScope, request: GuardRequest, effect: () => Promise<T>): Promise<T> {
+  type HandoffFence = { check(): void; dispose(): void };
+  async function guard<T>(bound: PolicyScope, request: GuardRequest, effect: () => Promise<T>, retained?: HandoffFence[]): Promise<T> {
     await renew(); current();
+    let invalidated = false;
     const host: PolicyHost = {
       apiVersion: 3, installedMaintenanceDisclosureVersion: input.host.installedMaintenanceDisclosureVersion,
       installedMaintenanceToolDeliveryVersion: input.host.installedMaintenanceToolDeliveryVersion,
@@ -77,14 +79,17 @@ async function prepareReadTool(input: ReadToolInput) {
       authorizeAccess(binding) { current(); return same(binding.request, request) && same(binding.context.scope, bound)
         ? input.host.authorizeAccess(binding) : { status: "denied" }; },
       attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }),
-      subscribeInvalidation(s, invalidate) { current(); return input.host.subscribeInvalidation(s, invalidate); },
+      subscribeInvalidation(s, invalidate) { current(); return input.host.subscribeInvalidation(s, () => { invalidated = true; invalidate(); }); },
     };
     const made = createPolicyBoundary(bound, host, input.policyFactory);
     if (made.status !== "allowed") return refuse();
+    // Keep every final grant's invalidation fence alive across later grants and
+    // synchronous teardown. The flag survives our own boundary disposal.
+    retained?.push({ check() { input.current(); if (invalidated) return refuse(); }, dispose: () => made.value.dispose() });
     try {
       const result = await made.value.guard(request, async () => { await renew(); current(); return effect(); });
       current(); if (result.status !== "allowed") return refuse(); return result.value;
-    } finally { made.value.dispose(); }
+    } finally { if (!retained) made.value.dispose(); }
   }
   function capacity(extra?: unknown) {
     const metadata = { evidence: [...evidence.values()], manifests: [...sourceManifests], receipts, cursors: [...cursors.values()].map(t => ({ ...t, visited: [...t.visited] })), extra };
@@ -99,14 +104,14 @@ async function prepareReadTool(input: ReadToolInput) {
       contentDigest: deliveryCommitment(delivery), classification: { kind: "not_configured" } }]);
     return immutable({ action: "installed_maintenance_tool_delivery", manifest, delivery });
   }
-  async function authorize<T>(receipt: Receipt, effect: () => Promise<T>) {
+  async function authorize<T>(receipt: Receipt, effect: () => Promise<T>, retained?: HandoffFence[]) {
     const sources = receipt.keys.map(k => evidence.get(k) ?? refuse()).filter((e): e is Extract<MaintenanceDeliveryEvidence, { kind: "terminal_source" }> => e.kind === "terminal_source");
     async function source(at: number): Promise<T> {
       if (at === sources.length) { await renew(); current(); return effect(); }
       const e = sources[at], bound = policyScope(recorderScope(e.scope, true));
-      return guard(bound, request(receipt, "source", e.key), () => source(at + 1));
+      return guard(bound, request(receipt, "source", e.key), () => source(at + 1), retained);
     }
-    return guard(scope, request(receipt, "owner"), () => source(0));
+    return guard(scope, request(receipt, "owner"), () => source(0), retained);
   }
   function remember(e: MaintenanceDeliveryEvidence, manifest?: InputManifest) {
     const prior = [...evidence.values()].find(p => p.kind === e.kind && ("id" in p && "id" in e ? p.id === e.id
@@ -159,6 +164,32 @@ async function prepareReadTool(input: ReadToolInput) {
     dispose: close,
     /** Clean-terminal renewal is content-free and does not claim consumption. */
     async renew() { try { await guard(scope, initial, async () => undefined); for (const receipt of receipts) await authorize(receipt, async () => undefined); current(); } catch { close(); return refuse(); } },
+    /** Acquire only after the worker's outer renewals and awaited teardown.
+     * No protected value leaves here. The one-shot synchronous release covers
+     * later promise continuations, all delivered grants and final cleanup. */
+    async prepareHandoff() {
+      const retained: HandoffFence[] = []; let used = false;
+      function dispose() { for (const fence of retained) fence.dispose(); }
+      try {
+        await guard(scope, initial, async () => undefined, retained);
+        for (const receipt of receipts) await authorize(receipt, async () => undefined, retained);
+        current();
+        return Object.freeze({
+          release<T>(value: T, teardown: () => void): T {
+            try {
+              if (used) return refuse(); used = true;
+              current(); for (const fence of retained) fence.check();
+              teardown(); dispose();
+              // Teardown may synchronously invalidate a different grant. Check
+              // all retained flags even after their subscriptions are removed.
+              for (const fence of retained) fence.check();
+              return value;
+            } finally { dispose(); }
+          },
+          dispose() { used = true; dispose(); },
+        });
+      } catch { dispose(); close(); return refuse(); }
+    },
     fullReads() { current(); return Object.freeze([...supports.values()]); },
     async feedback(callId: string, name: string, result: unknown) {
       try { admit(); await guard(scope, initial, async()=>undefined); for(const receipt of receipts) await authorize(receipt,async()=>undefined);
