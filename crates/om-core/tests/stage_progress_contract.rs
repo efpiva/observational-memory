@@ -912,7 +912,7 @@ fn missing_corrupt_and_unsupported_progress_refuses_and_never_reinitializes_on_r
         assert_eq!(s.scope(),&scope);assert!(s.prepare_observer(0,MAX_STAGE_INPUT_BYTES).is_err());
         assert!(MemoryStore::reset_locator(&d.path().join("memory.sqlite"),&locator()).is_err());
     }
-    for version in 1..=8 {
+    for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();
         drop(s);
         db(&d).pragma_update(None, "user_version", version).unwrap();

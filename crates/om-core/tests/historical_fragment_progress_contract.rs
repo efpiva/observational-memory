@@ -904,7 +904,7 @@ fn immediate_sqlite_contention_does_not_install_or_retry() {
 
 #[test]
 fn all_earlier_development_schemas_refuse_without_writes() {
-    for version in 1..=14 {
+    for version in 1..SCHEMA_VERSION {
         let (dir, s, _, _) = fixture(0);
         let scope = s.scope().clone();
         drop(s);

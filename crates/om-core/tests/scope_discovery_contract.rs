@@ -164,7 +164,7 @@ fn absent_and_foreign_storage_are_distinct_and_never_created_or_migrated() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
     let db = Connection::open(&path).unwrap();
-    for version in [1, 7] {
+    for version in 1..SCHEMA_VERSION {
         db.pragma_update(None, "user_version", version).unwrap();
         let before = std::fs::read(&path).unwrap();
         assert_eq!(

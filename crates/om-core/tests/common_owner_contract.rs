@@ -568,7 +568,7 @@ fn owner_and_window_metadata_are_strict_and_lossless() {
 
 #[test]
 fn every_prior_schema_is_refused_without_mutating_synthetic_rows_or_bytes() {
-    for version in 1..=15 {
+    for version in 1..SCHEMA_VERSION {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.sqlite");
         let db = Connection::open(&path).unwrap();
