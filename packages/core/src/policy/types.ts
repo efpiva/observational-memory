@@ -56,7 +56,7 @@ export interface ManifestItem {
 export type InputManifest = readonly ManifestItem[];
 export type GuardAction =
   | "source_access" | "record_access" | "search_rank" | "model_request"
-  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure" | "commit";
+  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure" | "installed_maintenance_tool_delivery" | "commit";
 export interface EmbeddingProfileBinding {
   readonly protocol: "openai-compatible";
   readonly provider: string;
@@ -145,8 +145,32 @@ export interface InstalledMaintenanceDisclosureRequest {
     readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
   };
 }
-export type GuardRequest = EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | InstalledReflectorDisclosureRequest | InstalledMaintenanceDisclosureRequest | {
-  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure">;
+/** Content-free cumulative commitments. Owner evidence has no source generation. */
+export type MaintenanceDeliveryEvidence = {
+  readonly kind: "owner_record"; readonly key: string; readonly owner: MemoryOwner;
+  readonly window: string; readonly cut: string; readonly id: string; readonly recordKind: "observation" | "reflection";
+  readonly integrityDigest: string; readonly payloadDigest: string; readonly membershipDigest: string;
+  readonly classification: { readonly kind: "not_configured" };
+  readonly nodeDigest: string; readonly nodeBytes: number;
+} | {
+  readonly kind: "terminal_source"; readonly key: string; readonly scope: import("../runtime-store.ts").RuntimeScope;
+  readonly sourceId: string; readonly sourceDigest: string; readonly originDigest: string;
+  readonly containerDigest: string; readonly manifestDigest: string; readonly nodeDigest: string; readonly nodeBytes: number;
+};
+/** Dynamic exact-tool delivery, independent of initial candidate and read grants. */
+export interface InstalledMaintenanceToolDeliveryRequest {
+  readonly action: "installed_maintenance_tool_delivery";
+  readonly manifest: InputManifest;
+  readonly delivery: {
+    readonly version: 1; readonly initial: InstalledMaintenanceDisclosureRequest;
+    readonly invocationId: string; readonly callId: string; readonly projectedCallId: string; readonly tool: "read_memory";
+    readonly argumentsDigest: string; readonly outputBytes: number; readonly outputDigest: string;
+    readonly evidence: readonly MaintenanceDeliveryEvidence[]; readonly evidenceDigest: string;
+    readonly part: "owner" | "source"; readonly selected: string | null;
+  };
+}
+export type GuardRequest = InstalledMaintenanceToolDeliveryRequest | EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | InstalledReflectorDisclosureRequest | InstalledMaintenanceDisclosureRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure" | "installed_maintenance_tool_delivery">;
   readonly manifest: InputManifest;
   readonly proposed?: Classification;
 };
@@ -201,6 +225,7 @@ export interface PolicyHost {
   readonly installedObserverDisclosureVersion?: 1;
   readonly installedReflectorDisclosureVersion?: 1;
   readonly installedMaintenanceDisclosureVersion?: 1;
+  readonly installedMaintenanceToolDeliveryVersion?: 1;
   resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
@@ -212,6 +237,7 @@ export interface Policy {
   readonly installedObserverDisclosureVersion?: 1;
   readonly installedReflectorDisclosureVersion?: 1;
   readonly installedMaintenanceDisclosureVersion?: 1;
+  readonly installedMaintenanceToolDeliveryVersion?: 1;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
   authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;

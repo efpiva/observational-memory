@@ -5,7 +5,12 @@ import type { CandidateSource, InstalledObserverCandidateRequest } from "@efpiva
 import { createNativeStageWorkers } from "../workers.ts";
 import type { NativeStageParams, NativeStageTool } from "../workers.ts";
 import { clean, responsesTurn } from "../stage-worker-test-fixture.ts";
-import { candidateManifestHash, inputHash } from "../worker-input.ts";
+import { candidateManifestHash, inputHash, observePreparedInput } from "../worker-input.ts";
+import { createMaintenanceInputLedger } from "../maintenance-worker-input.ts";
+import { createInstalledMaintenanceReadTool } from "../installed-maintenance-read-tool.ts";
+import { maintenanceDisclosureRequest } from "../policy/installed-maintenance-binding.ts";
+import { deliveryHash } from "../policy/maintenance-tool-delivery-binding.ts";
+import { standalonePolicyFactory } from "../policy/standalone.ts";
 import { ACCEPTED_MESSAGE_PROFILE } from "./source-content.ts";
 import { descriptor, ownTurn } from "./capture-data.ts";
 import { selectAcceptedBatchFields } from "./source-prepare.ts";
@@ -26,7 +31,7 @@ import type { HistoryIntakeSdk } from "./history-intake.ts";
 import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
 import { parseOmConfig } from "../config.ts";
 import { createPolicyBoundary } from "../policy/boundary.ts";
-import type { GuardRequest, PolicyHost, PolicyScope } from "@efpiva/observational-memory/policy/types";
+import type { GuardRequest, PolicyHost, PolicyScope, InstalledMaintenanceToolDeliveryRequest } from "@efpiva/observational-memory/policy/types";
 import { createInstalledExtractionDriver } from "../installed-extraction-driver.ts";
 import type { ServiceDriveContext } from "../service.ts";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store";
@@ -1956,12 +1961,16 @@ test("common installed Reflector: benign graph growth does not re-page or replac
 // registration capabilities. current() reuses the real attachment's placement,
 // configuration, exact installed mode and discovered-scope checks.
 function maintenanceInput(x: Awaited<ReturnType<typeof fixture>>, a: { readonly access: SessionAccess; readonly scope: RuntimeScope },
-  config = x.f.config, recordKind: "observation" | "reflection" = "observation", store = x.store) {
+  config = x.f.config, recordKind: "observation" | "reflection" = "observation", store = x.store, metadataCurrent = false) {
   const { access, scope } = a, configured = JSON.stringify(x.f.cfg);
   return { scope, identity: access.identity, store, config, recordKind, revision: "synthetic-maintenance",
     live() { if (access.signal.aborted || JSON.stringify(x.f.cfg) !== configured) throw Error("synthetic stale owner"); },
     async current() {
-      await access.verifyInstalledExtraction!(scope);
+      // Delivery tests exercise prepareSessionOwnerMaintenance's own installed
+      // mode proof on every renew. Avoid recursively doing that same proof in
+      // its placement callback as well; still verify the real discovered scope.
+      if (metadataCurrent) assert.ok((await access.discoverScopes()).some(s => JSON.stringify(s) === JSON.stringify(scope)));
+      else await access.verifyInstalledExtraction!(scope);
       const { stateRoot, agentId, nativeStoreId } = access.identity;
       return { storePath: x.f.legacyStore, placement: { stateRoot, agentId, nativeStoreId } };
     },
@@ -2147,6 +2156,197 @@ test("private owner maintenance: mismatched digest, kind or stage abandons the c
       assert.equal(abandoned, 1);
     }
     assert.deepEqual(await readFile(access.identity.databasePath), before);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+// Existing native accounting hooks, exercised synthetically without dispatch.
+async function privateDeliveryTool(prepared: Extract<Awaited<ReturnType<typeof prepareSessionOwnerMaintenance>>, { status: "prepared" }>, scope: RuntimeScope,
+  options: { cap?: number; deny?: "source" | "dynamic"; denySourceId?: string; legacyHost?: boolean; legacyPolicy?: boolean; cancelled?: () => boolean; substituteContext?: boolean; beforeGrant?: () => Promise<void> } = {}) {
+  const worker = { agentId: "private-maintenance-worker", provider: "synthetic", model: "synthetic" }, invocationId = "private-native-invocation";
+  const c = prepared.candidate, initial = maintenanceDisclosureRequest(c, { ...scope, nativeGeneration: scope.nativeGeneration ?? undefined }, worker);
+  const ledger = createMaintenanceInputLedger({ body: c.body, tools: c.tools, maxTurns: 64 });
+  const event = { runId: invocationId, sessionId: "private-worker-session", provider: worker.provider, model: worker.model, systemPrompt: c.systemPrompt, prompt: c.body,
+    historyMessages: [], imagesCount: 0, tools: c.tools.map(t => ({ name: t.name, parameters: t.inputSchema })) };
+  ledger.initial(event, observePreparedInput(event, c)); ledger.message({ message: { role: "user", content: [{ type: "text", text: c.body }] } });
+  const grants: InstalledMaintenanceToolDeliveryRequest[] = [], delivered: string[] = [], issued = new Set<string>(); let ordinal = 0;
+  const host: PolicyHost = { apiVersion: 3, installedMaintenanceDisclosureVersion: 1, ...(options.legacyHost ? {} : { installedMaintenanceToolDeliveryVersion: 1 }),
+    resolvePolicyContext(s) { return { scope: options.substituteContext ? { ...s, sessionId: "substituted" } : s, policyRevision: "synthetic-delivery", classificationMode: "not_configured", trustedCaller: "observational-memory" }; },
+    async authorizeAccess(binding) {
+      const r = binding.request;
+      if (r.action === "installed_maintenance_disclosure") return { status: deliveryHash("expected", r) === deliveryHash("expected", initial) ? "allowed" : "denied" };
+      if (r.action !== "installed_maintenance_tool_delivery") return { status: "denied" };
+      grants.push(r); const d = r.delivery; await options.beforeGrant?.();
+      const selected = d.evidence.find(e => e.key === d.selected);
+      return { status: deliveryHash("expected", d.initial) === deliveryHash("expected", initial) && d.invocationId === invocationId && issued.has(d.callId)
+        && d.tool === "read_memory" && options.deny !== "dynamic" && !(options.deny === "source" && d.part === "source")
+        && !(d.part === "source" && selected?.kind === "terminal_source" && selected.sourceId === options.denySourceId) ? "allowed" : "denied" };
+    }, attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  const policy = standalonePolicyFactory.create(), { installedMaintenanceToolDeliveryVersion: _dynamic, ...oldPolicy } = policy;
+  const tool = await createInstalledMaintenanceReadTool({ prepared, scope, worker, invocationId, host,
+    ...(options.legacyPolicy ? { policyFactory: { apiVersion: 3, create: () => oldPolicy } as const } : {}),
+    current() { if (options.cancelled?.()) throw Error("synthetic cancelled"); },
+    ledger: { claim: ledger.claim, fits: text => ledger.fits(text) && Buffer.byteLength(text) <= (options.cap ?? 16384), deliver(id, name, text) { delivered.push(text); ledger.deliver(id, name, text); } } });
+  const callable: NativeStageTool = tool; assert.equal(callable.label, "Read memory");
+  assert.throws(() => callable.prepareArguments({ ids: ["record"], scope }), /^Error: invalid_tool_arguments$/);
+  function issue(args: unknown) {
+    const callId = `call_private_${++ordinal}|fc_private_${ordinal}`; issued.add(callId);
+    const m = { provider: worker.provider, model: worker.model, contextTokenBudget: 131072 };
+    ledger.model(m, false); ledger.model(m, true);
+    ledger.message({ message: { role: "assistant", content: [{ type: "toolCall", id: callId, name: "read_memory", arguments: args }], api: "openai-responses", provider: worker.provider, model: worker.model, stopReason: "toolUse",
+      diagnostics: [{ type: "openai_responses_terminal", timestamp: 1, details: { eventType: "response.completed", stopReason: "toolUse", endTurn: "absent" } }],
+      usage: { input: 80, output: 20, cacheRead: 20, cacheWrite: 0, totalTokens: 120, usageReport: { state: "available" }, contextUsage: { state: "available", promptTokens: 100, totalTokens: 120 } } } });
+    return callId;
+  }
+  async function call(args: unknown, signal?: AbortSignal) {
+    const callId = issue(args), result = await callable.execute(callId, args, signal), text = result.content[0].text;
+    assert.equal(delivered.at(-1), text, "ledger receives exactly the returned text, not an estimate or alternate serialization");
+    ledger.message({ message: { role: "toolResult", toolCallId: callId, toolName: "read_memory", content: result.content, isError: false } });
+    const grant = grants.find(g => g.delivery.callId === callId)!;
+    assert.equal(grant.delivery.outputDigest, inputHash(text)); assert.equal(grant.delivery.outputBytes, Buffer.byteLength(text));
+    return JSON.parse(text);
+  }
+  return { tool, call, issue, grants, delivered, host };
+}
+
+test("private maintenance delivery: actual mixed-origin traversal, exact text accounting, bounded continuation and registered full support", async () => {
+  const x = await fixture(true, 2, true, true); let access: SessionAccess | undefined;
+  try {
+    for (const e of x.events) delete (e as { timestamp?: number }).timestamp;
+    x.events[1].message.content = "selected fragment only ".repeat(500);
+    const a = await x.attach(); access = a.access;
+    const scoped = { databasePath: access.identity.databasePath, scope: a.scope }, expected = ok(await x.store.readMemoryOwnerBinding(scoped)), owned = { ...scoped, expected };
+    await access.intakeHistory!(a.scope);
+    const whole = await access.prepareHistoricalObserver!(a.scope); if (whole.kind !== "whole") assert.fail();
+    const eventRaw = whole.input.entries[0].rawJson;
+    ok(await x.store.commitInstalledHistoricalObserver({ ...owned, scope: whole.input.descriptor.scope, batchId: "delivery-event", input: { ...whole.input, entries: [whole.input.entries[0]], endOrdinal: "1", limit: 1 },
+      dispositions: [whole.dispositions[0]], records: [priorRecord("delivery-event", "event observation", { kind: "observation", sources: [whole.input.entries[0].source] })] }));
+    const second = await access.prepareHistoricalObserver!(a.scope); if (second.kind !== "whole") assert.fail();
+    const entry = second.input.entries[0], selection = second.sources[0].fields;
+    const planned = await orientationNative.planHistoricalFragments({ scope: second.input.descriptor.scope, descriptor: second.input.descriptor, entry, selection,
+      selectionProfile: "openclaw-2026.11.5/historical-event-v1", contextPaths: selection.valuePaths.filter(p => JSON.stringify(p) !== '["message","content"]'), sourceEnvelopeMaxBytes: "4096" });
+    if (planned.status !== "ok") assert.fail(JSON.stringify(planned)); const plan = planned.result; assert.ok(plan.fragments.length > 1);
+    for (let i = 0; i < plan.fragments.length; i++) ok(await x.store.commitInstalledHistoricalObserverFragment({ ...owned, scope: second.input.descriptor.scope, batchId: `delivery-fragment-${i}`,
+      input: { descriptor: second.input.descriptor, expectedStageRevision: String(i + 1), entry, plan, fragmentIndex: String(i) },
+      records: i === 0 ? [priorRecord("delivery-fragment", "fragment observation", { kind: "observation", sources: [{ ...entry.source, entryId: plan.fragments[0].fragmentId, contentDigest: plan.fragments[0].bodyDigest }] })] : [] }));
+    const history = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
+    ok(await x.store.commitOwnerReflector({ ...scoped, input: history, batchId: "delivery-history-reflections", records: [
+      priorRecord("delivery-inactive", "new complete inactive support", { kind: "reflection", observationIds: ["delivery-event", "delivery-fragment"] }),
+      priorRecord("delivery-oversized", "z".repeat(20000), { kind: "reflection", observationIds: ["delivery-event"] })] }));
+    const accepted = ok(await x.store.prepareInstalledObserver({ ...owned, maxBytes: ownerBytes })); if (accepted.status !== "ready") assert.fail();
+    ok(await x.store.commitInstalledObserver({ ...owned, input: accepted.input, batchId: "delivery-accepted", records: [priorRecord("delivery-accepted", "accepted observation", { kind: "observation", sources: [accepted.input.messages[0].binding.source] })] }));
+    const livePage = ok(await x.store.prepareOwnerReflector({ ...owned, limit: 64, maxBytes: ownerBytes }));
+    ok(await x.store.commitOwnerReflector({ ...scoped, input: livePage, batchId: "delivery-live-reflection", records: [priorRecord("delivery-live-root", "live reflection", { kind: "reflection", observationIds: ["delivery-accepted"] })] }));
+    const snapshot = ok(await x.store.readOwnerActiveMemorySnapshot({ ...scoped, owner: expected.owner, window: "1", upperRevision: null }));
+    const bodies = await Promise.all(snapshot.active.map(async p => { const b = ok(await x.store.readOwnerRecordBound({ ...scoped, header: p.header, upperRevision: snapshot.cut, maxBytes: ownerBytes })); assert.ok(b); return b; }));
+    const removed = snapshot.active.filter(p => ["delivery-inactive", "delivery-oversized"].includes(p.header.id));
+    const attempt = ok(await x.store.beginOwnerMaintenance({ ...scoped, snapshot, kind: "reflection", attemptId: "delivery-remove", identity: { pressure: "1", target: "1", renderer: "om-owner-memory-jsonl-v1", estimator: "utf8-ceil-div4-v1", policy: "synthetic", operatorRetry: null } }));
+    const proposal = { attempt, snapshot, batchId: "delivery-remove", fullyRead: removed.map(record => ({ record, state: "active" as const, event: null })), additions: [], changes: removed.map(p => ({ recordId: p.header.id, action: { action: "remove" as const, reason: "low_value" as const, rationale: "synthetic setup", replacements: [] } })) };
+    const compared = await orientationNative.compareOwnerMaintenance({ snapshot, bodies, proposal, supportBodies: bodies.filter(b => removed.some(p => p.header.id === b.header.id)), targetTokens: "1" }); if (compared.status !== "owner_compared") assert.fail(JSON.stringify(compared));
+    ok(await x.store.publishOwnerMaintenance({ ...scoped, proposal, expectedComparedDigest: compared.result.proposalDigest }));
+    await access.dispose(); const config = maintenanceConfig(x), attached = await x.attach(x.store, { config }); access = attached.access;
+    const prepared = await prepareSessionOwnerMaintenance(maintenanceInput(x, attached, config, "reflection", x.store, true)); if (prepared.status !== "prepared") assert.fail();
+    assert.equal((await prepared.candidate.recorder.preflight(["delivery-inactive"])).status, "error");
+    const before = await readFile(scoped.databasePath), h = await privateDeliveryTool(prepared, attached.scope, { cap: 5500 });
+    const roots = ["delivery-inactive", "delivery-live-root"], nodes: any[] = []; let cursor: string | undefined, pages = 0;
+    do {
+      const page = await h.call({ ids: roots, ...(cursor ? { cursor } : {}) }); assert.equal(page.status, "ok"); nodes.push(...page.page.nodes); cursor = page.cursor; pages++;
+      if (cursor) {
+        assert.equal(page.complete, false);
+        if (pages === 1) {
+          assert.equal((await h.call({ ids: ["different-roots"], cursor })).code, "invalid_cursor");
+          const otherPrepared = await prepareSessionOwnerMaintenance(maintenanceInput(x, attached, config, "reflection", x.store, true)); if (otherPrepared.status !== "prepared") assert.fail();
+          const other = await privateDeliveryTool(otherPrepared, attached.scope);
+          assert.equal((await other.call({ ids: roots, cursor })).code, "invalid_cursor", "another invocation cannot consume this cursor"); other.tool.dispose();
+        }
+      } else assert.equal(page.complete, true);
+      assert.ok(pages < 10);
+    } while (cursor);
+    assert.ok(pages > 1); assert.ok(pages < 10);
+    const sources = nodes.filter(n => n.kind === "source"); assert.equal(sources.length, 3);
+    assert.equal(sources.find(n => n.representation === "accepted").rawJson, accepted.input.messages[0].rawJson);
+    assert.equal(sources.find(n => n.representation === "accepted").rawJson.includes("invented complete accepted answer"), false);
+    assert.equal(sources.find(n => n.representation === "historical_event").rawJson, eventRaw);
+    const fragment = sources.find(n => n.representation === "historical_fragment"); assert.ok(fragment); assert.notEqual(fragment.rawJson, entry.rawJson);
+    assert.equal(createHash("sha256").update("om-historical-fragment-body-v1\0").update(fragment.rawJson).digest("hex"), plan.fragments[0].bodyDigest);
+    assert.equal(fragment.provenance.acceptance, "acceptance_unknown"); assert.equal("scope" in fragment, false);
+    assert.equal((await prepared.candidate.recorder.preflight(["delivery-inactive"])).status, "ok", "actual recorder admits newly returned inactive own-kind support");
+    assert.equal((await prepared.candidate.recorder.preflight(["delivery-event"])).status, "error", "cross-kind inspection is not proposal support");
+    const oversized = await h.call({ ids: ["delivery-oversized"] }); assert.equal(oversized.complete, false); assert.equal(oversized.page.nodes[0].status, "too_large");
+    assert.equal((await prepared.candidate.recorder.preflight(["delivery-oversized"])).status, "error");
+    const missing = await h.call({ ids: ["absent"] }); assert.equal(missing.complete, false); assert.equal(missing.page.nodes[0].status, "missing");
+    const stale = await h.call({ ids: roots, cursor: "foreign-or-consumed" }); assert.equal(stale.code, "invalid_cursor");
+    const receipt = h.tool.receipt(); assert.equal(receipt.meaning, "authorized-return-not-provider-consumption");
+    assert.equal(JSON.stringify(receipt).includes("new complete inactive support"), false);
+    assert.equal(h.grants.filter(g => g.delivery.part === "source").some(g => g.manifest[0].scope.nativeGeneration === undefined), true);
+    assert.equal(h.grants.filter(g => g.delivery.part === "source").some(g => g.manifest[0].scope.nativeGeneration === attached.scope.nativeGeneration), true);
+    await h.tool.renew(); assert.deepEqual(await readFile(scoped.databasePath), before);
+    // Specific delivery and route substitutions cannot reuse a real grant.
+    const grant = h.grants.find(g => g.delivery.part === "owner")!, bound = grant.manifest[0].scope;
+    for (const change of [(r: any) => { r.delivery.outputDigest = "0".repeat(64); }, (r: any) => { r.delivery.initial.disclosure.worker.model = "substituted"; }, (r: any) => { r.delivery.callId = "call_other"; }, (r: any) => { r.delivery.initial.disclosure.candidateDigest = "0".repeat(64); }]) {
+      const changed = structuredClone(grant); change(changed); let effects = 0;
+      const made = createPolicyBoundary(bound, { ...h.host, authorizeAccess: (b: any) => ({ status: deliveryHash("exact", b.request) === deliveryHash("exact", grant) ? "allowed" : "denied" }) }); if (made.status !== "allowed") assert.fail();
+      assert.notEqual((await made.value.guard(changed, () => { effects++; })).status, "allowed"); assert.equal(effects, 0); made.value.dispose();
+    }
+    const approved = h.host.authorizeAccess;
+    h.host.authorizeAccess = b => b.request.action === "installed_maintenance_tool_delivery" ? { status: "denied" } : approved.call(h.host, b);
+    await assert.rejects(h.tool.renew(), /^Error: OM_MAINTENANCE_READ_REFUSED$/);
+    assert.deepEqual(await prepared.candidate.recorder.preflight([]), { wireVersion: 1, status: "error", code: "CLOSED" }, "clean-terminal renewal revocation abandons support");
+    await assert.rejects(h.tool.execute("call_closed", { ids: roots }));
+    const deniedPrepared = await prepareSessionOwnerMaintenance(maintenanceInput(x, attached, config, "reflection", x.store, true)); if (deniedPrepared.status !== "prepared") assert.fail();
+    let registrations = 0;
+    const denied = await privateDeliveryTool({ ...deniedPrepared, candidate: { ...deniedPrepared.candidate, recorder: { ...deniedPrepared.candidate.recorder,
+      async registerFullReads(reads) { registrations++; return deniedPrepared.candidate.recorder.registerFullReads(reads); } } } }, attached.scope, { denySourceId: plan.fragments[0].fragmentId });
+    await assert.rejects(denied.call({ ids: roots })); assert.equal(denied.delivered.length, 0); assert.equal(registrations, 0);
+    assert.equal(denied.grants.some(g => g.delivery.part === "source"), true);
+    assert.deepEqual(await readFile(scoped.databasePath), before);
+    const failedPrepared = await prepareSessionOwnerMaintenance(maintenanceInput(x, attached, config, "reflection", x.store, true)); if (failedPrepared.status !== "prepared") assert.fail();
+    const failed = await privateDeliveryTool({ ...failedPrepared, candidate: { ...failedPrepared.candidate, recorder: { ...failedPrepared.candidate.recorder,
+      async registerFullReads() { throw Error("sensitive command exception must not escape"); } } } }, attached.scope);
+    await assert.rejects(failed.call({ ids: ["delivery-inactive"] }), /^Error: OM_MAINTENANCE_READ_REFUSED$/);
+    assert.equal(failed.delivered.length, 1, "reservation is not refunded after recorder failure, but no tool result returns");
+    assert.deepEqual(await failedPrepared.candidate.recorder.preflight([]), { wireVersion: 1, status: "error", code: "CLOSED" });
+    assert.deepEqual(await readFile(scoped.databasePath), before);
+  } finally { await access?.dispose(); await x.f.clean(); }
+});
+
+test("private maintenance delivery: missing grants, cancelled calls, substituted bytes/routes and call arguments withhold output and support", async () => {
+  const x = await fixture(false, 2, true); let access: SessionAccess | undefined;
+  try {
+    await ownerSeed(x); const config = maintenanceConfig(x), a = await x.attach(x.store, { config }); access = a.access;
+    for (const mode of ["legacy_host", "legacy_policy", "dynamic", "source", "cancel", "bytes", "call", "arguments", "route", "loose_scope", "scope_constructor", "candidate_constructor", "signal", "late_signal"] as const) {
+      const p = await prepareSessionOwnerMaintenance(maintenanceInput(x, a, config, "observation", x.store, true)); if (p.status !== "prepared") assert.fail();
+      let registrations = 0, cancelled = false;
+      const prepared = { ...p, candidate: { ...p.candidate, recorder: { ...p.candidate.recorder,
+        async registerFullReads(reads: Parameters<typeof p.candidate.recorder.registerFullReads>[0]) { registrations++; return p.candidate.recorder.registerFullReads(reads); } } },
+        ...(mode === "bytes" ? { async readNode(id: string) { const node = await p.readNode(id); return node ? { ...node, record: { ...node.record, text: "substituted bytes" } } : null; } } : {}) };
+      const entered = gate(), release = gate();
+      const options = { legacyHost: mode === "legacy_host", legacyPolicy: mode === "legacy_policy", cancelled: () => cancelled,
+        deny: mode === "dynamic" ? "dynamic" as const : mode === "source" ? "source" as const : undefined, substituteContext: false,
+        ...(mode === "cancel" || mode === "late_signal" ? { async beforeGrant() { entered.release(); await release.promise; } } : {}) };
+      const h = await privateDeliveryTool(prepared, a.scope, options);
+      const before: Buffer = await readFile(access.identity.databasePath);
+      if (mode === "route") options.substituteContext = true;
+      const args = { ids: ["live-prior-0"] };
+      if (mode === "cancel" || mode === "late_signal") {
+        const controller = new AbortController(), pending = h.call(args, controller.signal), rejected = assert.rejects(pending, /^Error: OM_MAINTENANCE_READ_REFUSED$/);
+        await entered.promise;
+        if (mode === "late_signal") controller.abort(); else { p.dispose(); cancelled = true; }
+        release.release(); await rejected;
+      } else if (mode === "signal") {
+        const callId = h.issue(args), controller = new AbortController(); controller.abort();
+        await assert.rejects(h.tool.execute(callId, args, controller.signal), /^Error: OM_MAINTENANCE_READ_REFUSED$/);
+      } else if (mode === "scope_constructor" || mode === "candidate_constructor") {
+        await assert.rejects(createInstalledMaintenanceReadTool({ prepared: mode === "candidate_constructor" ? { ...prepared, candidate: { ...prepared.candidate, body: "substituted initial body" } } : prepared,
+          scope: mode === "scope_constructor" ? { ...a.scope, sessionId: "foreign" } : a.scope, worker: { agentId: "private-maintenance-worker", provider: "synthetic", model: "synthetic" }, invocationId: "private-native-invocation",
+          host: h.host, current() {}, ledger: { claim() { assert.fail("constructor must not claim"); }, fits: () => false, deliver() { assert.fail("constructor must not deliver"); } } }), /^Error: OM_MAINTENANCE_READ_REFUSED$/);
+      } else if (mode === "call" || mode === "arguments") {
+        const callId = h.issue(args);
+        await assert.rejects(h.tool.execute(mode === "call" ? callId.split("|")[0] : callId, mode === "arguments" ? { ids: ["different"] } : args), /^Error: OM_MAINTENANCE_READ_REFUSED$/);
+      } else await assert.rejects(h.call(mode === "loose_scope" ? { ...args, scope: a.scope } : args), /^Error: OM_MAINTENANCE_READ_REFUSED$/);
+      assert.equal(h.delivered.length, 0, mode); assert.equal(registrations, 0, mode); assert.equal(access.signal.aborted, false);
+      assert.deepEqual(await p.candidate.recorder.preflight([]), { wireVersion: 1, status: "error", code: "CLOSED" });
+      assert.deepEqual(await readFile(access.identity.databasePath), before); h.tool.dispose();
+    }
   } finally { await access?.dispose(); await x.f.clean(); }
 });
 

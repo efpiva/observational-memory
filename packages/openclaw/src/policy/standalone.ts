@@ -1,3 +1,4 @@
+import { captureMaintenanceToolDelivery } from "./maintenance-tool-delivery-binding.ts";
 import { captureMaintenanceDisclosure } from "./installed-maintenance-binding.ts";
 import { captureReflectorDisclosure } from "./installed-reflector-binding.ts";
 import { captureInstalledDisclosure } from "./installed-observer-binding.ts";
@@ -18,7 +19,14 @@ export const standalonePolicyFactory: PolicyFactory = Object.freeze({
       installedObserverDisclosureVersion: 1 as const,
       installedReflectorDisclosureVersion: 1 as const,
       installedMaintenanceDisclosureVersion: 1 as const,
+      installedMaintenanceToolDeliveryVersion: 1 as const,
       authorizeAccess({ context, request }) {
+        if (request.action === "installed_maintenance_tool_delivery") {
+          try {
+            captureMaintenanceToolDelivery(request.delivery, request.manifest, context.scope);
+            return decision(context.classificationMode === "not_configured" && context.trustedCaller === "observational-memory");
+          } catch { return decision(false); }
+        }
         if (request.action === "installed_maintenance_disclosure") {
           try {
             captureMaintenanceDisclosure(request.disclosure, request.manifest, context.scope);
