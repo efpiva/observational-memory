@@ -1,3 +1,5 @@
+import type { InstalledMaintenanceCandidateRequest, InstalledMaintenanceCandidateResult } from "./owner-maintenance-candidate.ts";
+export type * from "./owner-maintenance-candidate.ts";
 import { fileURLToPath } from "node:url";
 import { planHistoricalFragments, renderHistoricalFragment } from "./historical-fragment.ts";
 import type { PlanHistoricalFragmentsRequest, RenderHistoricalFragmentRequest, HistoricalFragmentResult, HistoricalFragmentPlan, HistoricalRenderedFragment } from "./historical-fragment.ts";
@@ -37,7 +39,7 @@ import { prepareSourceFields } from "./source-prepare.ts";
 import type { SourcePrepareRequest, SourcePrepareResult } from "./source-prepare.ts";
 export type { SourceFields, SourcePrepareRequest, SourcePrepareResult, ExcludedPaths } from "./source-prepare.ts";
 import type { JsonInspectRequest, JsonInspectResult } from "./source-json.ts";
-import { prepareInstalledReflectorCandidate, createMaintenanceRecorder, createRecorder } from "./recording-bridge.ts";
+import { prepareInstalledMaintenanceCandidate, prepareInstalledReflectorCandidate, createMaintenanceRecorder, createRecorder } from "./recording-bridge.ts";
 import type { CreateMaintenanceRecorderResult, MaintenanceRecorderRequest } from "./maintenance-recording-wire.ts";
 export type * from "./maintenance-recording-wire.ts";
 import type { CreateRecorderResult, RecorderRequest } from "./recording-wire.ts";
@@ -51,7 +53,7 @@ import type { InstalledReflectorCandidateRequest, InstalledReflectorCandidateRes
 export type * from "./owner-reflector-candidate.ts";
 /** Development shape only. No authorization, native ACK or runnable work. */
 export interface BindingInfo {
-  apiVersion: 32;
+  apiVersion: 33;
   historicalFragmentWireVersion: 1;
   memoryViewWireVersion: 1;
   runtimeStoreWireVersion: 3;
@@ -75,6 +77,7 @@ export interface NativeBinding {
   prepareStageCandidate(request: StageCandidateRequest): Promise<StageCandidateResult>;
   prepareInstalledObserverCandidate(request: InstalledObserverCandidateRequest): Promise<InstalledObserverCandidateResult>;
   prepareInstalledReflectorCandidate(request: InstalledReflectorCandidateRequest): Promise<InstalledReflectorCandidateResult>;
+  prepareInstalledMaintenanceCandidate(request: InstalledMaintenanceCandidateRequest): Promise<InstalledMaintenanceCandidateResult>;
   prepareMaintenanceCandidate(request: MaintenanceCandidateRequest): Promise<MaintenanceCandidateResult>;
   renderCurrentMemory(input: CapturedMemoryInput): Promise<RenderCurrentMemoryResult>;
   renderOwnerCurrentMemory(input: CapturedOwnerMemoryInput): Promise<RenderOwnerCurrentMemoryResult>;
@@ -91,10 +94,10 @@ const require = createRequire(import.meta.url);
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 function bindingInfo(value: unknown): BindingInfo {
   const info = plainData(value, ["apiVersion", "historicalFragmentWireVersion", "coreVersion", "storeSchemaVersion", "admissionWireVersion", "recordingWireVersion", "jsonWireVersion", "sourceWireVersion", "stageWireVersion", "runtimeStoreWireVersion", "workWireVersion", "memoryViewWireVersion"]);
-  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 32 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 3 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 21 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
+  if (info.memoryViewWireVersion !== 1 || info.workWireVersion !== 1 || info.apiVersion !== 33 || info.historicalFragmentWireVersion !== 1 || info.runtimeStoreWireVersion !== 3 || info.stageWireVersion !== 3 || info.sourceWireVersion !== 1 || info.jsonWireVersion !== 1 || info.storeSchemaVersion !== 21 || info.admissionWireVersion !== 1 || info.recordingWireVersion !== 1
     || typeof info.coreVersion !== "string" || info.coreVersion.length > 256
     || info.coreVersion.trim() !== info.coreVersion || !semver.test(info.coreVersion)) throw new Error("INCOMPATIBLE_BINDING");
-  return { apiVersion: 32, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
+  return { apiVersion: 33, historicalFragmentWireVersion: 1, memoryViewWireVersion: 1, workWireVersion: 1, runtimeStoreWireVersion: 3, stageWireVersion: 3, sourceWireVersion: 1, coreVersion: info.coreVersion, storeSchemaVersion: 21, admissionWireVersion: 1, recordingWireVersion: 1, jsonWireVersion: 1 };
 }
 
 /** Load only the explicit development addon. Never builds/downloads or falls back. */
@@ -107,6 +110,7 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
   let fragment: (request: string) => unknown;
   let prepare: (request: string) => unknown;
   let stage: (request: string) => unknown;
+  let ownerMaintenance: (request: string) => unknown;
   let ownerStage: (request: string) => unknown;
   let memoryView: (request: string) => unknown;
   let runtime: RuntimeCommand;
@@ -123,6 +127,9 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
     fragment = fragments.value.bind(addon);
     const source = Object.getOwnPropertyDescriptor(addon, "prepareSourceFields");
     const candidate = Object.getOwnPropertyDescriptor(addon, "prepareStageCandidate");
+    const maintenanceCandidate = Object.getOwnPropertyDescriptor(addon, "prepareInstalledMaintenanceCandidate");
+    if (typeof maintenanceCandidate?.value !== "function") throw new Error();
+    ownerMaintenance = maintenanceCandidate.value.bind(addon);
     const ownerCandidate = Object.getOwnPropertyDescriptor(addon, "prepareInstalledReflectorCandidate");
     if (typeof ownerCandidate?.value !== "function") throw new Error();
     ownerStage = ownerCandidate.value.bind(addon);
@@ -161,6 +168,7 @@ export function loadNativeBinding(addonPath: string, diagnosticSink?: Diagnostic
     prepareStageCandidate(input) { return prepareStageCandidate(stage, input); },
     prepareInstalledObserverCandidate(input) { return prepareInstalledObserverCandidate(stage, input, inspect); },
     prepareInstalledReflectorCandidate(input) { return prepareInstalledReflectorCandidate(ownerStage, input); },
+    prepareInstalledMaintenanceCandidate(input) { return prepareInstalledMaintenanceCandidate(ownerMaintenance, input); },
     prepareMaintenanceCandidate(input) { return prepareMaintenanceCandidate(memoryView, input); },
     renderCurrentMemory(input) { return renderCurrentMemory(memoryView, input); },
     renderOwnerCurrentMemory(input) { return renderOwnerCurrentMemory(memoryView, input); },

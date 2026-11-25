@@ -7,13 +7,14 @@ mod admission_read;
 mod historical_fragment_wire;
 mod historical_store_wire;
 mod installed_intake_wire;
+mod installed_maintenance_wire;
 mod installed_stage_wire;
 mod maintenance_recording_wire;
 mod membership_store_wire;
 #[cfg_attr(test, allow(dead_code))]
 mod memory_view;
-mod owner_memory_wire;
 mod owner_maintenance_wire;
+mod owner_memory_wire;
 #[cfg_attr(test, allow(dead_code))]
 mod projection_cost_wire;
 mod projection_store_wire;

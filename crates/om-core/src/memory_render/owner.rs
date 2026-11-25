@@ -80,12 +80,22 @@ pub(super) fn validate_position_in(
     s: &OwnerActiveMemorySnapshot,
     p: &PositionedOwnerRecord,
 ) -> Result<()> {
+    validate_position_at(&s.owner, s.window, s.cut, p)
+}
+fn validate_position_at(
+    owner: &MemoryOwnerIdentity,
+    window: MemoryWindowId,
+    cut: u64,
+    p: &PositionedOwnerRecord,
+) -> Result<()> {
+    // Bound the complete header before position verification clones its unsigned form.
+    bounded(p, MAX_OWNER_HEADER_BYTES)?;
     valid(validate_owner_position(p))?;
     let h = &p.header;
-    if h.owner != s.owner
-        || h.birth_window > s.window
+    if &h.owner != owner
+        || h.birth_window > window
         || h.created_revision == 0
-        || h.created_revision > s.cut
+        || h.created_revision > cut
         || h.append_ordinal >= MAX_APPEND_RECORDS
     {
         return Err(MemoryRenderError::InvalidInput);
@@ -189,4 +199,47 @@ pub fn select_owner_memory_orientation(
     };
     bounded(&result, MAX_MEMORY_RENDER_BYTES)?;
     Ok(result)
+}
+
+pub(super) fn validate_membership_at(
+    window: MemoryWindowId,
+    cut: u64,
+    view_version: u64,
+    m: &OwnerRecordMembership,
+) -> Result<()> {
+    // Window IDs must never be compared to graph revisions.
+    let expected = match &m.event {
+        None if m.record.header.birth_window == window => MembershipState::Active,
+        None => MembershipState::ArchivedByReset,
+        Some(e) => {
+            valid(validate_action(&e.action))?;
+            if !valid_id(&e.batch_id)
+                || e.ordinal >= MAX_MEMBERSHIP_CHANGES
+                || e.revision <= m.record.header.created_revision
+                || e.revision > cut
+                || e.revision > view_version
+            {
+                return Err(MemoryRenderError::InvalidInput);
+            }
+            match e.action {
+                MembershipAction::Remove { .. } => MembershipState::Removed,
+                MembershipAction::Restore { .. } => MembershipState::Active,
+            }
+        }
+    };
+    if m.state != expected {
+        return Err(MemoryRenderError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Structural exact-read validation only, not a durable delivery/examination proof.
+pub(crate) fn validate_owner_full_read(
+    identity: &CapturedOwnerMemoryIdentity,
+    m: &OwnerRecordMembership,
+    b: &BoundOwnerRecord,
+) -> Result<()> {
+    validate_position_at(&identity.owner, identity.window, identity.cut, &m.record)?;
+    validate_bound_body(&m.record, b)?;
+    validate_membership_at(identity.window, identity.cut, identity.view_version, m)
 }

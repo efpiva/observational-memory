@@ -1,7 +1,8 @@
 //! Exact owner-bound, pure hypothetical comparison. No persistence or authorization.
 use super::*;
 use crate::memory_render::owner::{
-    candidates, identity, validate_bound_body, validate_position_in, OWNER_PREAMBLE,
+    candidates, identity, validate_bound_body, validate_membership_at, validate_position_in,
+    OWNER_PREAMBLE,
 };
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -17,33 +18,6 @@ pub struct OwnerMaintenanceProposal {
 pub type OwnerMaintenancePressureComparison =
     MaintenancePressureComparison<CapturedOwnerMemoryIdentity>;
 protected_debug!(OwnerMaintenanceProposal, OwnerMaintenancePressureComparison);
-
-fn membership(s: &OwnerActiveMemorySnapshot, m: &OwnerRecordMembership) -> Result<()> {
-    // Window IDs must never be compared to graph revisions.
-    let expected = match &m.event {
-        None if m.record.header.birth_window == s.window => MembershipState::Active,
-        None => MembershipState::ArchivedByReset,
-        Some(e) => {
-            valid(validate_action(&e.action))?;
-            if !valid_id(&e.batch_id)
-                || e.ordinal >= MAX_MEMBERSHIP_CHANGES
-                || e.revision <= m.record.header.created_revision
-                || e.revision > s.cut
-                || e.revision > s.view_version
-            {
-                return Err(MemoryRenderError::InvalidInput);
-            }
-            match e.action {
-                MembershipAction::Remove { .. } => MembershipState::Removed,
-                MembershipAction::Restore { .. } => MembershipState::Active,
-            }
-        }
-    };
-    if m.state != expected {
-        return Err(MemoryRenderError::InvalidInput);
-    }
-    Ok(())
-}
 
 /// Exact bounded commitment shared by comparison and structural persistence.
 /// Computing it is not evidence of delivery, comparison or publication authority.
@@ -130,7 +104,7 @@ pub fn compare_owner_maintenance(
         let b = *bodies.get(id).ok_or(MemoryRenderError::InvalidInput)?;
         validate_position_in(s, p)?;
         validate_bound_body(p, b)?;
-        membership(s, m)?;
+        validate_membership_at(s.window, s.cut, s.view_version, m)?;
         if p.header.kind != a.kind {
             return Err(MemoryRenderError::InvalidInput);
         }

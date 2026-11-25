@@ -48,7 +48,7 @@ fn exact_overlap(v: &OwnerPriorMemory, b: &BoundOwnerRecord) -> bool {
         && v.payload_digest == h.payload_digest
         && v.integrity_digest == h.integrity_digest
 }
-fn body_view(b: &BoundOwnerRecord) -> OwnerPriorMemory {
+pub(crate) fn owner_body_view(b: &BoundOwnerRecord) -> OwnerPriorMemory {
     OwnerPriorMemory {
         id: b.header.id.clone(),
         record_kind: b.header.kind,
@@ -189,7 +189,7 @@ pub fn prepare_installed_reflector_candidate(
     let body = encode_bounded(
         &json!({
             "format":"om-stage-input-v1", "stage":"reflector", "classificationMode":"not_configured",
-            "observations":input.bodies.iter().map(|b| owner_view_wire(&body_view(b))).collect::<Vec<_>>(),
+            "observations":input.bodies.iter().map(|b| owner_view_wire(&owner_body_view(b))).collect::<Vec<_>>(),
             "orientation":orientation
         }),
         input.max_output_bytes,

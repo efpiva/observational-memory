@@ -419,7 +419,7 @@ fn select_whole<T, S: Ord, P: Ord>(
     (selected, text_bytes, total, counts)
 }
 
-mod owner;
+pub(crate) mod owner;
 pub use owner::*;
 
 /// Deterministic whole-record orientation only, never a full-memory estimate or
