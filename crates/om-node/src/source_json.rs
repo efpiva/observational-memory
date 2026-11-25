@@ -175,6 +175,10 @@ fn task(request_json: JsUnknown, kind: Kind) -> Result<AsyncTask<JsonTask>> {
         Kind::HistoricalFragment => crate::historical_fragment_wire::REQUEST_BYTES,
         _ => WIRE_BYTES,
     };
+    let input = bounded_input(request_json, limit)?;
+    Ok(AsyncTask::new(JsonTask { input, kind }))
+}
+pub(crate) fn bounded_input(request_json: JsUnknown, limit: usize) -> Result<String> {
     if request_json
         .get_type()
         .map_err(|_| fixed("NATIVE_FAILURE"))?
@@ -197,5 +201,5 @@ fn task(request_json: JsUnknown, kind: Kind) -> Result<AsyncTask<JsonTask>> {
     if input.len() > limit {
         return Err(fixed("CANNOT_FIT"));
     }
-    Ok(AsyncTask::new(JsonTask { input, kind }))
+    Ok(input)
 }

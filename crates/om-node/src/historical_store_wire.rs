@@ -70,19 +70,42 @@ pub(crate) struct DescriptorIn {
     expected_encoded_bytes: Decimal,
 }
 impl DescriptorIn {
-    pub(crate) fn core(self, outer: &ScopeIdentity) -> Result<HistoricalImportDescriptor> {
-        let scope: ScopeIdentity = self.scope.into();
-        if scope != *outer {
+    pub(crate) fn core_owner(
+        self,
+        owner: &MemoryOwnerIdentity,
+    ) -> Result<HistoricalImportDescriptor> {
+        let descriptor = self.decode();
+        let scope = &descriptor.scope;
+        if scope.native_generation.is_some()
+            || scope.host_namespace != owner.host_namespace
+            || scope.persistence_domain != owner.persistence_domain
+            || scope.agent_id != owner.agent_id
+            || scope.native_store_id != owner.native_store_id
+            || scope.session_key != owner.session_key
+            || scope.session_id != owner.session_id
+            || scope.lineage_id != owner.lineage_id
+            || scope.plugin_scope_epoch != owner.plugin_scope_epoch
+        {
             return Err("INVALID_REQUEST");
         }
-        Ok(HistoricalImportDescriptor {
-            scope,
+        Ok(descriptor)
+    }
+    pub(crate) fn core(self, outer: &ScopeIdentity) -> Result<HistoricalImportDescriptor> {
+        let descriptor = self.decode();
+        if descriptor.scope != *outer {
+            return Err("INVALID_REQUEST");
+        }
+        Ok(descriptor)
+    }
+    fn decode(self) -> HistoricalImportDescriptor {
+        HistoricalImportDescriptor {
+            scope: self.scope.into(),
             import_id: self.import_id,
             source_format: self.source_format,
             snapshot_digest: self.snapshot_digest,
             expected_event_count: self.expected_event_count.0,
             expected_encoded_bytes: self.expected_encoded_bytes.0,
-        })
+        }
     }
 }
 pub(crate) fn descriptor(d: &HistoricalImportDescriptor) -> Value {
@@ -518,7 +541,11 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
             let v = s
                 .read_historical_import_status(&import_id)
                 .map_err(stage_code)?;
-            ("read_historical_import_status", scope_value(s.scope()), v.as_ref().map(status).unwrap_or(Value::Null))
+            (
+                "read_historical_import_status",
+                scope_value(s.scope()),
+                v.as_ref().map(status).unwrap_or(Value::Null),
+            )
         }
         Command::AppendHistoricalEntries {
             scope,

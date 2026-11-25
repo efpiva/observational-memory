@@ -127,7 +127,9 @@ impl Task for RecorderTask {
                         crate::maintenance_recording_wire::register(r, &self.input)
                             .map_err(fixed)?
                     }
-                    OwnedRecorder::Extraction(_) => return Err(fixed("INVALID_REQUEST")),
+                    OwnedRecorder::Extraction(_) | OwnedRecorder::OwnerReflector(_) => {
+                        return Err(fixed("INVALID_REQUEST"))
+                    }
                 };
                 Ok(Continuation {
                     reply,
@@ -181,6 +183,46 @@ impl Task for RecorderTask {
             _ => "NATIVE_FAILURE",
         }))
     }
+}
+pub struct InstalledReflectorTask {
+    input: String,
+}
+impl Task for InstalledReflectorTask {
+    type Output = (
+        String,
+        om_core::recording::owner_reflector::OwnerReflectorRecorder,
+    );
+    type JsValue = JsObject;
+    fn compute(&mut self) -> Result<Self::Output> {
+        std::panic::catch_unwind(|| crate::stage_candidate::prepare_owner(&self.input))
+            .unwrap_or(Err("NATIVE_FAILURE"))
+            .map_err(fixed)
+    }
+    fn resolve(&mut self, env: Env, (reply, recorder): Self::Output) -> Result<JsObject> {
+        let mut envelope = env.create_object().map_err(|_| fixed("NATIVE_FAILURE"))?;
+        envelope
+            .set_named_property("reply", reply)
+            .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        // Move the exact constructor-owned recorder. Never reconstruct it from JSON.
+        let holder = NativeRecorder {
+            recorder: Some(OwnedRecorder::OwnerReflector(recorder)),
+        }
+        .into_instance(env)
+        .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        envelope
+            .set_named_property("recorder", holder.as_object(env))
+            .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        Ok(envelope)
+    }
+    fn reject(&mut self, _env: Env, error: Error) -> Result<JsObject> {
+        Err(error)
+    }
+}
+#[napi(js_name = "prepareInstalledReflectorCandidate")]
+pub fn prepare_installed_reflector(value: JsUnknown) -> Result<AsyncTask<InstalledReflectorTask>> {
+    Ok(AsyncTask::new(InstalledReflectorTask {
+        input: crate::source_json::bounded_input(value, om_core::stage_candidate::MAX_WIRE_BYTES)?,
+    }))
 }
 pub struct CreateRecorderTask {
     input: String,

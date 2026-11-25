@@ -259,16 +259,24 @@ pub(crate) struct Page {
 }
 impl Page {
     fn core(self, scope: &ScopeIdentity) -> Result<OwnerReflectorPage> {
+        self.core_with(|d| {
+            d.core(&ScopeIdentity {
+                native_generation: None,
+                ..scope.clone()
+            })
+        })
+    }
+    pub(crate) fn core_owner(self, owner: &MemoryOwnerIdentity) -> Result<OwnerReflectorPage> {
+        self.core_with(|d| d.core_owner(owner))
+    }
+    fn core_with(
+        self,
+        descriptor: impl FnOnce(DescriptorIn) -> Result<HistoricalImportDescriptor>,
+    ) -> Result<OwnerReflectorPage> {
         let binding = self.binding.core()?;
         let source_cut = self
             .source_cut
-            .map(|c| {
-                let historical = ScopeIdentity {
-                    native_generation: None,
-                    ..scope.clone()
-                };
-                Ok((c.descriptor.core(&historical)?, c.observer_revision.0))
-            })
+            .map(|c| Ok((descriptor(c.descriptor)?, c.observer_revision.0)))
             .transpose()?;
         OwnerReflectorPage::from_checkpoint_transport(OwnerReflectorCheckpoint {
             binding,

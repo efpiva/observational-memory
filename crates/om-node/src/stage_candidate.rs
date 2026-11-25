@@ -210,6 +210,102 @@ struct Orientation {
     identity: OwnerIdentity,
     selected: Bounded<OwnerView, 64>,
 }
+impl Orientation {
+    fn core(self) -> Result<OwnerOrientation, &'static str> {
+        let i = self.identity;
+        Ok(OwnerOrientation {
+            purpose: self.purpose,
+            identity: om_core::memory_render::CapturedOwnerMemoryIdentity {
+                owner: i.owner.core(),
+                window: MemoryWindowId::try_from(i.window.0).map_err(|_| "INVALID_REQUEST")?,
+                cut: i.cut.0,
+                view_version: i.view_version.0,
+                snapshot_digest: i.snapshot_digest,
+            },
+            selected: self
+                .selected
+                .0
+                .into_iter()
+                .map(OwnerView::core)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(tag = "stage", rename_all_fields = "camelCase", deny_unknown_fields)]
+enum OwnerRequest {
+    #[serde(rename = "installed_reflector")]
+    Reflector {
+        wire_version: u32,
+        expected: crate::installed_intake_wire::BindingIn,
+        page: crate::installed_stage_wire::Page,
+        bodies: Bounded<OwnerBody, 64>,
+        owner_orientation: Orientation,
+        classification_mode: Mode,
+        max_output_bytes: usize,
+    },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerBody {
+    header: crate::installed_stage_wire::Header,
+    record: crate::stage_store_wire::RecordIn,
+}
+pub(crate) fn prepare_owner(
+    input: &str,
+) -> Result<
+    (
+        String,
+        om_core::recording::owner_reflector::OwnerReflectorRecorder,
+    ),
+    &'static str,
+> {
+    if input.len() > MAX_WIRE_BYTES {
+        return Err("CANNOT_FIT");
+    }
+    let OwnerRequest::Reflector {
+        wire_version,
+        expected,
+        page,
+        bodies,
+        owner_orientation,
+        classification_mode,
+        max_output_bytes,
+    } = serde_json::from_str(input).map_err(|_| "INVALID_REQUEST")?;
+    if wire_version != 3 {
+        return Err("INCOMPATIBLE_WIRE");
+    }
+    let expected = expected.core()?;
+    let page = page.core_owner(&expected.owner)?;
+    let mut prepared = prepare_installed_reflector_candidate(InstalledReflectorInput {
+        expected,
+        page,
+        bodies: bodies
+            .0
+            .into_iter()
+            .map(|b| {
+                Ok(om_core::store::BoundOwnerRecord {
+                    header: b.header.core()?,
+                    record: b.record.core()?,
+                })
+            })
+            .collect::<Result<_, &'static str>>()?,
+        owner_orientation: owner_orientation.core()?,
+        classification_mode: match classification_mode {
+            Mode::NotConfigured => ClassificationMode::NotConfigured,
+            Mode::Required => ClassificationMode::Required,
+        },
+        max_output_bytes,
+    })
+    .map_err(CandidateError::code)?;
+    prepared.candidate.stage = "installed_reflector";
+    prepared.candidate.recorder_request = serde_json::json!({"profile":"installed_owner_reflector_v1",
+        "binding":crate::recording_wire::owner_binding_out(prepared.recorder.binding())});
+    Ok((
+        encode_bounded(&prepared.candidate, MAX_WIRE_BYTES).map_err(CandidateError::code)?,
+        prepared.recorder,
+    ))
+}
 #[derive(Deserialize)]
 #[serde(tag = "stage", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
@@ -267,7 +363,6 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
             if wire_version != 2 {
                 return Err("INCOMPATIBLE_WIRE");
             }
-            let i = o.identity;
             let candidate = prepare_installed_observer_candidate(InstalledObserverInput {
                 expected: expected.core()?,
                 scope: scope.into(),
@@ -276,23 +371,7 @@ pub(crate) fn prepare(input: &str) -> Result<String, &'static str> {
                     Mode::NotConfigured => ClassificationMode::NotConfigured,
                     Mode::Required => ClassificationMode::Required,
                 },
-                owner_orientation: OwnerOrientation {
-                    purpose: o.purpose,
-                    identity: om_core::memory_render::CapturedOwnerMemoryIdentity {
-                        owner: i.owner.core(),
-                        window: MemoryWindowId::try_from(i.window.0)
-                            .map_err(|_| "INVALID_REQUEST")?,
-                        cut: i.cut.0,
-                        view_version: i.view_version.0,
-                        snapshot_digest: i.snapshot_digest,
-                    },
-                    selected: o
-                        .selected
-                        .0
-                        .into_iter()
-                        .map(OwnerView::core)
-                        .collect::<Result<_, _>>()?,
-                },
+                owner_orientation: o.core()?,
                 sources: sources
                     .0
                     .into_iter()
