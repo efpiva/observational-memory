@@ -1,4 +1,22 @@
+import type { AcceptedReceiptsRequest, AcceptedReceiptSource } from "./accepted-receipts-wire.ts";
+import type { ReadOwnerRecordHeaderRequest, OwnerRecordLookup } from "./installed-stage-wire.ts";
+import type { ReadTerminalSourceHeaderRequest, ReadTerminalSourceBoundRequest, TerminalSourceHeader, BoundTerminalSource } from "./terminal-source-wire.ts";
+import { OWNER_VECTOR_OPERATIONS, ownerVectorRequestFields, captureOwnerVectorCommand, validateOwnerVectorReply } from "./owner-vector-wire.ts";
+import type { OwnerVectorOperation, OwnerVectorReply, OwnerRecordHeadersRequest, OwnerRecordHeaderPage, OwnerVectorMetadataRequest, OwnerVectorMetadataPage, PutOwnerVectorsRequest, OwnerVectorPutOutcome, RankOwnerVectorsRequest, OwnerVectorRanking } from "./owner-vector-wire.ts";
+import { OWNER_MAINTENANCE_OPERATIONS, ownerMaintenanceRequestFields, captureOwnerMaintenanceCommand, validateOwnerMaintenanceReply } from "./owner-maintenance-store-wire.ts";
+import type { OwnerMaintenanceOperation, OwnerMaintenanceReply, ReadOwnerMembershipsRequest, BeginOwnerMaintenanceRequest, ReadOwnerMaintenanceAttemptRequest, FailOwnerMaintenanceRequest, PublishOwnerMaintenanceRequest, ReadOwnerMaintenanceBatchRequest, OwnerMaintenanceProgress, OwnerMaintenanceBatch } from "./owner-maintenance-store-wire.ts";
+import type { OwnerMaintenanceAttempt, OwnerRecordMembership } from "./owner-maintenance-wire.ts";
+import { parseOwnerReply } from "./owner-memory-wire.ts";
+import type { ReadOwnerActiveMemorySnapshotRequest, OwnerActiveMemorySnapshot } from "./owner-memory-wire.ts";
 import { isAbsolute } from "node:path";
+import { INSTALLED_STAGE_OPERATIONS, installedStageRequestFields, captureInstalledStageCommand, validateInstalledStageReply } from "./installed-stage-wire.ts";
+import type { InstalledStageOperation, InstalledStageReply, InstalledHistoricalProgressRequest, InstalledHistoricalDispositionsRequest, CommitInstalledHistoricalObserverRequest, CommitInstalledHistoricalObserverFragmentRequest, PrepareInstalledObserverRequest, CommitInstalledObserverRequest, PrepareOwnerReflectorRequest, CommitOwnerReflectorRequest, ReadOwnerRecordBoundRequest, InstalledHistoricalDisposition, InstalledObserverPreparation, InstalledObserverSelection, PrepareInstalledObserverBoundRequest, OwnerReflectorPage, OwnerReflectorProgress, OwnerReflectorCommitResult, BoundOwnerRecord } from "./installed-stage-wire.ts";
+import { INSTALLED_OPERATIONS, installedRequestFields, captureInstalledCommand, validateInstalledReply } from "./installed-intake-wire.ts";
+import type { InstalledOperation, InstalledReply, InstalledOwnerRequest, InstalledCaptureRequest, BindBackfillImportRequest, MemoryOwnerBinding, BackfillBoundary, BackfillImportBinding, BackfillImportOutcome, BackfillCaptureOutcome } from "./installed-intake-wire.ts";
+import type { HistoricalFragmentPlan } from "./historical-fragment-wire.ts";
+import type { HistoricalFragmentPlanRequest, CommitHistoricalObserverFragmentRequest } from "./historical-store-wire.ts";
+import { HISTORICAL_OPERATIONS, captureHistoricalCommand, historicalRequestFields, validateHistoricalReply } from "./historical-store-wire.ts";
+import type { HistoricalOperation, HistoricalReply, HistoricalDescriptorRequest, HistoricalStatusRequest, AppendHistoricalEntriesRequest, HistoricalEntriesRequest, HistoricalProgressRequest, PrepareHistoricalRequest, CommitHistoricalObserverRequest, CommitHistoricalReflectorRequest, HistoricalHeadersRequest, HistoricalBodyRequest, HistoricalDispositionsRequest, HistoricalEntriesBoundRequest, HistoricalSourceHeaderPage, HistoricalIntakeResult, HistoricalImportStatus, HistoricalEntryPage, HistoricalStageProgress, HistoricalObserverInput, HistoricalReflectorInput, HistoricalCommitResult, HistoricalHeaderPage, HistoricalRecord, HistoricalEntryDisposition } from "./historical-store-wire.ts";
 import { inspection } from "./inspection-wire.ts";
 import type { Inspection } from "./inspection-wire.ts";
 import { PROJECTION_OPERATIONS, captureProjectionCommand, projectionRequestFields, validateProjectionReply } from "./projection-store-wire.ts";
@@ -16,6 +34,11 @@ import type { WindowMemoryRequest, WindowMemory, StageOperation, StageProgressRe
 import { admissionDescriptor, counter, id, optionalId, plainData, scopeKeys, text } from "./admission-wire.ts";
 import type { AdmissionDescriptor } from "./admission-wire.ts";
 
+export { acceptedReceiptSource } from "./accepted-receipts-wire.ts";
+export { backfillBoundary, memoryOwner, memoryOwnerBinding } from "./installed-intake-wire.ts";
+export { ownerHeader } from "./installed-stage-wire.ts";
+/** Current outer runtime-store envelope, independent of operation-specific formats. */
+export const RUNTIME_STORE_WIRE_VERSION = 3 as const;
 /** Persistence identity only, not host policy authority. All nine fields required. */
 export interface RuntimeScope {
   hostNamespace: string; persistenceDomain: string; agentId: string; nativeStoreId: string;
@@ -36,7 +59,7 @@ export interface ProjectionState {
 export interface DiscoverScopesRequest extends RetireLocatorRequest { maxScopes: number; maxBytes: number }
 export interface DiscoveredScope { scope: RuntimeScope; checkpoint: ProcessingCheckpoint }
 export type ScopeDiscovery = { status: "not_found" } | { status: "found"; scopes: DiscoveredScope[] };
-export type DiscoverScopesResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; result: ScopeDiscovery } | RuntimeFailure;
+export type DiscoverScopesResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; result: ScopeDiscovery } | RuntimeFailure;
 export interface AcquireRequest extends RetireLocatorRequest { nativeGeneration: string | null }
 export interface ScopedStoreRequest { databasePath: string; scope: RuntimeScope }
 export interface CaptureRequest extends ScopedStoreRequest { target: AdmissionDescriptor; captureFormat: "delivered-messages-json-v1"; messagesJson: string }
@@ -48,11 +71,71 @@ export interface CaptureRead { advancementId: string; revision: string; target: 
 export interface CapturePage { upperRevision: string; afterRevision: string; hasMore: boolean; targets: CapturedTurn[] }
 export const RUNTIME_ERROR_CODES = ["INVALID_REQUEST", "INVALID_REPLY", "INCOMPATIBLE_WIRE", "UNSUPPORTED_SCHEMA", "UNRELATED_DATABASE", "SCOPE_NOT_FOUND", "RETIRED_SCOPE", "CAPTURE_CONFLICT", "STALE_PROGRESS", "INVALID_CURSOR", "BATCH_CONFLICT", "UNEXAMINED_OBSERVATION", "UNCHANGED_MAINTENANCE_TRIGGER", "MAINTENANCE_CONFLICT", "PROJECTION_CONFLICT", "READ_BINDING_MISMATCH", "VECTOR_BINDING_CONFLICT", "TOO_LARGE", "INVALID_STORED_DATA", "STORAGE_FAILURE", "NATIVE_FAILURE"] as const;
 export type RuntimeErrorCode = typeof RUNTIME_ERROR_CODES[number];
-export type RuntimeFailure = { wireVersion: 2; status: "error"; code: RuntimeErrorCode };
-export type RuntimeResult<T> = { wireVersion: 2; status: "ok"; scope: RuntimeScope; result: T } | RuntimeFailure;
-export type RetireLocatorResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
-export type ResetLocatorResult = { wireVersion: 2; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
+export type RuntimeFailure = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "error"; code: RuntimeErrorCode };
+export type RuntimeResult<T> = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; scope: RuntimeScope; result: T } | RuntimeFailure;
+export type RetireLocatorResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; outcome: "retired" | "already_retired" } | RuntimeFailure;
+export type ResetLocatorResult = { wireVersion: typeof RUNTIME_STORE_WIRE_VERSION; status: "ok"; locator: NativeSessionLocator; outcome: "reset" | "not_found" } | RuntimeFailure;
 export interface RuntimeStore {
+  /** Complete bounded examination metadata before separately authorized bodies. */
+  readAcceptedReceipts(input: AcceptedReceiptsRequest): Promise<RuntimeResult<AcceptedReceiptSource>>;
+  /** Structural storage only. Caller owns pressure, policy and semantic acceptance. */
+  readOwnerMemberships(input: ReadOwnerMembershipsRequest): Promise<RuntimeResult<readonly OwnerRecordMembership[]>>;
+  beginOwnerMaintenance(input: BeginOwnerMaintenanceRequest): Promise<RuntimeResult<OwnerMaintenanceAttempt>>;
+  readOwnerMaintenanceAttempt(input: ReadOwnerMaintenanceAttemptRequest): Promise<RuntimeResult<OwnerMaintenanceProgress | null>>;
+  failOwnerMaintenance(input: FailOwnerMaintenanceRequest): Promise<RuntimeResult<OwnerMaintenanceProgress>>;
+  publishOwnerMaintenance(input: PublishOwnerMaintenanceRequest): Promise<RuntimeResult<OwnerMaintenanceBatch>>;
+  readOwnerMaintenanceBatch(input: ReadOwnerMaintenanceBatchRequest): Promise<RuntimeResult<OwnerMaintenanceBatch | null>>;
+  /** Protected checkpoints only, never worker or policy authority. Historical
+   * input uses progress + source headers, then separate authorized bound bodies. */
+  readInstalledHistoricalObserverProgress(input: InstalledHistoricalProgressRequest): Promise<RuntimeResult<HistoricalStageProgress>>;
+  readInstalledHistoricalDispositions(input: InstalledHistoricalDispositionsRequest): Promise<RuntimeResult<readonly InstalledHistoricalDisposition[]>>;
+  commitInstalledHistoricalObserver(input: CommitInstalledHistoricalObserverRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
+  commitInstalledHistoricalObserverFragment(input: CommitInstalledHistoricalObserverFragmentRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
+  readInstalledObserverProgress(input: InstalledOwnerRequest): Promise<RuntimeResult<StageProgress>>;
+  prepareInstalledObserver(input: PrepareInstalledObserverRequest): Promise<RuntimeResult<InstalledObserverPreparation>>;
+  /** Metadata only. Holding this selection does not authorize hydration. */
+  selectInstalledObserver(input: InstalledOwnerRequest): Promise<RuntimeResult<InstalledObserverSelection>>;
+  /** Exact revalidation and hydration share one native read transaction. */
+  prepareInstalledObserverBound(input: PrepareInstalledObserverBoundRequest): Promise<RuntimeResult<ObserverInput>>;
+  commitInstalledObserver(input: CommitInstalledObserverRequest): Promise<RuntimeResult<StageCommitResult>>;
+  readOwnerReflectorProgress(input: InstalledOwnerRequest): Promise<RuntimeResult<OwnerReflectorProgress>>;
+  /** Metadata only. Authorize each exact header before the separate body read. */
+  prepareOwnerReflector(input: PrepareOwnerReflectorRequest): Promise<RuntimeResult<OwnerReflectorPage>>;
+  commitOwnerReflector(input: CommitOwnerReflectorRequest): Promise<RuntimeResult<OwnerReflectorCommitResult>>;
+  /** Metadata only at the mandatory frozen cut. No owner-index scan or body read. */
+  readOwnerRecordHeader(input: ReadOwnerRecordHeaderRequest): Promise<RuntimeResult<OwnerRecordLookup>>;
+  /** Exact source scope and stored owner association, never authority or a graph cut. */
+  readTerminalSourceHeader(input: ReadTerminalSourceHeaderRequest): Promise<RuntimeResult<TerminalSourceHeader | null>>;
+  /** Separately authorize the complete container and selected evidence before calling. */
+  readTerminalSourceBound(input: ReadTerminalSourceBoundRequest): Promise<RuntimeResult<BoundTerminalSource | null>>;
+  readOwnerRecordBound(input: ReadOwnerRecordBoundRequest): Promise<RuntimeResult<BoundOwnerRecord | null>>;
+  /** Complete metadata only. Selected retained window is not the active binding. */
+  readOwnerActiveMemorySnapshot(input: ReadOwnerActiveMemorySnapshotRequest): Promise<RuntimeResult<OwnerActiveMemorySnapshot>>;
+  readMemoryOwnerBinding(input: ScopedStoreRequest): Promise<RuntimeResult<MemoryOwnerBinding>>;
+  captureTurnWithBackfill(input: InstalledCaptureRequest): Promise<RuntimeResult<BackfillCaptureOutcome>>;
+  captureTurnInstalledLive(input: InstalledCaptureRequest): Promise<RuntimeResult<CaptureSaved>>;
+  readBackfillBoundary(input: InstalledOwnerRequest): Promise<RuntimeResult<BackfillBoundary | null>>;
+  bindBackfillImport(input: BindBackfillImportRequest): Promise<RuntimeResult<BackfillImportOutcome>>;
+  readBackfillImport(input: InstalledOwnerRequest): Promise<RuntimeResult<BackfillImportBinding | null>>;
+  /** Isolated historical persistence only. No implicit acquisition or source hydration. */
+  readHistoricalFragmentPlan(input: HistoricalFragmentPlanRequest): Promise<RuntimeResult<HistoricalFragmentPlan | null>>;
+  commitHistoricalObserverFragment(input: CommitHistoricalObserverFragmentRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
+  beginHistoricalImport(input: HistoricalDescriptorRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
+  readHistoricalImportStatus(input: HistoricalStatusRequest): Promise<RuntimeResult<HistoricalImportStatus | null>>;
+  appendHistoricalEntries(input: AppendHistoricalEntriesRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
+  sealHistoricalImport(input: HistoricalDescriptorRequest): Promise<RuntimeResult<HistoricalIntakeResult>>;
+  readSealedHistoricalEntries(input: HistoricalEntriesRequest): Promise<RuntimeResult<HistoricalEntryPage>>;
+  /** Header possession is not authorization. Bound reads hydrate exactly the captured set. */
+  readHistoricalSourceHeaders(input: HistoricalEntriesRequest): Promise<RuntimeResult<HistoricalSourceHeaderPage>>;
+  readHistoricalEntriesBound(input: HistoricalEntriesBoundRequest): Promise<RuntimeResult<HistoricalEntryPage>>;
+  readHistoricalStageProgress(input: HistoricalProgressRequest): Promise<RuntimeResult<HistoricalStageProgress>>;
+  prepareHistoricalObserver(input: PrepareHistoricalRequest): Promise<RuntimeResult<HistoricalObserverInput | null>>;
+  prepareHistoricalReflector(input: PrepareHistoricalRequest): Promise<RuntimeResult<HistoricalReflectorInput | null>>;
+  commitHistoricalObserver(input: CommitHistoricalObserverRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
+  commitHistoricalReflector(input: CommitHistoricalReflectorRequest): Promise<RuntimeResult<HistoricalCommitResult>>;
+  readHistoricalRecordHeaders(input: HistoricalHeadersRequest): Promise<RuntimeResult<HistoricalHeaderPage>>;
+  readHistoricalRecordBody(input: HistoricalBodyRequest): Promise<RuntimeResult<HistoricalRecord>>;
+  readHistoricalDispositions(input: HistoricalDispositionsRequest): Promise<RuntimeResult<readonly HistoricalEntryDisposition[]>>;
   readInspection(input: ScopedStoreRequest): Promise<RuntimeResult<Inspection>>;
   saveProjection(input: SaveProjectionRequest): Promise<RuntimeResult<ProjectionSaveReceipt>>;
   readSelectedProjection(input: ScopedStoreRequest): Promise<RuntimeResult<SelectedProjection>>;
@@ -66,6 +149,11 @@ export interface RuntimeStore {
   failMaintenance(input: FailMaintenanceRequest): Promise<RuntimeResult<MaintenanceProgress>>;
   publishMaintenance(input: PublishMaintenanceRequest): Promise<RuntimeResult<MaintenanceBatch>>;
   readMaintenanceBatch(input: MaintenanceBatchRequest): Promise<RuntimeResult<MaintenanceBatch | null>>;
+  /** Owner-bound cache primitives only, not membership or policy authority. */
+  readOwnerRecordHeaders(input: OwnerRecordHeadersRequest): Promise<RuntimeResult<OwnerRecordHeaderPage>>;
+  readOwnerVectorMetadata(input: OwnerVectorMetadataRequest): Promise<RuntimeResult<OwnerVectorMetadataPage>>;
+  putOwnerVectors(input: PutOwnerVectorsRequest): Promise<RuntimeResult<OwnerVectorPutOutcome>>;
+  rankOwnerVectors(input: RankOwnerVectorsRequest): Promise<RuntimeResult<OwnerVectorRanking>>;
   /** Protected index primitives only. Callers authorize every operation/candidate. */
   readRecordHeaders(input: RecordHeadersRequest): Promise<RuntimeResult<RecordHeaderPage>>;
   readVectorMetadata(input: VectorMetadataRequest): Promise<RuntimeResult<VectorMetadataPage>>;
@@ -96,7 +184,7 @@ export interface RuntimeStore {
   page(input: CapturePageRequest): Promise<RuntimeResult<CapturePage>>;
   retire(input: ScopedStoreRequest): Promise<RuntimeResult<null>>;
 }
-export type Operation = ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
+export type Operation = OwnerVectorOperation | OwnerMaintenanceOperation | InstalledStageOperation | InstalledOperation | HistoricalOperation | ProjectionOperation | MembershipOperation | VectorOperation | ExactSourceOperation | ExactRecordOperation | StageOperation | "discover_scopes" | "acquire" | "capture" | "read" | "page" | "retire" | "retire_locator" | "reset_locator" | "read_checkpoint" | "read_projection_state" | "read_inspection";
 const MAX_WIRE = 12 * 1024 * 1024;
 const I64_MAX = "9223372036854775807";
 const locatorKeys = ["hostNamespace", "agentId", "nativeStoreId", "sessionKey", "sessionId"] as const;
@@ -152,13 +240,18 @@ function bounded(input: unknown, max: number): number {
 export interface CapturedRequest { json: string; command: Data; operation: Operation }
 /** Copies every field before invoking native work. No getters, proxies or toJSON. */
 export function captureRuntimeRequest(operation: Operation, input: unknown): CapturedRequest {
+  const isOwnerVector = OWNER_VECTOR_OPERATIONS.includes(operation as OwnerVectorOperation);
+  const isOwnerMaintenance = OWNER_MAINTENANCE_OPERATIONS.includes(operation as OwnerMaintenanceOperation);
+  const isInstalledStage = INSTALLED_STAGE_OPERATIONS.includes(operation as InstalledStageOperation);
+  const isInstalled = INSTALLED_OPERATIONS.includes(operation as InstalledOperation);
+  const isHistorical = HISTORICAL_OPERATIONS.includes(operation as HistoricalOperation);
   const isProjection = PROJECTION_OPERATIONS.includes(operation as ProjectionOperation);
   const isMembership = MEMBERSHIP_OPERATIONS.includes(operation as MembershipOperation);
   const isVector = VECTOR_OPERATIONS.includes(operation as VectorOperation);
   const isStage = STAGE_OPERATIONS.includes(operation as StageOperation);
   const isExact = EXACT_RECORD_OPERATIONS.includes(operation as ExactRecordOperation);
   const isSource = EXACT_SOURCE_OPERATIONS.includes(operation as ExactSourceOperation);
-  const fields = isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
+  const fields = isOwnerVector ? ["scope", ...ownerVectorRequestFields(operation as OwnerVectorOperation)] : isOwnerMaintenance ? ["scope", ...ownerMaintenanceRequestFields(operation as OwnerMaintenanceOperation)] : isInstalledStage ? ["scope", ...installedStageRequestFields(operation as InstalledStageOperation)] : isInstalled ? ["scope", ...installedRequestFields(operation as InstalledOperation)] : isHistorical ? ["scope", ...historicalRequestFields(operation as HistoricalOperation)] : isProjection ? ["scope", ...projectionRequestFields(operation as ProjectionOperation)] : isMembership ? ["scope", ...membershipRequestFields(operation as MembershipOperation)] : isVector ? ["scope", ...vectorRequestFields(operation as VectorOperation)] : isSource ? ["scope", ...sourceRequestFields(operation as ExactSourceOperation)] : isExact ? ["scope", ...exactRequestFields(operation as ExactRecordOperation)] : isStage ? ["scope", ...stageRequestFields(operation as StageOperation)] : operation === "discover_scopes" ? ["locator", "maxScopes", "maxBytes"] : (operation === "retire_locator" || operation === "reset_locator") ? ["locator"] : operation === "acquire" ? ["locator", "nativeGeneration"] : ["scope", ...(operation === "capture" ? ["target", "captureFormat", "messagesJson"] : operation === "read" ? ["advancementId"] : operation === "page" ? ["afterRevision", "upperRevision", "limit", "maxBytes"] : [])];
   const r = plainData(input, ["databasePath", ...fields]);
   const databasePath = text(r.databasePath, 4096);
   if (!isAbsolute(databasePath) || databasePath.includes("\0")) invalid();
@@ -171,7 +264,12 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
     }
   } else {
     const s = scope(r.scope); command.scope = s;
-    if (isProjection) Object.assign(command, captureProjectionCommand(operation as ProjectionOperation, r, s));
+    if (isOwnerVector) Object.assign(command, captureOwnerVectorCommand(operation as OwnerVectorOperation, r, s));
+    else if (isOwnerMaintenance) Object.assign(command, captureOwnerMaintenanceCommand(operation as OwnerMaintenanceOperation, r, s));
+    else if (isInstalledStage) Object.assign(command, captureInstalledStageCommand(operation as InstalledStageOperation, r, s));
+    else if (isInstalled) Object.assign(command, captureInstalledCommand(operation as InstalledOperation, r, s));
+    else if (isHistorical) Object.assign(command, captureHistoricalCommand(operation as HistoricalOperation, r, s));
+    else if (isProjection) Object.assign(command, captureProjectionCommand(operation as ProjectionOperation, r, s));
     else if (isMembership) Object.assign(command, captureMembershipCommand(operation as MembershipOperation, r, s));
     else if (isVector) Object.assign(command, captureVectorCommand(operation as VectorOperation, r, s));
     else if (isSource) Object.assign(command, captureSourceCommand(operation as ExactSourceOperation, r, s));
@@ -192,7 +290,7 @@ export function captureRuntimeRequest(operation: Operation, input: unknown): Cap
       command.limit = bounded(r.limit, 64); command.maxBytes = bounded(r.maxBytes, 8 * 1024 * 1024);
     }
   }
-  const json = JSON.stringify({ wireVersion: 2, databasePath, command });
+  const json = JSON.stringify({ wireVersion: RUNTIME_STORE_WIRE_VERSION, databasePath, command });
   if (Buffer.byteLength(json) > MAX_WIRE) invalid();
   return { json, command, operation };
 }
@@ -204,11 +302,12 @@ function captured(input: unknown, s: RuntimeScope, revision: string, expectedId?
   if (Buffer.byteLength(JSON.stringify(target)) > 32 * 1024) invalid();
   return { recordedRevision, target, captureFormat: r.captureFormat, messagesJson: text(r.messagesJson, 4 * 1024 * 1024) };
 }
-export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: 2, status: "error", code }; }
-export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
-  const parsed: unknown = JSON.parse(text(input, MAX_WIRE));
+export function runtimeFailure(code: RuntimeErrorCode): RuntimeFailure { return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "error", code }; }
+export function validateRuntimeReply(input: unknown, request: CapturedRequest): RuntimeResult<null | CaptureSaved | CaptureRead | CapturePage | ProcessingCheckpoint | ProjectionState | Inspection | OwnerVectorReply | OwnerMaintenanceReply | InstalledStageReply | InstalledReply | HistoricalReply | ProjectionReply | MembershipReply | StageReply | ExactRecordReply | ExactSourceReply | VectorReply> | RetireLocatorResult | ResetLocatorResult | DiscoverScopesResult {
+  const encoded = text(input, MAX_WIRE);
+  const parsed: unknown = (["read_owner_record_header", "read_terminal_source_header", "read_terminal_source_bound"].includes(request.operation) || request.operation === "read_owner_active_memory_snapshot" || OWNER_VECTOR_OPERATIONS.includes(request.operation as OwnerVectorOperation) || OWNER_MAINTENANCE_OPERATIONS.includes(request.operation as OwnerMaintenanceOperation)) ? parseOwnerReply(encoded) : JSON.parse(encoded);
   const p = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result", "code", "locator", "outcome"], ["operation", "scope", "result", "code", "locator", "outcome"]);
-  if (p.wireVersion !== 2) invalid();
+  if (p.wireVersion !== RUNTIME_STORE_WIRE_VERSION) invalid();
   if (p.status === "error") {
     const e = plainData(parsed, ["wireVersion", "status", "code"]);
     if (!RUNTIME_ERROR_CODES.includes(e.code as RuntimeErrorCode) || e.code === "INVALID_REPLY") invalid();
@@ -222,7 +321,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     const v = plainData(r.result, ["status", "scopes"], ["scopes"]);
     if (v.status === "not_found") {
       plainData(r.result, ["status"]);
-      return { wireVersion: 2, status: "ok", locator, result: { status: "not_found" } };
+      return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", locator, result: { status: "not_found" } };
     }
     if (v.status !== "found" || !Array.isArray(v.scopes) || v.scopes.length === 0 || v.scopes.length > (request.command.maxScopes as number)) invalid();
     let previous: Buffer | undefined;
@@ -240,7 +339,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     // Same canonical core JSON byte budget, numeric checkpoints without Number conversion.
     const core = { status: "found", scopes: scopes.map(s => ({ scope: coreScope(s.scope), checkpoint: s.checkpoint })) };
     if (Buffer.byteLength(JSON.stringify(core)) - 4 * scopes.length > (request.command.maxBytes as number)) invalid();
-    return { wireVersion: 2, status: "ok", locator, result: { status: "found", scopes } };
+    return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", locator, result: { status: "found", scopes } };
   }
   if (request.operation === "retire_locator" || request.operation === "reset_locator") {
     const r = plainData(parsed, ["wireVersion", "status", "operation", "locator", "outcome"]);
@@ -251,7 +350,7 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     const locator = nativeLocator(r.locator);
     const expected = request.command.locator as NativeSessionLocator;
     for (const key of locatorKeys) if (locator[key] !== expected[key]) invalid();
-    return { wireVersion: 2, status: "ok", locator, outcome: r.outcome } as RetireLocatorResult | ResetLocatorResult;
+    return { wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", locator, outcome: r.outcome } as RetireLocatorResult | ResetLocatorResult;
   }
   const r = plainData(parsed, ["wireVersion", "status", "operation", "scope", "result"]);
   if (r.status !== "ok" || r.operation !== request.operation) invalid();
@@ -262,7 +361,12 @@ export function validateRuntimeReply(input: unknown, request: CapturedRequest): 
     for (const key of locatorKeys) if (s[key] !== locator[key]) invalid();
     if (s.nativeGeneration !== c.nativeGeneration) invalid();
   } else for (const key of scopeKeys) if (s[key] !== (c.scope as Data)[key]) invalid();
-  const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: 2, status: "ok", scope: s, result });
+  const success = <T>(result: T): RuntimeResult<T> => ({ wireVersion: RUNTIME_STORE_WIRE_VERSION, status: "ok", scope: s, result });
+  if (OWNER_VECTOR_OPERATIONS.includes(request.operation as OwnerVectorOperation)) return success(validateOwnerVectorReply(request.operation as OwnerVectorOperation, r.result, c, s));
+  if (OWNER_MAINTENANCE_OPERATIONS.includes(request.operation as OwnerMaintenanceOperation)) return success(validateOwnerMaintenanceReply(request.operation as OwnerMaintenanceOperation, r.result, c, s));
+  if (INSTALLED_STAGE_OPERATIONS.includes(request.operation as InstalledStageOperation)) return success(validateInstalledStageReply(request.operation as InstalledStageOperation, r.result, c, s));
+  if (INSTALLED_OPERATIONS.includes(request.operation as InstalledOperation)) return success(validateInstalledReply(request.operation as InstalledOperation, r.result, c, s));
+  if (HISTORICAL_OPERATIONS.includes(request.operation as HistoricalOperation)) return success(validateHistoricalReply(request.operation as HistoricalOperation, r.result, c, s));
   if (PROJECTION_OPERATIONS.includes(request.operation as ProjectionOperation)) return success(validateProjectionReply(request.operation as ProjectionOperation, r.result, c, s));
   if (MEMBERSHIP_OPERATIONS.includes(request.operation as MembershipOperation)) return success(validateMembershipReply(request.operation as MembershipOperation, r.result, c, s));
   if (VECTOR_OPERATIONS.includes(request.operation as VectorOperation)) return success(validateVectorReply(request.operation as VectorOperation, r.result, c, s));

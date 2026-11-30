@@ -9,7 +9,7 @@ type StageConfig = { readonly model: string | null; readonly instructions: strin
 export interface OmConfig {
   readonly enabled: boolean;
   readonly worker: { readonly agentId: string; readonly sourceAgentIds: readonly string[] } | null;
-  readonly backfill: { readonly eligibility: typeof ELIGIBILITY; readonly lookbackDays: number | null };
+  readonly backfill: { readonly enabled: boolean; readonly eligibility: typeof ELIGIBILITY; readonly lookbackDays: number | null };
   readonly observer: StageConfig & { readonly batchMaxTokens: number };
   readonly reflector: StageConfig;
   readonly observationMaintenance: StageConfig;
@@ -122,7 +122,8 @@ export function parseOmConfig(input: unknown): OmConfigResult {
       worker = { agentId, sourceAgentIds };
     }
     if (enabled && !worker) invalid();
-    const backfill = root.backfill === undefined ? {} : object(root.backfill, ["eligibility", "lookbackDays"]);
+    const backfill = root.backfill === undefined ? {} : object(root.backfill, ["enabled", "eligibility", "lookbackDays"]);
+    const backfillEnabled = backfill.enabled === undefined ? false : boolean(backfill.enabled);
     if (backfill.eligibility !== undefined && text(backfill.eligibility, 64) !== ELIGIBILITY) invalid();
     let lookbackDays: number | null = null;
     if (backfill.lookbackDays !== undefined) {
@@ -157,7 +158,7 @@ export function parseOmConfig(input: unknown): OmConfigResult {
     } else if (root.embeddings === null) scalar(null);
     const telemetry = root.telemetry === undefined ? {} : object(root.telemetry, ["enabled"]);
     const config: OmConfig = {
-      enabled, worker, backfill: { eligibility: ELIGIBILITY, lookbackDays },
+      enabled, worker, backfill: { enabled: backfillEnabled, eligibility: ELIGIBILITY, lookbackDays },
       observer: stage(root.observer, true) as OmConfig["observer"], reflector: stage(root.reflector),
       observationMaintenance: stage(root.observationMaintenance), reflectionMaintenance: stage(root.reflectionMaintenance),
       memory, context: budgets(root.context, { recentTokens: 8000 }) as OmConfig["context"],
@@ -191,6 +192,7 @@ export const omConfigSchema = freeze({
       sourceAgentIds: { type: "array", items: agentSchema, minItems: 1, maxItems: 128, uniqueItems: true },
     }, ["agentId", "sourceAgentIds"]),
     backfill: closedSchema({
+      enabled: { type: "boolean", default: false },
       eligibility: { type: "string", const: ELIGIBILITY, default: ELIGIBILITY },
       lookbackDays: { anyOf: [{ type: "null" }, { type: "number", exclusiveMinimum: 0, maximum: MAX_LOOKBACK_DAYS }], default: null },
     }),

@@ -12,7 +12,7 @@ const captureNative = { ...native, operation: "capture", site: "capture_store_ac
 const captureExecution = { ...captureNative, site: "capture_execution", phase: "commit_capture" } as const;
 const anchor = { agentId: "agent", nativeStoreId: "native", sessionKey: "key", sessionId: "session", nativeGeneration: null, entryId: "entry", sequence: null, effectiveParentId: null, messagePosition: null, idempotencyKey: null };
 const captureRequest = { ...request, captureFormat: "delivered-messages-json-v1" as const, messagesJson: "[]", target: { advancementId: "A", owner: { engineId: "engine", pluginId: null }, admission: { anchor, logicalTurnId: "turn", role: "user" as const }, terminal: anchor, deliveredMessagesDigest: { scheme: "delivered-messages-json-v1-sha256" as const, value: "0".repeat(64) } } };
-const failure = (code = "STORAGE_FAILURE") => ({ wireVersion: 2, status: "error", code });
+const failure = (code = "STORAGE_FAILURE") => ({ wireVersion: 3, status: "error", code });
 
 const acquireNative = { ...native, operation: "acquire", site: "acquire_execution", phase: "schema_begin" } as const;
 const acquireRequest = { databasePath: request.databasePath, locator: { hostNamespace: "host", agentId: "agent", nativeStoreId: "native", sessionKey: "key", sessionId: "session" }, nativeGeneration: null };
@@ -197,7 +197,7 @@ test("diagnostic sinks cannot change replies, request validation, non-checkpoint
     assert.ok(result.status === "error" && ["NATIVE_FAILURE", "INVALID_REPLY"].includes(result.code));
     late?.(JSON.stringify(native)); assert.equal(events.length, before);
   }
-  const success = { wireVersion: 2, status: "ok", operation: "read_checkpoint", scope, result: { start: "0", current: "0" } };
+  const success = { wireVersion: 3, status: "ok", operation: "read_checkpoint", scope, result: { start: "0", current: "0" } };
   assert.equal((await createRuntimeStore(() => JSON.stringify(success), event => events.push(event)).readCheckpoint(request)).status, "ok");
   assert.equal(events.length, before);
 });

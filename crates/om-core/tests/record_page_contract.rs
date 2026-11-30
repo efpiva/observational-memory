@@ -532,7 +532,7 @@ fn schema_three_without_coordinates_is_refused_byte_for_byte_before_mutation() {
     .unwrap();
     drop(db);
     let before = bytes(&dir);
-    assert_eq!(SCHEMA_VERSION, 12);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert!(matches!(
         MemoryStore::open(&path, scope()),
         Err(StoreError::UnsupportedSchema { version: 3 })

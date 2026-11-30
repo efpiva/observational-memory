@@ -16,7 +16,7 @@ const addonPath=fileURLToPath(new URL("../../../.native/om-node.node",import.met
 const fixturePath=fileURLToPath(new URL("../../../target/debug/examples/native_admission_fixture",import.meta.url));
 const raw=createRequire(import.meta.url)(addonPath) as {runtimeStoreCommand(r:string):Promise<string>};
 const store=loadNativeBinding(addonPath).runtimeStore;
-const error=(code:string)=>({wireVersion:2,status:"error",code});
+const error=(code:string)=>({wireVersion:3,status:"error",code});
 function ok<T>(r:RuntimeResult<T>):T{assert.equal(r.status,"ok",JSON.stringify(r));if(r.status!=="ok")throw Error("expected success");return r.result;}
 function nonnull<T>(r:T|null):T{assert.notEqual(r,null);return r!;}
 const identity={pressure:"9007199254740995",target:"9007199254740993",renderer:"renderer",estimator:"estimator",policy:"policy",operatorRetry:null};
@@ -56,8 +56,8 @@ test("actual addon projection state binds fresh, captured, clean-empty, large-cu
   const corrupt=new DatabaseSync(databasePath);corrupt.exec("UPDATE records SET payload='not json'; UPDATE admission_targets SET messages_json='not json',payload='not json'; UPDATE sources SET binding='not json'; UPDATE source_bindings SET origin='not json'; UPDATE vectors SET vector_bytes=x'ff'");corrupt.close();
   const bytes=readFileSync(databasePath);assert.deepEqual(ok(await store.readProjectionState(scoped)),before);assert.deepEqual(readFileSync(databasePath),bytes);assert.equal((await store.readWindowMemory({...scoped,processingStart:"0",maxRecords:64,maxTextBytes:65536,maxBytes:2097152})).status,"error");
   assert.equal((await store.resetLocator({databasePath,locator})).status,"ok");const reset=ok(await store.readProjectionState(scoped));assert.deepEqual(reset.checkpoint,{start:later.snapshot.cut,current:later.snapshot.cut});assert.deepEqual(reset.snapshot.active,[]);assert.equal(reset.observer.revision,"0");assert.equal(reset.reflector.revision,"0");assert.deepEqual(ok(await store.readStageProgress({...scoped,processingStart:"0",stage:"reflector"})),state.reflector);assert.deepEqual(ok(await store.readActiveMemorySnapshot({...scoped,processingStart:"0"})).active,state.snapshot.active);
-  for(const key of Object.keys(scope)){const foreign={...scope,[key]:"foreign"};assert.equal((await store.readProjectionState({databasePath,scope:foreign})).status,"error");const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath,command:{operation:"read_projection_state",scope:foreign}})));assert.equal(reply.status,"error");}
-  for(const extra of [{processingStart:"0"},{cut:"0"}])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath,command:{operation:"read_projection_state",scope,...extra}}))),error("INVALID_REQUEST"));
+  for(const key of Object.keys(scope)){const foreign={...scope,[key]:"foreign"};assert.equal((await store.readProjectionState({databasePath,scope:foreign})).status,"error");const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath,command:{operation:"read_projection_state",scope:foreign}})));assert.equal(reply.status,"error");}
+  for(const extra of [{processingStart:"0"},{cut:"0"}])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath,command:{operation:"read_projection_state",scope,...extra}}))),error("INVALID_REQUEST"));
   ok(await store.retire(scoped));assert.deepEqual(await store.readProjectionState(scoped),error("RETIRED_SCOPE"));
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
@@ -122,24 +122,49 @@ test("actual addon unchanged triggers, exact failure, no-progress and view stale
   await reflect(f,true);const base=await begin(f,"observation","fail");
   assert.deepEqual(ok(await store.failMaintenance({...f.scoped,attempt:base.attempt})),{attempt:base.attempt,outcome:"failed",batchId:null});
   assert.deepEqual(ok(await store.readMaintenanceProgress({...f.scoped,processingStart:"0",kind:"observation"})),{attempt:base.attempt,outcome:"failed",batchId:null});
-  assert.deepEqual(await store.beginMaintenance({...f.scoped,snapshot:ok(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"})),kind:"observation",attemptId:"unchanged",identity:{...identity,operatorRetry:"fail"}}),error("UNCHANGED_MAINTENANCE_TRIGGER"));
+  const redone=ok(await store.beginMaintenance({...f.scoped,snapshot:ok(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"})),kind:"observation",attemptId:"redone",identity:{...identity,operatorRetry:"fail"}}));
+  assert.equal(redone.triggerDigest,base.attempt.triggerDigest);assert.ok(BigInt(redone.revision)>BigInt(base.attempt.revision));
+  assert.deepEqual(await store.failMaintenance({...f.scoped,attempt:base.attempt}),error("MAINTENANCE_CONFLICT"));
   const valid=await begin(f,"reflection","unrelated");ok(await store.capture(capture(f.databasePath,f.scope,"later")));
   const h=valid.snapshot.active[0].header,space={formatVersion:1 as const,protocol:"openai-compatible" as const,provider:"p",model:"m",profileVersion:"v",dimensions:2,endpointDigest:`om-embedding-endpoint-v1-sha256:${"a".repeat(64)}`,textRecipe:"raw-text-json-string-v1" as const};
   ok(await store.putVectors({...f.scoped,space,items:[{header:h,inputDigest:`om-embedding-input-v1-sha256:${"a".repeat(64)}`,values:[1,0]}]}));
   const p=proposal(valid,"empty",[]),batch=ok(await store.publishMaintenance({...f.scoped,proposal:p}));assert.equal(batch.outcome,"no_progress");assert.equal(batch.beforeVersion,batch.afterVersion);assert.equal(batch.digest,maintenanceProposalDigest(p));
   const stale=await begin(f,"observation","stale"),newInput=nonnull(ok(await store.prepareObserver({...f.scoped,processingStart:"0",maxBytes:8388608})));ok(await store.commitObserver({...f.scoped,batchId:"later-original",input:newInput,records:[observed("o3",newInput)]}));
   assert.deepEqual(await store.publishMaintenance({...f.scoped,proposal:proposal(stale,"stale-batch",[])}),error("STALE_PROGRESS"));
-  assert.deepEqual(ok(await store.readMaintenanceAttempt({...f.scoped,processingStart:"0",kind:"observation",attemptId:"fail"})),{attempt:base.attempt,outcome:"failed",batchId:null});
+  assert.equal(ok(await store.readMaintenanceAttempt({...f.scoped,processingStart:"0",kind:"observation",attemptId:"fail"})),null,"reclaimed unpublished attempt IDs are absent, never mistaken for a receipt");
  }finally{f.clean();}
 });
 
+for (const mutation of ["UPDATE maintenance_attempts SET outcome='failed',batch_id=NULL", "DELETE FROM maintenance_attempts"]) {
+ test(`actual addon legacy committed batch refuses inconsistent receipt reclaim: ${mutation}`, async () => {
+  const f = await fixture();
+  try {
+   const base = await begin(f, "reflection", "committed"), p = proposal(base, "independent-batch-id", []);
+   const batch = ok(await store.publishMaintenance({ ...f.scoped, proposal: p }));
+   assert.equal(batch.outcome, "no_progress");
+   const db = new DatabaseSync(f.databasePath);
+   const original = db.prepare("SELECT result FROM maintenance_batches").all();
+   db.exec(mutation); db.close();
+   const bytes = readFileSync(f.databasePath);
+   const snapshot = ok(await store.readActiveMemorySnapshot({ ...f.scoped, processingStart: "0" }));
+   assert.deepEqual(await store.beginMaintenance({ ...f.scoped, snapshot, kind: "reflection", attemptId: "duplicate", identity: { ...identity, operatorRetry: "committed" } }), error("INVALID_STORED_DATA"));
+   assert.equal(ok(await store.readMaintenanceAttempt({ ...f.scoped, processingStart: "0", kind: "reflection", attemptId: "duplicate" })), null);
+   assert.deepEqual(ok(await store.readMaintenanceBatch({ ...f.scoped, processingStart: "0", batchId: p.batchId, expectedDigest: batch.digest })), batch);
+   assert.deepEqual(readFileSync(f.databasePath), bytes);
+   const after = new DatabaseSync(f.databasePath);
+   assert.deepEqual(after.prepare("SELECT result FROM maintenance_batches").all(), original); after.close();
+  } finally { f.clean(); }
+ });
+}
+
 test("actual addon membership reads are readonly under a separate reserved writer, reject schema10 and honor retirement",async()=>{
+ const schemaVersion=loadNativeBinding(addonPath).getBindingInfo().storeSchemaVersion;
  const f=await fixture();let child:ReturnType<typeof spawn>|undefined,closed:Promise<void>|undefined,lines:ReturnType<typeof createInterface>|undefined;
  try{
   const base=await begin(f,"observation","reserved");child=spawn(fixturePath,["reserved",f.databasePath],{stdio:["pipe","pipe","pipe"]});closed=new Promise((resolve,reject)=>{child!.once("close",code=>code===0?resolve():reject(Error("fixture failed")));child!.once("error",reject);});lines=createInterface({input:child.stdout!});await new Promise<void>((resolve,reject)=>{lines!.on("line",s=>{if(s==="LOCKED")resolve();});child!.once("error",reject);child!.once("close",()=>reject(Error("closed early")));});
   const bytes=readFileSync(f.databasePath);ok(await store.readProjectionState(f.scoped));ok(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"}));await inventory(f,base.snapshot,["o2","o1","o2"]);ok(await store.readMaintenanceProgress({...f.scoped,processingStart:"0",kind:"observation"}));ok(await store.readMaintenanceAttempt({...f.scoped,processingStart:"0",kind:"observation",attemptId:"reserved"}));assert.equal(ok(await store.readMaintenanceBatch({...f.scoped,processingStart:"0",batchId:"absent",expectedDigest:"a".repeat(64)})),null);assert.deepEqual(readFileSync(f.databasePath),bytes);
   assert.deepEqual(await store.failMaintenance({...f.scoped,attempt:base.attempt}),error("STORAGE_FAILURE"));child.stdin!.end("release\n");await closed;lines.close();child=undefined;
-  const db=new DatabaseSync(f.databasePath);db.exec("PRAGMA user_version=10");db.close();const old=readFileSync(f.databasePath);assert.deepEqual(await store.readProjectionState(f.scoped),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"}),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(await store.failMaintenance({...f.scoped,attempt:base.attempt}),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(readFileSync(f.databasePath),old);const restore=new DatabaseSync(f.databasePath);restore.exec("PRAGMA user_version=12");restore.close();
+  const db=new DatabaseSync(f.databasePath);db.exec("PRAGMA user_version=10");db.close();const old=readFileSync(f.databasePath);assert.deepEqual(await store.readProjectionState(f.scoped),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"}),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(await store.failMaintenance({...f.scoped,attempt:base.attempt}),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(readFileSync(f.databasePath),old);const restore=new DatabaseSync(f.databasePath);restore.exec(`PRAGMA user_version=${schemaVersion}`);restore.close();
   ok(await store.retire(f.scoped));assert.deepEqual(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"}),error("RETIRED_SCOPE"));assert.deepEqual(await store.failMaintenance({...f.scoped,attempt:base.attempt}),error("RETIRED_SCOPE"));
   const retired=new DatabaseSync(f.databasePath);for(const table of ["maintenance_batches","maintenance_attempts","membership_events","maintenance_examination"])assert.equal(retired.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n,0);retired.close();
  }finally{child?.stdin?.end("release\n");await closed;lines?.close();f.clean();}
@@ -151,9 +176,9 @@ test("actual addon rejects nested foreign scope before database opening and call
   const request={...f.scoped,scope:{...f.scope},proposal:structuredClone(p)},pending=store.publishMaintenance(request);(request.proposal.additions[0] as any).text="mutated";(request.proposal.attempt.scope as any).sessionId="foreign";request.scope.lineageId="foreign";assert.equal(ok(await pending).digest,digest);
   for(const key of Object.keys(f.scope)){
    const bad=structuredClone(saved) as any;bad.snapshot.scope[key]="foreign";
-   const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath:join(f.dir,"absent","never-open.sqlite"),command:{operation:"publish_maintenance",scope:f.scope,proposal:bad}})));assert.deepEqual(reply,error("INVALID_REQUEST"));
+   const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath:join(f.dir,"absent","never-open.sqlite"),command:{operation:"publish_maintenance",scope:f.scope,proposal:bad}})));assert.deepEqual(reply,error("INVALID_REQUEST"));
   }
-  const wire={wireVersion:2,databasePath:f.databasePath,command:{operation:"begin_maintenance",scope:f.scope,snapshot:base.snapshot,kind:"observation",attemptId:"bad",identity}};
+  const wire={wireVersion:3,databasePath:f.databasePath,command:{operation:"begin_maintenance",scope:f.scope,snapshot:base.snapshot,kind:"observation",attemptId:"bad",identity}};
   for(const mutate of [(r:any)=>{delete r.command.identity.operatorRetry;},(r:any)=>{r.command.identity.target=1;},(r:any)=>{r.command.snapshot.active[0].birthWindow="01";},(r:any)=>{delete r.command.snapshot.scope.nativeGeneration;},(r:any)=>{r.command.snapshot.active[0].header.extra=true;}]){const bad=structuredClone(wire);mutate(bad);assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(bad))),error("INVALID_REQUEST"));}
   const exact=ok(await store.readActiveMemorySnapshot({...f.scoped,processingStart:"0"}));assert.ok(exact.active.some(r=>r.header.id==="owned"));
  }finally{f.clean();}

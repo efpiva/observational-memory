@@ -163,8 +163,15 @@ impl MemoryStore {
             .filter(|v| *v <= i64::MAX as u64)
             .ok_or(StoreError::RevisionExhausted)?;
         for item in &missing {
-            let bytes: Vec<u8> = item.values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            tx.execute("INSERT INTO vectors(scope,canonical_space,record_id,payload_digest,input_digest,vector_bytes,byte_digest,created_revision) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![self.scope_key, canonical, item.header.id, item.header.payload_digest, item.input_digest, bytes, byte_digest(&bytes), next as i64])?;
+            insert_vector(
+                &tx,
+                &self.scope_key,
+                &canonical,
+                &item.header,
+                &item.input_digest,
+                &item.values,
+                next,
+            )?;
         }
         if tx.execute(
             "UPDATE scopes SET revision=?1 WHERE identity=?2 AND revision=?3",
@@ -335,13 +342,9 @@ impl MemoryStore {
                 result.missing_ids.push(header.id.clone());
             }
         }
-        result.hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.header.created_revision.cmp(&b.header.created_revision))
-                .then_with(|| a.header.append_ordinal.cmp(&b.header.append_ordinal))
-                .then_with(|| a.header.id.cmp(&b.header.id))
-        });
+        result
+            .hits
+            .sort_by(|a, b| compare_rank(a.score, &a.header, b.score, &b.header));
         result.hits.truncate(limit);
         encoded_size(&result, max_bytes)?;
         tx.commit()?;
@@ -349,7 +352,7 @@ impl MemoryStore {
     }
 }
 
-fn output_bound(max: usize) -> Result<()> {
+pub(super) fn output_bound(max: usize) -> Result<()> {
     if max == 0 || max > MAX_INDEX_OUTPUT_BYTES {
         return Err(too_large());
     }
@@ -389,17 +392,65 @@ fn match_header(
     }
     Ok(())
 }
-struct StoredVector {
-    input_digest: String,
-    values: Vec<f64>,
+pub(super) struct StoredVector {
+    pub input_digest: String,
+    pub values: Vec<f64>,
 }
+/// Only immutable vector binding fields, never a manufactured source scope.
+pub(super) trait VectorHeader {
+    fn id(&self) -> &str;
+    fn payload_digest(&self) -> &str;
+    fn created_revision(&self) -> u64;
+    fn append_ordinal(&self) -> usize;
+}
+pub(super) fn compare_rank<H: VectorHeader>(a: f64, ah: &H, b: f64, bh: &H) -> std::cmp::Ordering {
+    b.total_cmp(&a)
+        .then_with(|| ah.created_revision().cmp(&bh.created_revision()))
+        .then_with(|| ah.append_ordinal().cmp(&bh.append_ordinal()))
+        .then_with(|| ah.id().cmp(bh.id()))
+}
+macro_rules! vector_header {
+    ($t:ty) => {
+        impl VectorHeader for $t {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn payload_digest(&self) -> &str {
+                &self.payload_digest
+            }
+            fn created_revision(&self) -> u64 {
+                self.created_revision
+            }
+            fn append_ordinal(&self) -> usize {
+                self.append_ordinal
+            }
+        }
+    };
+}
+vector_header!(RecordHeader);
+vector_header!(OwnerRecordHeader);
+
+pub(super) fn insert_vector<H: VectorHeader>(
+    c: &Connection,
+    key: &str,
+    canonical: &str,
+    header: &H,
+    input_digest: &str,
+    values: &[f64],
+    next: u64,
+) -> Result<()> {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    c.execute("INSERT INTO vectors(scope,canonical_space,record_id,payload_digest,input_digest,vector_bytes,byte_digest,created_revision) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![key, canonical, header.id(), header.payload_digest(), input_digest, bytes, byte_digest(&bytes), next as i64])?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn load_vector_metadata(
+pub(super) fn load_vector_metadata<H: VectorHeader>(
     c: &Connection,
     key: &str,
     canonical: &str,
     space: &VectorSpace,
-    header: &RecordHeader,
+    header: &H,
     current: u64,
     cut: u64,
     work: &mut Work,
@@ -407,13 +458,13 @@ fn load_vector_metadata(
     // A row after cut is missing. This query never selects vector bytes.
     {
         let mut statement = c.prepare("SELECT typeof(payload_digest),length(CAST(payload_digest AS BLOB)),CASE WHEN typeof(payload_digest)='text' AND length(CAST(payload_digest AS BLOB))<=128 THEN payload_digest END,typeof(input_digest),length(CAST(input_digest AS BLOB)),CASE WHEN typeof(input_digest)='text' AND length(CAST(input_digest AS BLOB))<=128 THEN input_digest END,CASE WHEN typeof(created_revision)='integer' THEN created_revision END,typeof(byte_digest),length(CAST(byte_digest AS BLOB)),CASE WHEN typeof(byte_digest)='text' AND length(CAST(byte_digest AS BLOB))<=128 THEN byte_digest END,typeof(vector_bytes),length(vector_bytes) FROM vectors WHERE scope=?1 AND canonical_space=?2 AND record_id=?3")?;
-        let mut rows = statement.query(params![key, canonical, header.id])?;
+        let mut rows = statement.query(params![key, canonical, header.id()])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
         let created = match row.get_ref(6)? {
             ValueRef::Integer(v)
-                if v > 0 && v as u64 <= current && v as u64 > header.created_revision =>
+                if v > 0 && v as u64 <= current && v as u64 > header.created_revision() =>
             {
                 v as u64
             }
@@ -427,7 +478,7 @@ fn load_vector_metadata(
         let digest = guarded_text(row, 7, 128)?;
         work.charge(payload.len() + input.len() + digest.len() + size_of::<VectorMetadata>())?;
         let size = space.dimensions * size_of::<f64>();
-        if payload != header.payload_digest
+        if payload != header.payload_digest()
             || !valid_digest(input, INPUT_DIGEST_DOMAIN)
             || !valid_digest(digest, VECTOR_DIGEST_DOMAIN)
             || !matches!((row.get_ref(10)?, row.get_ref(11)?),
@@ -444,12 +495,12 @@ fn load_vector_metadata(
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn load_vector(
+pub(super) fn load_vector<H: VectorHeader>(
     c: &Connection,
     key: &str,
     canonical: &str,
     space: &VectorSpace,
-    header: &RecordHeader,
+    header: &H,
     current: u64,
     cut: u64,
     work: &mut Work,
@@ -461,7 +512,7 @@ fn load_vector(
     };
     let size = space.dimensions * size_of::<f64>();
     let mut statement = c.prepare("SELECT typeof(vector_bytes),length(vector_bytes),CASE WHEN typeof(vector_bytes)='blob' AND length(vector_bytes)=?4 THEN vector_bytes END,typeof(byte_digest),length(CAST(byte_digest AS BLOB)),CASE WHEN typeof(byte_digest)='text' AND length(CAST(byte_digest AS BLOB))<=128 THEN byte_digest END FROM vectors WHERE scope=?1 AND canonical_space=?2 AND record_id=?3")?;
-    let mut rows = statement.query(params![key, canonical, header.id, size as i64])?;
+    let mut rows = statement.query(params![key, canonical, header.id(), size as i64])?;
     let row = rows.next()?.ok_or(StoreError::InvalidStoredData)?;
     let bytes = match (row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?) {
         (ValueRef::Text(b"blob"), ValueRef::Integer(n), ValueRef::Blob(bytes))

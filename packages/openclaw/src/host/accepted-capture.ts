@@ -1,6 +1,6 @@
 import { id, text } from "@efpiva/observational-memory/admission-wire";
 import type { OmConfig } from "../config.ts";
-import type { RuntimeStore, NativeSessionLocator } from "@efpiva/observational-memory/runtime-store";
+import type { BackfillSetup, BackfillSetupOutcome, CaptureRequest, RuntimeStore, NativeSessionLocator } from "@efpiva/observational-memory/runtime-store";
 import { createSourceEnvironment } from "./source-environment.ts";
 import type { HostEnvironment } from "./profile.ts";
 import { descriptor, own, ownTurn, refuse, snapshotJson } from "./capture-data.ts";
@@ -25,10 +25,30 @@ export interface CaptureHost {
   getSessionEntryAsync(params: { agentId: string; storePath: string; sessionKey: string; readConsistency: "latest" }): Promise<unknown>;
   signal: AbortSignal;
 }
+const setupDiagnostics = Object.freeze({
+  post_reset_window: "OM_BACKFILL_POST_RESET_WINDOW",
+  prior_examination_or_results: "OM_BACKFILL_PRIOR_EXAMINATION_OR_RESULTS",
+  unbound_duplicate: "OM_BACKFILL_UNBOUND_DUPLICATE",
+  import_identity_collision: "OM_BACKFILL_IMPORT_IDENTITY_COLLISION",
+} as const);
+type SetupDiagnostic = typeof setupDiagnostics[keyof typeof setupDiagnostics];
+function initialSetup(config: OmConfig, configId: string): BackfillSetup {
+  const days = config.backfill.lookbackDays;
+  let lookbackCutoffMs: string | null = null;
+  if (days !== null) {
+    const now = Date.now(), duration = Math.ceil(days * 86_400_000);
+    if (!Number.isSafeInteger(now) || !Number.isSafeInteger(duration)) return refuse();
+    // Round the duration up, hence the absolute cutoff down. A fractional
+    // millisecond must not exclude a message on the intended boundary.
+    lookbackCutoffMs = String(BigInt(now) - BigInt(duration));
+  }
+  return Object.freeze({ setupId: "om-openclaw-initial-backfill-v1", profileId: "openclaw-2026.11.5", configId,
+    sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs });
+}
 export interface CaptureOptions {
   host: CaptureHost; config: OmConfig; loadSdk(): Promise<PublicCaptureSdk>; loadStore(): Promise<RuntimeStore>;
   environment?: HostEnvironment; policy?: CapturePolicySelection;
-  diagnostic?(code: "OM_RESET_FAILED" | "OM_WORK_WAKE_FAILED"): void;
+  diagnostic?(code: "OM_RESET_FAILED" | "OM_WORK_WAKE_FAILED" | SetupDiagnostic): void;
   /** Synchronous scheduling notification after durable save/current checks. Never awaited. */
   onCaptured?(activation: Readonly<SessionActivation>): void;
   /** Trusted composition only. Capture is fenced before this synchronously
@@ -96,21 +116,33 @@ export function createAcceptedCapture(options: CaptureOptions) {
       const acquired = await store.acquire({ databasePath: inv.identity.databasePath, locator, nativeGeneration: inv.turn.admission.generation });
       if (acquired.status !== "ok") return refuse();
       live(inv);
-      const authorized = capturePolicyBoundary({ scope: acquired.scope, identity: inv.identity,
+      const capture: CaptureRequest = { databasePath: inv.identity.databasePath, scope: acquired.scope,
+        target: descriptor(inv.turn, p.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: inv.turn.messagesJson };
+      const backfill = options.config.backfill.enabled ? { capture, setup: initialSetup(options.config, revision) } : undefined;
+      const authorized = capturePolicyBoundary({ scope: acquired.scope, identity: inv.identity, backfill,
         advancementId: inv.turn.advancementKey, digest: inv.turn.digest, policyRevision: revision,
-        assertCurrent: async () => { await fresh(inv, sdk, p); }, assertLive: () => live(inv),
+        assertCurrent: async () => { await fresh(inv, sdk, p); }, assertLive: () => { configured(); live(inv); },
         subscribe: invalidate => { inv.invalidators.add(invalidate); return () => { inv.invalidators.delete(invalidate); }; } });
       boundary = authorized.boundary;
       const storage = await boundary.resolveStorage();
       if (storage.status !== "allowed" || storage.value.databasePath !== inv.identity.databasePath) return refuse();
-      const saved = await boundary.guard({ action: "commit", manifest: authorized.manifest }, async () => {
+      let setup: BackfillSetupOutcome | undefined;
+      const saved = backfill ? await (async () => {
+        const result = await authorized.captureWithBackfill(store);
+        if (result.status !== "allowed") return result;
+        if (result.value.status !== "ok") return { status: "allowed" as const, value: result.value };
+        setup = result.value.result.setup;
+        return { status: "allowed" as const, value: { ...result.value, result: result.value.result.capture } };
+      })() : await boundary.guard({ action: "commit", manifest: authorized.manifest }, async () => {
         await fresh(inv, sdk, p); await assertStorageIdentity(inv.identity!); configured(); live(inv);
-        return store.capture({ databasePath: inv.identity!.databasePath, scope: acquired.scope,
-          target: descriptor(inv.turn, p.nativeStoreId), captureFormat: "delivered-messages-json-v1", messagesJson: inv.turn.messagesJson });
+        return store.capture(capture);
       });
       if (saved.status !== "allowed" || saved.value.status !== "ok" || saved.value.result.advancementId !== inv.turn.advancementKey
         || !["committed", "duplicate"].includes(saved.value.result.outcome)) return refuse();
       await fresh(inv, sdk, p); live(inv);
+      if (setup?.status === "unavailable") {
+        try { options.diagnostic?.(setupDiagnostics[setup.reason]); } catch { /* Setup diagnostics cannot undo confirmed capture. */ }
+      }
       // Scheduling is best effort, not part of durable capture acknowledgement.
       // A missed wake is recovered by the next source-session interaction.
       try {

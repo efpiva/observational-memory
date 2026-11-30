@@ -43,9 +43,10 @@ JavaScript storage fallback. Enablement defaults off.
   invalidates matching authority and joins owned local effects.
 
 Standalone classification is `not_configured`, **not** public/declassified.
-Source policy, storage identity, exact session, sandbox and projection guards
-still apply. Unsupported input or unverified history must retain the native/raw
-path. No private host APIs or cross-session memory authority are provided.
+Standalone OM source-data policy, storage identity, exact session and projection
+guards still apply. Worker execution uses worker/global host policy, not source
+sandbox inheritance. Unsupported input or unverified history must retain the
+native/raw path. No private host APIs or cross-session memory authority are provided.
 
 Existing maintenance, search and telemetry code is retained, not newly qualified
 by this alpha. History backfill/fragments, complete pressure/search qualification,
@@ -127,11 +128,35 @@ Required settings (merge into a fresh host configuration):
 ```
 
 Keep the worker distinct from configured source agents. Grant the source actor
-`om_recall`, and allow the dedicated native worker the four existing stage tools
-(`validate_source_entry_ids`, `record_observations`,
-`validate_supporting_observation_ids`, `record_reflections`). Preserve ordinary
-host permissions; do not broaden them to bypass a refusal. Do not select or
-replace the host workspace-memory slot. No new model tools are added by alpha.
+`om_recall` if actor recall is enabled. Source actors do not need stage recorder
+tools to enable OM processing. Allow the dedicated native worker the four
+existing stage tools (`validate_source_entry_ids`, `record_observations`,
+`validate_supporting_observation_ids`, `record_reflections`); each invocation
+exposes only its exact stage subset. Preserve ordinary host permissions; do not
+broaden them to bypass a refusal. Do not select or replace the host
+workspace-memory slot. No new model tools are added by alpha.
+
+### Worker execution and source-data authorization
+
+Observer, Reflector and maintenance calls use fresh random worker-scoped
+identities with detached session persistence. They omit both `sandboxAgentId`
+and `sandboxSessionKey`, so worker/global host tool, sandbox, model and admission
+rules govern execution. Source tool allowlists and source sandbox settings no
+longer select worker execution policy. Global `non-main` sandbox rules may still
+sandbox the worker; unsupported workspace placement refuses without a weaker
+policy fallback.
+
+The original source-session OM scope still binds inputs, recorder validation,
+provenance, checkpoints and post-model authorization. Worker identity does not
+grant access to another source. This standalone source-data policy is not a
+general managed-host sensitivity policy or proof of source-sandbox equivalence.
+
+Workers are excluded from OM source capture, scheduling and automatic memory
+projection. The adapter supplies no durable session target, file or manager and
+disables trajectory recording. In-call tool-loop history is transient by design;
+detached invocation settings alone do not prove host transcript cleanup after
+success, failure, cancellation or finalization. That requires separate native
+host qualification.
 
 ## Stop, restart, disable and remove
 

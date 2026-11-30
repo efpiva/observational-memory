@@ -101,6 +101,29 @@ test("complete mixed-kind accounting exceeds orientation inventory, uses exact p
   } finally { await f.clean(); }
 });
 
+test("extraction orientation returns only the exact bounded whole-record selection from 66 active records", async () => {
+  const f = await fixture({ count: 64, store: s => ({ ...s,
+    async readSourceBound() { assert.fail("no provenance hydration"); },
+    async readSourceHeader() { assert.fail("no source lookup"); },
+  }) });
+  try {
+    const before = await f.state(), accounting = await f.scoped.prepareMemoryAccounting("0");
+    assert.equal(accounting.input.bodies.length, 66);
+    const orientation = await f.scoped.readOrientation("0");
+    assert.equal(orientation.length, 64);
+    assert.deepEqual(orientation, accounting.orientation.selected.map(({ header }) => {
+      const body = accounting.input.bodies.find(b => JSON.stringify(b.header) === JSON.stringify(header)); assert.ok(body);
+      const { record } = body;
+      return { scope: header.scope, id: header.id, recordKind: header.kind, text: record.text, contentDigest: header.payloadDigest,
+        sourceTime: record.metadata.sourceTime, eventTime: record.metadata.eventTime,
+        importance: record.metadata.importance, classification: header.admittedClassification };
+    }));
+    assert.equal(orientation.reduce((n, record) => n + Buffer.byteLength(record.text), 0), accounting.orientation.selectedTextBytes);
+    assert.ok(accounting.orientation.selectedTextBytes <= 65536);
+    immutable(orientation); assert.deepEqual(await f.state(), before);
+  } finally { await f.clean(); }
+});
+
 test("projection preparation captures full consistent state once, separately reads all bodies and only renders canonical memory", async () => {
   let projections = 0, renders = 0;
   const reads: Parameters<RuntimeStore["readRecordBound"]>[0][] = [];
@@ -306,7 +329,7 @@ test("projection revalidates and owns strict scope/window/frontier/cut metadata 
   }
   let bodies = 0;
   const f = await fixture({ store: s => ({ ...s,
-    async readProjectionState() { return { wireVersion: 2, status: "error", code: "TOO_LARGE" }; },
+    async readProjectionState() { return { wireVersion: 3, status: "error", code: "TOO_LARGE" }; },
     async readRecordBound(r) { bodies++; return s.readRecordBound(r); },
   }) });
   try { await assert.rejects(() => f.scoped.prepareProjectionMemory(), tooLarge); assert.equal(bodies, 0); }
@@ -369,7 +392,7 @@ test("snapshot size exhaustion maps to accounting too-large; malformed snapshots
     let bodies = 0;
     const f = await fixture({ store: s => ({ ...s,
       async readActiveMemorySnapshot(r) {
-        if (variant === "too_large") return { wireVersion: 2, status: "error", code: "TOO_LARGE" };
+        if (variant === "too_large") return { wireVersion: 3, status: "error", code: "TOO_LARGE" };
         const reply = await s.readActiveMemorySnapshot(r); if (reply.status !== "ok") return reply;
         return { ...reply, result: { ...reply.result, processingStart: "99" } };
       },

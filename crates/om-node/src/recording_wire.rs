@@ -28,7 +28,9 @@ enum StageIn {
 }
 pub enum OwnedRecorder {
     Extraction(DraftRecorder),
+    OwnerReflector(owner_reflector::OwnerReflectorRecorder),
     Maintenance(maintenance::MaintenanceDraftRecorder),
+    OwnerMaintenance(owner_maintenance::OwnerMaintenanceRecorder),
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -223,7 +225,9 @@ pub(crate) fn preflight(recorder: &OwnedRecorder, input: &str) -> String {
     let ids = r.ids.iter().map(String::as_str).collect::<Vec<_>>();
     match match recorder {
         OwnedRecorder::Extraction(r) => r.preflight(&ids),
+        OwnedRecorder::OwnerReflector(r) => r.preflight(&ids),
         OwnedRecorder::Maintenance(r) => r.preflight(&ids),
+        OwnedRecorder::OwnerMaintenance(r) => r.preflight(&ids),
     } {
         Ok(()) => "{\"wireVersion\":1,\"status\":\"ok\"}".into(),
         Err(e) => recording_error(e),
@@ -258,13 +262,17 @@ pub(crate) fn recording_error(e: RecordingError) -> String {
     error(code, index)
 }
 pub(crate) fn submit(recorder: &mut OwnedRecorder, input: &str) -> String {
-    let recorder = match recorder {
-        OwnedRecorder::Extraction(r) => r,
+    let result = match recorder {
+        OwnedRecorder::OwnerMaintenance(r) => {
+            return crate::installed_maintenance_wire::submit(r, input)
+        }
+        OwnedRecorder::Extraction(r) => r.submit(input),
+        OwnedRecorder::OwnerReflector(r) => r.submit(input),
         OwnedRecorder::Maintenance(r) => {
             return crate::maintenance_recording_wire::submit(r, input)
         }
     };
-    match recorder.submit(input) {
+    match result {
         Ok(SubmissionStatus::Complete { count }) => {
             format!("{{\"wireVersion\":1,\"status\":\"complete\",\"count\":{count}}}")
         }
@@ -441,9 +449,51 @@ impl Write for Encoded {
         Ok(())
     }
 }
+pub(crate) fn owner_binding_out(b: &owner_reflector::OwnerReflectorBinding) -> serde_json::Value {
+    let o = b.owner();
+    serde_json::json!({"version":1,"owner":{"owner":crate::installed_intake_wire::owner(&o.owner),
+        "activeWindow":o.active_window.get().to_string()},"pageDigest":b.page_digest(),"observationIds":b.observation_ids()})
+}
+fn finish_owner(
+    r: owner_reflector::OwnerReflectorRecorder,
+    terminal: TerminalStatus,
+) -> WireResult<String> {
+    use owner_reflector::OwnerReflectorFinishOutcome as Outcome;
+    let binding = owner_binding_out(r.binding());
+    let mut result =
+        serde_json::json!({"wireVersion":3,"stage":"installed_reflector","binding":binding});
+    let outcome = r.finish(terminal);
+    result["status"] = match &outcome {
+        Outcome::Draft(_) => "draft",
+        Outcome::NoSubmission => "no_submission",
+        Outcome::Rejected => "rejected",
+        Outcome::Incomplete => "incomplete",
+        Outcome::CannotFit => "cannot_fit",
+        Outcome::Withheld(_) => "withheld",
+    }
+    .into();
+    match outcome {
+        Outcome::Withheld(reason) => result["reason"] = terminal_name(reason).into(),
+        Outcome::Draft(batch) => result["records"] = serde_json::Value::Array(batch.drafts().iter().map(|d| {
+            let c = d.content();
+            serde_json::json!({"text":c.text(),"importance":match c.importance() {
+                Importance::Critical => "critical", Importance::High => "high", Importance::Medium => "medium", Importance::Low => "low" },
+                "proposedClassification":classification_out(c.proposed_classification()),
+                "observationIndices":d.observation_indices().iter().map(usize::to_string).collect::<Vec<_>>()})
+        }).collect()),
+        _ => {},
+    }
+    let mut output = Encoded(Vec::new());
+    serde_json::to_writer(&mut output, &result).map_err(|_| "TOO_LARGE")?;
+    String::from_utf8(output.0).map_err(|_| "NATIVE_FAILURE")
+}
 pub(crate) fn finish(recorder: OwnedRecorder, terminal: TerminalStatus) -> WireResult<String> {
     let recorder = match recorder {
+        OwnedRecorder::OwnerMaintenance(r) => {
+            return crate::installed_maintenance_wire::finish(r, terminal)
+        }
         OwnedRecorder::Extraction(r) => r,
+        OwnedRecorder::OwnerReflector(r) => return finish_owner(r, terminal),
         OwnedRecorder::Maintenance(r) => {
             return crate::maintenance_recording_wire::finish(r, terminal)
         }

@@ -327,6 +327,8 @@ fn read_first_refuses_corrupt_or_foreign_metadata_without_creation() {
         let path = d.path().join("memory.sqlite");
         drop(MemoryStore::acquire(&path, &locator(), None).unwrap());
         let c = Connection::open(&path).unwrap();
+        // Bypass schema-16 association FKs only to inject corrupt metadata.
+        c.pragma_update(None, "foreign_keys", false).unwrap();
         c.execute_batch(corruption).unwrap();
         drop(c);
         let bytes = std::fs::read(&path).unwrap();

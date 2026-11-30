@@ -147,6 +147,29 @@ test("unknown begin confirmation consumes no worker and causes no failure or ret
     assert.deepEqual(h.counts, { begin: 1, publish: 0, fail: 0, readback: 0, worker: 0 });
     const progress = ok(await f.f.store.readMaintenanceProgress({ databasePath: f.f.databasePath, scope: f.f.scope, processingStart: "0", kind: "observation" }));
     assert.equal(progress!.outcome, "started");
+    const later = harness(f);
+    assert.equal((await later.run()).status, "no_progress", "later wake recomputes from freshly prepared input");
+    assert.deepEqual(await later.run(), { status: "skipped", reason: "unchanged_trigger" });
+    assert.equal(later.counts.worker, 1); assert.equal(later.counts.publish, 1);
+  } finally { await f.close(); }
+});
+
+for (const committed of [false, true]) test(`lost legacy publish reply committed=${committed} resolves on a later wake without duplicate publication`, async () => {
+  const f = await setup();
+  try {
+    const first = harness(f, { store: {
+      async publishMaintenance(r) {
+        if (committed) ok(await f.f.store.publishMaintenance(r));
+        throw Error("synthetic lost publication reply");
+      },
+      async readMaintenanceBatch() { throw Error("synthetic unreadable receipt"); },
+    } });
+    assert.equal((await first.run()).status, "unconfirmed");
+    assert.equal(first.counts.publish, 1); assert.equal(first.counts.worker, 1); assert.equal(first.counts.readback, 1);
+    const later = harness(f);
+    assert.equal((await later.run()).status, committed ? "skipped" : "no_progress");
+    assert.equal(later.counts.worker, Number(!committed)); assert.equal(later.counts.publish, Number(!committed));
+    assert.deepEqual(await later.run(), { status: "skipped", reason: "unchanged_trigger" });
   } finally { await f.close(); }
 });
 
@@ -210,12 +233,15 @@ test("below pressure, empty active corpus and actor-only accounting cannot start
   } finally { await f.close(); }
 });
 
-for (const mutation of ["receipt", "manifest", "full_read", "body", "reference"] as const) test(`refuses ${mutation} tampering without membership/checkpoint changes`, async () => {
+for (const mutation of ["receipt", "old-profile", "responses-route", "responses-count", "manifest", "full_read", "body", "reference"] as const) test(`refuses ${mutation} tampering without membership/checkpoint changes`, async () => {
   const f = await setup();
   try {
     const before = await view(f), h = harness(f, { worker(result) {
       assert.equal(result.status, "finished"); if (result.status !== "finished") return result;
       if (mutation === "receipt") return { ...result, preparedInput: { ...result.preparedInput, bodyHash: "0".repeat(64) } };
+      if (mutation === "old-profile") return { ...result, accounting: { ...result.accounting, profile: "openclaw-2026.11.5-standard-http-strict40-v1" } } as unknown as NativeMaintenanceResult;
+      if (mutation === "responses-route") return { ...result, responses: { ...result.responses, model: "other" } };
+      if (mutation === "responses-count") return { ...result, responses: { ...result.responses, calls: result.responses.calls + 1 } };
       if (mutation === "manifest") return { ...result, deliveredManifest: result.deliveredManifest.slice(1) };
       if (mutation === "full_read") return { ...result, fullReads: result.fullReads.slice(1) };
       const first = result.fullReads[0];
@@ -223,7 +249,7 @@ for (const mutation of ["receipt", "manifest", "full_read", "body", "reference"]
     } });
     assert.equal((await h.run()).status, "refused"); assert.equal(h.counts.publish, 0); unchanged(await view(f), before);
     const progress = ok(await f.f.store.readMaintenanceProgress({ databasePath: f.f.databasePath, scope: f.f.scope, processingStart: "0", kind: "observation" }));
-    assert.equal(progress!.outcome, mutation === "receipt" ? "failed" : "started");
+    assert.equal(progress!.outcome, ["receipt", "old-profile", "responses-route", "responses-count"].includes(mutation) ? "failed" : "started");
   } finally { await f.close(); }
 });
 
@@ -295,7 +321,7 @@ for (const phase of ["withheld", "revoked", "absent_readback"] as const) test(`p
       if (phase === "withheld") return saved;
       throw Error("lost result");
     }, ...(phase === "absent_readback" ? { async readMaintenanceBatch(r) {
-      return { wireVersion: 2 as const, status: "ok" as const, scope: r.scope, result: null };
+      return { wireVersion: 3 as const, status: "ok" as const, scope: r.scope, result: null };
     } } : {}) } });
     const result = await h.run();
     assert.equal(result.status, phase === "withheld" ? "no_progress" : "unconfirmed", JSON.stringify(result));

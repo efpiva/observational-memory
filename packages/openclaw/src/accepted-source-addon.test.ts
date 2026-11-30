@@ -56,11 +56,146 @@ test("accepted messages preserve root payloads and plugin identity without nativ
   assert.ok(!result.body.includes("TRANSPORT_ONLY"));
   assert.deepEqual(result.excluded[1], { sourceId: id(2), paths: [["providerReplay"]] });
 });
+test("idempotency keys retain exact spelling at accepted and native roots without changing no-key fields", async () => {
+  const raws = [
+    '{"role":"user","content":"original","timestamp":1,"synthetic":false,"operatorMessage":null,"display":false}',
+    '{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"lookup","arguments":{}}],"stopReason":"toolUse"}',
+    '{"role":"toolResult","toolCallId":"call","toolName":"lookup","isError":false,"content":[{"type":"text","text":"reported result"}]}',
+  ];
+  for (const valueJson of ['" native-\\u006bey "', JSON.stringify("é".repeat(512))]) {
+    const keyed = raws.map(raw => `${raw.slice(0, -1)},"idempotency\\u004bey":${valueJson}}`);
+    for (const nativeRoot of [false, true]) {
+      const wrap = (raw: string, i: number) => nativeRoot ? `{"type":"message","id":"native-${i}","parentId":null,"message":${raw}}` : raw;
+      const captures = keyed.map(wrap);
+      const selected = nativeRoot ? await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, captures)
+        : await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, captures.map((raw, i) => capture(i, raw)));
+      assert.equal(selected.status, "selected_fields"); if (selected.status !== "selected_fields") assert.fail();
+      assert.deepEqual(selected.sources.map(s => s.capturedJson), captures);
+      const path = nativeRoot ? ["message", "idempotencyKey"] : ["idempotencyKey"];
+      assert.ok(selected.sources.every(s => s.valuePaths.some(p => JSON.stringify(p) === JSON.stringify(path))));
+      assert.ok(selected.sources.every(s => s.excludedPaths.length === 0));
+      const prepared = nativeRoot ? await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, captures, MAX)
+        : await prepare(captures.map((raw, i) => capture(i, raw)));
+      const noKeyCaptures = raws.map(wrap);
+      const noKey = nativeRoot ? await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, noKeyCaptures, MAX)
+        : await prepare(noKeyCaptures.map((raw, i) => capture(i, raw)));
+      assert.equal(prepared.status, "prepared_candidate"); assert.equal(noKey.status, "prepared_candidate");
+      if (prepared.status !== "prepared_candidate" || noKey.status !== "prepared_candidate") assert.fail();
+      assert.equal(prepared.selectionProfile, nativeRoot ? SOURCE_SELECTION_PROFILE : ACCEPTED_SELECTION_PROFILE);
+      assert.equal(prepared.completeness, "unassessed");
+      const baseline = sources(noKey.body);
+      for (const [i, source] of sources(prepared.body).entries()) {
+        assert.equal(field(source, path), valueJson);
+        assert.deepEqual(source.fields.filter(f => f.path.at(-1) !== "idempotencyKey"), baseline[i].fields);
+      }
+      assert.deepEqual(sources(prepared.body)[0].fields.filter(f => nativeRoot ? f.path.length === 2 && f.path[0] === "message" : f.path.length === 1).map(f => f.path.at(-1)),
+        ["role", "timestamp", "synthetic", "operatorMessage", "idempotencyKey", "display", "content"]);
+    }
+  }
+});
+test("malformed and duplicate decoded idempotency keys refuse whole accepted and native batches", async () => {
+  for (const role of ["user", "assistant", "toolResult"]) {
+    const raw = JSON.stringify({ role, content: role === "user" ? "original" : [], ...(role === "toolResult" ? { toolCallId: "call", toolName: "lookup", isError: false } : {}) });
+    const invalid = [null, false, 1, {}, [], "", " ", "x".repeat(1025), "é".repeat(513)].map(value =>
+      ({ raw: `${raw.slice(0, -1)},"idempotencyKey":${JSON.stringify(value)}}`, code: "UNRESOLVED_SOURCE" }));
+    invalid.push(...[
+      '"idempotencyKey":"first","idempotencyKey":"second"',
+      '"idempotencyKey":"first","idempotency\\u004bey":"second"',
+    ].map(members => ({ raw: `${raw.slice(0, -1)},${members}}`, code: "AMBIGUOUS_OBJECT" })));
+    for (const bad of invalid) {
+      const accepted = [capture(1, '{"role":"user","content":"complete prefix"}'), capture(2, bad.raw)];
+      const events = ['{"type":"message","id":"good","parentId":null,"message":{"role":"user","content":"complete prefix"}}',
+        `{"type":"message","id":"bad","parentId":null,"message":${bad.raw}}`];
+      const expected = { status: "refused", code: bad.code };
+      assert.deepEqual(await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, accepted), expected);
+      assert.deepEqual(await prepare(accepted), expected);
+      assert.deepEqual(await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, events), expected);
+      assert.deepEqual(await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, events, MAX), expected);
+    }
+  }
+});
+test("reasoning replay metadata is excluded at accepted and native roots without changing captures or readable content", async () => {
+  const minimal = { v: 1, source: "openai-responses", provider: "REPLAY_ONLY_PROVIDER", api: "REPLAY_ONLY_API", model: "REPLAY_ONLY_MODEL" };
+  for (const metadata of [minimal, { ...minimal, provider: "p".repeat(1024), api: "a".repeat(1024), model: "é".repeat(512),
+    baseUrlHash: "", sessionHash: "not-a-hash", authProfileHash: "h".repeat(1024) }]) {
+    const raw = JSON.stringify({ role: "assistant", content: [
+      { type: "thinking", thinking: " readable thinking ", redacted: false, thinkingSignature: "REPLAY_ONLY_SIGNATURE", openclawReasoningReplay: metadata },
+      { type: "text", text: " readable answer " },
+    ] });
+    const normalized = await normalizeAcceptedMessage(binding, ACCEPTED_MESSAGE_PROFILE, id(1), raw);
+    assert.equal(normalized.status, "normalized_subset"); if (normalized.status !== "normalized_subset") assert.fail();
+    assert.equal(normalized.protectedCapture.capturedJson, raw);
+    assert.deepEqual(normalized.content, [{ kind: "thinking", thinking: " readable thinking ", redacted: false }, { kind: "text", text: " readable answer " }]);
+    for (const nativeRoot of [false, true]) {
+      const captured = nativeRoot ? `{"type":"message","id":"native-replay","parentId":null,"message":${raw}}` : raw;
+      const selected = nativeRoot ? await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, [captured])
+        : await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, [capture(1, captured)]);
+      assert.equal(selected.status, "selected_fields"); if (selected.status !== "selected_fields") assert.fail();
+      assert.equal(selected.sources[0].capturedJson, captured);
+      const base = nativeRoot ? ["message"] : [];
+      const replayPath = [...base, "content", 0, "openclawReasoningReplay"];
+      assert.ok(selected.sources[0].excludedPaths.some(p => JSON.stringify(p) === JSON.stringify(replayPath)));
+      assert.ok(!selected.sources[0].valuePaths.some(p => p.includes("openclawReasoningReplay")));
+      const prepared = nativeRoot ? await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, [captured], MAX) : await prepare([capture(1, captured)]);
+      assert.equal(prepared.status, "prepared_candidate"); if (prepared.status !== "prepared_candidate") assert.fail();
+      assert.equal(prepared.selectionProfile, nativeRoot ? "openclaw-2026.11.5/source-fields-v5" : "openclaw-2026.11.5/accepted-fields-v5");
+      assert.deepEqual(prepared.excluded[0].paths, [[...base, "content", 0, "thinkingSignature"], replayPath]);
+      const [source] = sources(prepared.body);
+      assert.equal(field(source, [...base, "content", 0, "thinking"]), '" readable thinking "');
+      assert.equal(field(source, [...base, "content", 0, "redacted"]), "false");
+      assert.equal(field(source, [...base, "content", 1, "text"]), '" readable answer "');
+      assert.ok(!prepared.body.includes("REPLAY_ONLY"));
+      assert.ok(!prepared.body.includes("openclawReasoningReplay"));
+    }
+  }
+});
+test("malformed or misplaced reasoning replay metadata and redacted thinking refuse both whole batches", async () => {
+  const valid = { v: 1, source: "openai-responses", provider: "provider", api: "api", model: "model" };
+  const thinking = (metadata: unknown) => ({ role: "assistant", content: [{ type: "thinking", thinking: "private", openclawReasoningReplay: metadata }] });
+  const invalid = [
+    ...[null, [], false, "opaque", {}, { ...valid, v: 2 }, { ...valid, v: "1" }, { ...valid, source: "other" }, { ...valid, extra: true }].map(thinking),
+    ...["provider", "api", "model"].flatMap(key => {
+      const { [key as keyof typeof valid]: omitted, ...missing } = valid;
+      return [missing, ...[null, [], "", " ", "x".repeat(1025), "é".repeat(513), "\ud800"].map(value => ({ ...valid, [key]: value }))].map(thinking);
+    }),
+    ...["baseUrlHash", "sessionHash", "authProfileHash"].flatMap(key => [null, {}, "x".repeat(1025), "\ud800"].map(value => thinking({ ...valid, [key]: value }))),
+    { role: "assistant", content: [{ type: "text", text: "answer", openclawReasoningReplay: valid }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "call", name: "lookup", arguments: {}, openclawReasoningReplay: valid }] },
+    { role: "user", content: [{ type: "text", text: "user", openclawReasoningReplay: valid }] },
+    { role: "assistant", content: [], openclawReasoningReplay: valid },
+    { role: "assistant", content: [{ type: "thinking", thinking: "private", redacted: true, openclawReasoningReplay: valid }] },
+  ];
+  for (const message of invalid) {
+    const raw = JSON.stringify(message), expected = { status: "refused", code: "UNRESOLVED_SOURCE" };
+    assert.deepEqual(await prepare([capture(1, '{"role":"user","content":"first"}'), capture(2, raw)]), expected);
+    assert.deepEqual(await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, [
+      '{"type":"message","id":"good","parentId":null,"message":{"role":"user","content":"first"}}',
+      `{"type":"message","id":"bad","parentId":null,"message":${raw}}`,
+    ], MAX), expected);
+  }
+});
+test("duplicate decoded reasoning replay keys refuse normalization, selection and preparation at both roots", async () => {
+  for (const metadata of [
+    '"v":1,"v":1,"source":"openai-responses","provider":"p","api":"a","model":"m"',
+    '"v":1,"source":"openai-responses","provider":"p","pro\\u0076ider":"q","api":"a","model":"m"',
+    '"v":1,"source":"openai-responses","provider":"p","api":"a","model":"m","sessionHash":"s","session\\u0048ash":"t"',
+  ]) {
+    const raw = `{"role":"assistant","content":[{"type":"thinking","thinking":"readable","openclawReasoningReplay":{${metadata}}}]}`;
+    const nativeCaptures = [`{"type":"message","id":"native-replay","parentId":null,"message":${raw}}`];
+    const accepted = [capture(1, '{"role":"user","content":"first"}'), capture(2, raw)];
+    const expected = { status: "refused", code: "AMBIGUOUS_OBJECT" };
+    assert.deepEqual(await normalizeAcceptedMessage(binding, ACCEPTED_MESSAGE_PROFILE, id(2), raw), expected);
+    assert.deepEqual(await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, accepted), expected);
+    assert.deepEqual(await prepare(accepted), expected);
+    assert.deepEqual(await selectSourceBatchFields(binding, SOURCE_EVENT_PROFILE, nativeCaptures), expected);
+    assert.deepEqual(await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, nativeCaptures, MAX), expected);
+  }
+});
 test("Gateway user attribution metadata preserves exact values without granting authority", async () => {
   const raw = '{"role":"user","content":"source A","idempotencyKey":"native-user-key","__openclaw":{"senderIsOwner":false,"senderId":" gateway-\\u006fwner ","senderName":"Synthetic User","senderIdentity":{"type":"profile","id":"different-profile"},"requesterOrigin":{"sessionKey":"agent:main:synthetic","operatorProfileId":"gateway-\\u006fwner"},"modelPromptProjection":{"version":1,"text":"source A"}}}';
   const selected = await selectAcceptedBatchFields(binding, ACCEPTED_MESSAGE_PROFILE, [capture(1, raw)]);
   assert.equal(selected.status, "selected_fields"); if (selected.status !== "selected_fields") assert.fail();
-  assert.equal(selected.selectionProfile, "openclaw-2026.11.5/accepted-fields-v4");
+  assert.equal(selected.selectionProfile, "openclaw-2026.11.5/accepted-fields-v5");
   assert.equal(selected.sources[0].capturedJson, raw);
   for (const key of ["senderIdentity", "requesterOrigin"]) {
     assert.ok(selected.sources[0].objectPaths.some(p => JSON.stringify(p) === JSON.stringify(["__openclaw", key])));
@@ -165,7 +300,7 @@ test("observed native delivery metadata is preserved without replacing authored 
   ];
   const result = await prepare(captures);
   assert.equal(result.status, "prepared_candidate"); if (result.status !== "prepared_candidate") assert.fail();
-  assert.equal(result.selectionProfile, "openclaw-2026.11.5/accepted-fields-v4");
+  assert.equal(result.selectionProfile, "openclaw-2026.11.5/accepted-fields-v5");
   assert.equal(result.completeness, "unassessed");
   const [user, assistant, tool, empty] = sources(result.body);
   assert.equal(field(user, ["content"]), '"original authored text"');
@@ -182,7 +317,7 @@ test("observed native delivery metadata is preserved without replacing authored 
   assert.ok(selected.sources[0].objectPaths.some(p => JSON.stringify(p) === '["__openclaw","modelPromptProjection"]'));
   for (const raw of [
     '{"role":"user","content":"x","idempotencyKey":null}',
-    '{"role":"assistant","content":[],"idempotencyKey":"wrong-container"}',
+    '{"role":"assistant","content":[],"__openclaw":{"idempotencyKey":"wrong-container"}}',
     '{"role":"user","content":"x","__openclaw":{"runId":"wrong-container"}}',
     '{"role":"assistant","content":[],"__openclaw":{"senderIsOwner":true}}',
     '{"role":"user","content":"x","__openclaw":{"senderIsOwner":"true"}}',
@@ -253,7 +388,7 @@ test("native and accepted representations share field rules without conflating i
     const original = await prepareSourceBatch(binding, SOURCE_EVENT_PROFILE, [`{"type":"message","id":"native-id","parentId":null,"message":${raw}}`], MAX);
     assert.equal(accepted.status, "prepared_candidate"); assert.equal(original.status, "prepared_candidate");
     if (accepted.status !== "prepared_candidate" || original.status !== "prepared_candidate") assert.fail();
-    assert.equal(original.selectionProfile, "openclaw-2026.11.5/source-fields-v4");
+    assert.equal(original.selectionProfile, "openclaw-2026.11.5/source-fields-v5");
     assert.equal(original.selectionProfile, SOURCE_SELECTION_PROFILE);
     const a = sources(accepted.body)[0], n = sources(original.body)[0];
     assert.equal(n.sourceId, "native-id"); assert.equal(a.sourceId, id(1));

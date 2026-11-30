@@ -6,9 +6,9 @@ import type { MemoryRecord } from "./memory-record-wire.ts";
 import type { RuntimeScope } from "./runtime-store.ts";
 const scope:RuntimeScope={hostNamespace:"host",persistenceDomain:"domain",agentId:"agent",nativeStoreId:"native",sessionKey:"key",sessionId:"session",lineageId:"lineage",nativeGeneration:null,pluginScopeEpoch:"epoch"};
 const scoped={databasePath:"/tmp/not-opened-stage-wire.sqlite",scope};
-const failure=(code:string)=>({wireVersion:2,status:"error",code});
+const failure=(code:string)=>({wireVersion:3,status:"error",code});
 const progress={stage:"observer",processingStart:"0",revision:"0",cursor:{stage:"observer",capturedRevision:"0"},lastBatchId:null,lastBatchDigest:null,lastResult:null};
-const reply=(operation:string,result:unknown)=>JSON.stringify({wireVersion:2,status:"ok",operation,scope,result});
+const reply=(operation:string,result:unknown)=>JSON.stringify({wireVersion:3,status:"ok",operation,scope,result});
 function record():MemoryRecord{return{id:"r",text:"protected",metadata:{sourceTime:{kind:"unix_millis",value:"9007199254740993"},eventTime:{kind:"unix_millis",value:"-9223372036854775808"},importance:"high",proposedClassification:{kind:"uncertain",catalogId:null,labelIds:[],basis:null,explanation:"unknown"},admittedClassification:{kind:"not_configured"},policyRevision:null,explanation:null},derivation:{kind:"reflection",observationIds:["o"]}};}
 
 test("complete window-memory wire correlates scope/window/order/bounds and refuses every budget overflow",async()=>{
@@ -17,11 +17,11 @@ test("complete window-memory wire correlates scope/window/order/bounds and refus
  const result={processingStart:"0",revision:"2",records:[entry]};
  const request={...scoped,processingStart:"0",maxRecords:64,maxTextBytes:65536,maxBytes:2097152};
  const store=createRuntimeStore(()=>reply("read_window_memory",result));
- assert.deepEqual(await store.readWindowMemory(request),{wireVersion:2,status:"ok",scope,result});
+ assert.deepEqual(await store.readWindowMemory(request),{wireVersion:3,status:"ok",scope,result});
  const empty={processingStart:"0",revision:"0",records:[]};
- assert.deepEqual(await createRuntimeStore(()=>reply("read_window_memory",empty)).readWindowMemory(request),{wireVersion:2,status:"ok",scope,result:empty});
+ assert.deepEqual(await createRuntimeStore(()=>reply("read_window_memory",empty)).readWindowMemory(request),{wireVersion:3,status:"ok",scope,result:empty});
  for(const field of Object.keys(scope)){
- const foreign={...scope,[field]:"foreign"};assert.deepEqual(await createRuntimeStore(()=>JSON.stringify({wireVersion:2,status:"ok",operation:"read_window_memory",scope:foreign,result})).readWindowMemory(request),failure("INVALID_REPLY"));
+ const foreign={...scope,[field]:"foreign"};assert.deepEqual(await createRuntimeStore(()=>JSON.stringify({wireVersion:3,status:"ok",operation:"read_window_memory",scope:foreign,result})).readWindowMemory(request),failure("INVALID_REPLY"));
  }
  for(const mutate of [(r:any)=>{r.processingStart="1";},(r:any)=>{r.revision="1";},(r:any)=>{r.revision=2;},(r:any)=>{r.records.push(r.records[0]);},(r:any)=>{r.records[0].coordinate.ordinal="64";},(r:any)=>{r.records[0].coordinate.revision="0";},(r:any)=>{r.records[0].bounds.end.item="2";},(r:any)=>{r.records[0].bounds.start.item="0";},(r:any)=>{r.records[0].contentDigest="bad";},(r:any)=>{delete r.records[0].record.metadata.explanation;},(r:any)=>{r.hasMore=true;}]){
  const bad=structuredClone(result);mutate(bad);assert.deepEqual(await createRuntimeStore(()=>reply("read_window_memory",bad)).readWindowMemory(request),failure("INVALID_REPLY"));
@@ -55,7 +55,7 @@ test("stage request validation snapshots strict data without invoking accessors,
 });
 test("progress reply is scope, stage, window and last-result bound, preserving explicit nulls",async()=>{
  const request={...scoped,processingStart:"0",stage:"observer" as const};
- assert.deepEqual(await createRuntimeStore(()=>reply("read_stage_progress",progress)).readStageProgress(request),{wireVersion:2,status:"ok",scope,result:progress});
+ assert.deepEqual(await createRuntimeStore(()=>reply("read_stage_progress",progress)).readStageProgress(request),{wireVersion:3,status:"ok",scope,result:progress});
  for(const mutate of [(r:any)=>{r.result.processingStart="1";},(r:any)=>{r.scope.nativeGeneration="foreign";},(r:any)=>{r.result.stage="reflector";},(r:any)=>{delete r.result.lastResult;},(r:any)=>{r.result.revision="1";},(r:any)=>{r.result.cursor.capturedRevision="1";},(r:any)=>{r.result.cursor.extra=true;}]){const bad=JSON.parse(reply("read_stage_progress",progress));mutate(bad);assert.deepEqual(await createRuntimeStore(()=>JSON.stringify(bad)).readStageProgress(request),failure("INVALID_REPLY"));}
 });
 test("stage errors remain distinct fixed outcomes and uncertain transports never claim no save",async()=>{
@@ -79,5 +79,5 @@ test("large stage progress and record positions stay canonical strings without N
  const r={stage:"observer",processingStart:start,revision:rev,cursor:{stage:"observer",capturedRevision:captured},lastBatchId:"batch",lastBatchDigest:"a".repeat(64),lastResult:{stageRevision:rev,scopeRevision,cursor:{stage:"observer",capturedRevision:captured},recordIds:["r"]}};
  const got=await createRuntimeStore(()=>reply("read_stage_progress",r)).readStageProgress({...scoped,processingStart:start,stage:"observer"});assert.equal(got.status,"ok");if(got.status==="ok")assert.deepEqual(got.result,r);
  const position={segment:"1",item:captured,message:"0",fragment:"0"},saved={processingStart:start,bounds:{start:position,end:position}};
- assert.deepEqual(await createRuntimeStore(()=>reply("read_record_position",saved)).readRecordPosition({...scoped,recordId:"r"}),{wireVersion:2,status:"ok",scope,result:saved});
+ assert.deepEqual(await createRuntimeStore(()=>reply("read_record_position",saved)).readRecordPosition({...scoped,recordId:"r"}),{wireVersion:3,status:"ok",scope,result:saved});
 });

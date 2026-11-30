@@ -19,6 +19,136 @@ async function stored(f: Awaited<ReturnType<typeof captureFixture>>) {
   const locator = { hostNamespace: identity.hostNamespace, agentId: "main", nativeStoreId: f.nativeStore, sessionKey: "agent:main:main", sessionId: "old" };
   return { identity, locator, databasePath: identity.databasePath };
 }
+test("opt-in callback saves the actual first boundary at ACK and freezes lookback across reopen and later turns", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  for (const days of [null, 0.25, 0.000000001, Number.MAX_SAFE_INTEGER / 86_400_000] as const) {
+    const f = await captureFixture({ enabled: true, lookbackDays: days });
+    const store = actualStore(); let legacyWrites = 0, metadataReads = 0, combinedWrites = 0;
+    const wrapped: RuntimeStore = { ...store,
+      async capture() { legacyWrites++; assert.fail("opt-in must not use legacy writer"); },
+      async readMemoryOwnerBinding(request) { metadataReads++; return store.readMemoryOwnerBinding(request); },
+      async captureTurnWithBackfill(request) { combinedWrites++; return store.captureTurnWithBackfill(request); },
+      async beginHistoricalImport() { assert.fail("no historical import"); },
+      async bindBackfillImport() { assert.fail("no historical binding"); },
+      async prepareInstalledObserver() { assert.fail("no worker"); },
+    };
+    try {
+      const c = f.consumer(wrapped), turn = f.turn(), expected = ownTurn(turn);
+      const clock = now, pending = c.commitTurn(turn);
+      turn.messages[0].content = "mutated after invocation"; turn.admission.entryId = "mutated";
+      assert.deepEqual(await pending, { status: "committed" });
+      const { databasePath, locator } = await stored(f);
+      const acquired = await store.acquire({ databasePath, locator, nativeGeneration: "historical-generation" });
+      assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
+      const scoped = { databasePath, scope: acquired.scope };
+      const binding = await store.readMemoryOwnerBinding(scoped);
+      assert.equal(binding.status, "ok"); if (binding.status !== "ok") assert.fail();
+      const owned = { ...scoped, expected: binding.result };
+      const saved = await store.read({ ...scoped, advancementId: "accepted" });
+      assert.equal(saved.status, "ok"); if (saved.status !== "ok") assert.fail();
+      assert.equal(saved.result.target?.messagesJson, expected.messagesJson);
+      assert.deepEqual(saved.result.target?.target, descriptor(expected, f.nativeStore));
+      const boundary = await store.readBackfillBoundary(owned);
+      assert.equal(boundary.status, "ok"); if (boundary.status !== "ok" || !boundary.result) assert.fail();
+      assert.deepEqual(boundary.result.target, saved.result.target?.target);
+      assert.equal(boundary.result.recordedRevision, saved.result.target?.recordedRevision);
+      assert.deepEqual(boundary.result.captureScope, acquired.scope);
+      assert.equal(boundary.result.window, binding.result.activeWindow);
+      assert.equal(boundary.result.setup.setupId, "om-openclaw-initial-backfill-v1");
+      assert.equal(boundary.result.setup.profileId, "openclaw-2026.11.5");
+      assert.equal(boundary.result.setup.sourceFormat, "openclaw-2026.11.5/retained-events-v1");
+      assert.equal(boundary.result.setup.lookbackCutoffMs, days === null ? null : String(clock - Math.ceil(days * 86_400_000)));
+      const { createHash } = await import("node:crypto");
+      assert.equal(boundary.result.setup.configId, createHash("sha256").update(JSON.stringify(f.config)).digest("hex"));
+      assert.deepEqual(await store.readBackfillImport(owned), { wireVersion: 3, status: "ok", scope: acquired.scope, result: null });
+      const progress = await store.readInstalledObserverProgress(owned);
+      assert.equal(progress.status, "ok"); if (progress.status !== "ok") assert.fail();
+      assert.equal(progress.result.revision, "0");
+      const reflector = await store.readOwnerReflectorProgress(owned);
+      assert.equal(reflector.status, "ok"); if (reflector.status !== "ok") assert.fail();
+      assert.equal(reflector.result.revision, "0");
+      await c.dispose(); now += 86_400_000;
+      const reopened = f.consumer(wrapped);
+      assert.deepEqual(await reopened.commitTurn(f.turn()), { status: "duplicate" });
+      assert.deepEqual(await reopened.commitTurn(f.turn("later")), { status: "committed" });
+      assert.deepEqual(await actualStore().readBackfillBoundary(owned), boundary);
+      assert.equal(legacyWrites, 0); assert.equal(metadataReads, 3); assert.equal(combinedWrites, 3);
+      await reopened.dispose();
+    } finally { await f.clean(); }
+  }
+});
+test("explicit backfill-off retains legacy capture without owner metadata or setup effects", async () => {
+  const f = await captureFixture({ enabled: false, lookbackDays: 0.25 }), store = actualStore();
+  let writes = 0;
+  const c = f.consumer({ ...store,
+    async capture(request) { writes++; return store.capture(request); },
+    async readMemoryOwnerBinding() { assert.fail("off means no owner read"); },
+    async captureTurnWithBackfill() { assert.fail("off means no setup write"); },
+  });
+  try {
+    assert.deepEqual(await c.commitTurn(f.turn()), { status: "committed" });
+    assert.deepEqual(await c.commitTurn(f.turn()), { status: "duplicate" });
+    assert.equal(writes, 2);
+  } finally { await c.dispose(); await f.clean(); }
+});
+test("opt-in setup refusal after reset diagnoses only setup while ACK and wake confirm capture", async () => {
+  const f = await captureFixture({ enabled: true }), diagnostics: string[] = [], wakes: unknown[] = [];
+  const store = actualStore();
+  const c = createAcceptedCapture({ host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk,
+    loadStore: async () => store, diagnostic: code => { diagnostics.push(code); }, onCaptured: activation => { wakes.push(activation); } });
+  try {
+    assert.deepEqual(await c.commitTurn(f.turn()), { status: "committed" });
+    await c.sessionEnd({ reason: "reset", sessionKey: "agent:main:main", sessionId: "old" }, { agentId: "main", sessionKey: "agent:main:main", sessionId: "old" });
+    assert.deepEqual(await c.commitTurn(f.turn("after-reset")), { status: "committed" });
+    assert.deepEqual(diagnostics, ["OM_BACKFILL_POST_RESET_WINDOW"]); assert.equal(wakes.length, 2);
+    const { databasePath, locator } = await stored(f);
+    const acquired = await store.acquire({ databasePath, locator, nativeGeneration: "historical-generation" });
+    assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
+    const scoped = { databasePath, scope: acquired.scope }, binding = await store.readMemoryOwnerBinding(scoped);
+    assert.equal(binding.status, "ok"); if (binding.status !== "ok") assert.fail();
+    const read = await store.read({ ...scoped, advancementId: "after-reset" });
+    assert.equal(read.status, "ok"); if (read.status !== "ok") assert.fail();
+    assert.equal(read.result.target?.messagesJson, ownTurn(f.turn("after-reset")).messagesJson);
+    const boundary = await store.readBackfillBoundary({ ...scoped, expected: binding.result });
+    assert.equal(boundary.status, "ok"); if (boundary.status !== "ok") assert.fail(); assert.equal(boundary.result, null);
+  } finally { await c.dispose(); await f.clean(); }
+});
+test("opt-in read/effect fences and uncertain save withhold ACK/wake without fallback until explicit redelivery", async () => {
+  for (const mode of ["changed-config", "reset-between", "uncertain"] as const) {
+    const f = await captureFixture({ enabled: true }), store = actualStore(), issued = gate(), release = gate();
+    let writes = 0, fallback = 0, wakes = 0, acks = 0;
+    const c = createAcceptedCapture({ host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk,
+      loadStore: async () => ({ ...store,
+        async capture() { fallback++; assert.fail("no fallback"); },
+        async readMemoryOwnerBinding(request) {
+          const result = await store.readMemoryOwnerBinding(request);
+          if (mode !== "uncertain") { issued.release(); await release.promise; }
+          return result;
+        },
+        async captureTurnWithBackfill(request) {
+          writes++; const result = await store.captureTurnWithBackfill(request);
+          issued.release(); await release.promise;
+          return mode === "uncertain" ? { wireVersion: 3, status: "error", code: "INVALID_REPLY" } : result;
+        },
+      }), onCaptured() { wakes++; } });
+    try {
+      const pending = c.commitTurn(f.turn()).then(reply => { acks++; return reply; });
+      const rejected = assert.rejects(pending, /OM_CAPTURE_REFUSED/);
+      await Promise.race([issued.promise, pending]);
+      if (mode === "changed-config") f.cfg.plugins.entries["observational-memory"].config.backfill.lookbackDays = 1;
+      if (mode === "reset-between") await c.sessionEnd({ reason: "reset", sessionKey: "agent:main:main", sessionId: "old" }, { agentId: "main", sessionKey: "agent:main:main", sessionId: "old" });
+      release.release(); await rejected;
+      assert.equal(wakes, 0); assert.equal(acks, 0); assert.equal(fallback, 0);
+      assert.equal(writes, mode === "changed-config" ? 0 : 1);
+      await c.dispose();
+      if (mode === "changed-config") delete f.cfg.plugins.entries["observational-memory"].config.backfill.lookbackDays;
+      const resumed = f.consumer();
+      assert.deepEqual(await resumed.commitTurn(f.turn()), { status: mode === "uncertain" ? "duplicate" : "committed" });
+      await resumed.dispose();
+    } finally { release.release(); await c.dispose(); await f.clean(); }
+  }
+});
 test("real capture owns bytes, persists before ACK, reopens and reconciles duplicate/conflict", async () => {
   const f = await captureFixture();
   try {
@@ -51,7 +181,7 @@ test("capture scheduling follows verified save, never holds ACK, and refuses sta
       const c = createAcceptedCapture({ host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk,
         loadStore: async () => ({ ...store, async capture(request) {
           const saved = await store.capture(request); issued.release(); await release.promise;
-          return mode === "uncertain" ? { wireVersion: 2, status: "error", code: "INVALID_REPLY" } : saved;
+          return mode === "uncertain" ? { wireVersion: 3, status: "error", code: "INVALID_REPLY" } : saved;
         } }), diagnostic: code => { diagnostics.push(code); },
         onCaptured(activation) {
           assert.equal(acknowledged, false); assert.ok(Object.isFrozen(activation)); wakes.push(activation);
@@ -203,9 +333,9 @@ test("refused acquisition and unconfirmed writes withhold ACK; later delivery sa
       const c = f.consumer({ ...store,
         async acquire(request) {
           attempts++;
-          return kind === "refused-acquire" ? { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" } : store.acquire(request);
+          return kind === "refused-acquire" ? { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" } : store.acquire(request);
         },
-        async capture(request) { await store.capture(request); return { wireVersion: 2, status: "error", code: "INVALID_REPLY" }; },
+        async capture(request) { await store.capture(request); return { wireVersion: 3, status: "error", code: "INVALID_REPLY" }; },
       });
       await assert.rejects(c.commitTurn(f.turn())); assert.equal(attempts, 1, "no internal retry"); await c.dispose();
       const resumed = f.consumer();
@@ -253,7 +383,7 @@ test("reserved writer refuses capture without ACK and identical redelivery commi
     // Existing-scope acquisition is read-only and can succeed under a reserved
     // writer. The first actual capture must still refuse without ACK or wake.
     assert.equal(replies.length, 1); assert.equal(replies[0].status, "ok");
-    assert.deepEqual(captureReplies, [{ wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }]);
+    assert.deepEqual(captureReplies, [{ wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }]);
     assert.equal(captureCalls, 1); assert.equal(acknowledgments, 0); assert.equal(wakes, 0);
     assert.equal(child.exitCode, null); assert.equal(child.signalCode, null);
     const absent = await store.read({ ...scoped, advancementId: turn.advancementKey });
@@ -323,7 +453,7 @@ test("obstruction starts at first actual capture after acquisition, withholding 
       }), onCaptured() { wakes++; } });
     await assert.rejects(consumer.commitTurn(turn).then(reply => { acknowledgments++; return reply; }), /^Error: OM_CAPTURE_REFUSED$/);
     assert.equal(acquireCalls, 1); assert.equal(captureCalls, 1, "no internal retry");
-    assert.deepEqual(replies, [{ wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }]);
+    assert.deepEqual(replies, [{ wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }]);
     assert.equal(acknowledgments, 0); assert.equal(wakes, 0);
     assert.deepEqual(diagnostics, [
       { version: 1, layer: "native", operation: "capture", site: "capture_store_acquisition", sqliteCode: 5 },
@@ -452,6 +582,110 @@ test("source symlink alias uses physical inventory identity; plugin-owned symlin
     const { writeFile } = await import("node:fs/promises"); await writeFile(outside, saved, { mode: 0o600 }); await symlink(outside, binding);
     await assert.rejects(f.consumer().commitTurn(f.turn()));
   } finally { await f.clean(); }
+});
+test("opt-in policy authorizes only method-owned metadata and the exact combined effect", async () => {
+  const f = await captureFixture({ enabled: true }), store = actualStore();
+  const c = f.consumer();
+  try {
+    await c.commitTurn(f.turn());
+    const { identity, databasePath, locator } = await stored(f);
+    const acquired = await store.acquire({ databasePath, locator, nativeGeneration: "historical-generation" });
+    assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
+    const turn = ownTurn(f.turn()), capture = { databasePath, scope: acquired.scope, target: descriptor(turn, f.nativeStore),
+      captureFormat: "delivered-messages-json-v1" as const, messagesJson: turn.messagesJson };
+    const p = capturePolicyBoundary({ scope: acquired.scope, identity, advancementId: turn.advancementKey, digest: turn.digest,
+      policyRevision: "synthetic-config", assertCurrent: async () => {}, assertLive() {}, subscribe() { return () => {}; },
+      backfill: { capture, setup: { setupId: "synthetic", profileId: "openclaw-2026.11.5", configId: "synthetic-config",
+        sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: null } } });
+    async function denyGenericEffects() {
+      for (const action of ["commit", "record_access", "source_access", "model_request", "search_rank"] as const) {
+        assert.notEqual((await p.boundary.guard({ action, manifest: p.manifest }, () => assert.fail("generic authority widened"))).status, "allowed");
+      }
+    }
+    let reads = 0, writes = 0;
+    try {
+      await denyGenericEffects();
+      const saved = await p.captureWithBackfill({ ...store,
+        async readMemoryOwnerBinding(request) {
+          reads++; assert.deepEqual(request, { databasePath, scope: acquired.scope }); await denyGenericEffects();
+          return store.readMemoryOwnerBinding(request);
+        },
+        async captureTurnWithBackfill(request) {
+          writes++; assert.deepEqual(request.target, capture.target); assert.equal(request.messagesJson, capture.messagesJson);
+          await denyGenericEffects(); return store.captureTurnWithBackfill(request);
+        },
+      });
+      assert.equal(saved.status, "allowed"); if (saved.status !== "allowed") assert.fail();
+      assert.equal(saved.value.status, "ok"); assert.equal(reads, 1); assert.equal(writes, 1);
+      await denyGenericEffects();
+    } finally { p.boundary.dispose(); }
+  } finally { await c.dispose(); await f.clean(); }
+});
+test("opt-in store calls have a synchronous live fence in their issuing turn", async () => {
+  const f = await captureFixture({ enabled: true }), store = actualStore(), c = f.consumer();
+  try {
+    await c.commitTurn(f.turn());
+    const { identity, databasePath, locator } = await stored(f);
+    const acquired = await store.acquire({ databasePath, locator, nativeGeneration: "historical-generation" });
+    assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
+    const turn = ownTurn(f.turn()), capture = { databasePath, scope: acquired.scope, target: descriptor(turn, f.nativeStore),
+      captureFormat: "delivered-messages-json-v1" as const, messagesJson: turn.messagesJson };
+    // A turn-local witness, not an async-call count or a production timing hook.
+    // Every await expires it, even when the previous helper checked just before resolving.
+    let checkedInTurn = false;
+    const issued: string[] = [], unfenced: string[] = [];
+    const p = capturePolicyBoundary({ scope: acquired.scope, identity, advancementId: turn.advancementKey, digest: turn.digest,
+      policyRevision: "synthetic-config", assertCurrent: async () => {},
+      assertLive() { checkedInTurn = true; queueMicrotask(() => { checkedInTurn = false; }); },
+      subscribe() { return () => {}; }, backfill: { capture, setup: { setupId: "synthetic", profileId: "openclaw-2026.11.5",
+        configId: "synthetic-config", sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: null } } });
+    try {
+      const result = await p.captureWithBackfill({ ...store,
+        async readMemoryOwnerBinding(request) {
+          issued.push("read"); if (!checkedInTurn) unfenced.push("read");
+          return store.readMemoryOwnerBinding(request);
+        },
+        async captureTurnWithBackfill(request) {
+          issued.push("write"); if (!checkedInTurn) unfenced.push("write");
+          return store.captureTurnWithBackfill(request);
+        },
+      });
+      assert.equal(result.status, "allowed");
+      assert.deepEqual(issued, ["read", "write"]);
+      assert.deepEqual(unfenced, [], "no store invocation may borrow a live check across an await");
+    } finally { p.boundary.dispose(); }
+  } finally { await c.dispose(); await f.clean(); }
+});
+test("opt-in closed lifecycle refuses owner reads and combined writes before issue", async () => {
+  for (const closeBefore of ["read", "write"] as const) {
+    const f = await captureFixture({ enabled: true }), store = actualStore(), c = f.consumer();
+    try {
+      await c.commitTurn(f.turn());
+      const { identity, databasePath, locator } = await stored(f);
+      const acquired = await store.acquire({ databasePath, locator, nativeGeneration: "historical-generation" });
+      assert.equal(acquired.status, "ok"); if (acquired.status !== "ok") assert.fail();
+      const turn = ownTurn(f.turn()), capture = { databasePath, scope: acquired.scope, target: descriptor(turn, f.nativeStore),
+        captureFormat: "delivered-messages-json-v1" as const, messagesJson: turn.messagesJson };
+      let closed = closeBefore === "read";
+      const issued: string[] = [];
+      const p = capturePolicyBoundary({ scope: acquired.scope, identity, advancementId: turn.advancementKey, digest: turn.digest,
+        policyRevision: "synthetic-config", assertCurrent: async () => {},
+        assertLive() { if (closed) throw Error("synthetic lifecycle closed"); }, subscribe() { return () => {}; },
+        backfill: { capture, setup: { setupId: "synthetic", profileId: "openclaw-2026.11.5", configId: "synthetic-config",
+          sourceFormat: "openclaw-2026.11.5/retained-events-v1", lookbackCutoffMs: null } } });
+      try {
+        const result = await p.captureWithBackfill({ ...store,
+          async readMemoryOwnerBinding(request) {
+            issued.push("read"); const reply = await store.readMemoryOwnerBinding(request);
+            closed = true; return reply;
+          },
+          async captureTurnWithBackfill() { issued.push("write"); assert.fail("closed lifecycle must not issue a write"); },
+        });
+        assert.notEqual(result.status, "allowed");
+        assert.deepEqual(issued, closeBefore === "read" ? [] : ["read"]);
+      } finally { p.boundary.dispose(); }
+    } finally { await c.dispose(); await f.clean(); }
+  }
 });
 test("concrete boundary permits exact capture commit only, never model/search/exposure/derived content", async () => {
   const f = await captureFixture();

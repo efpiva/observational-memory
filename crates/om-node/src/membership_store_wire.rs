@@ -72,7 +72,7 @@ pub(crate) struct MembershipIn {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum StateIn {
+pub(crate) enum StateIn {
     Active,
     Removed,
     ArchivedByReset,
@@ -88,22 +88,22 @@ impl From<StateIn> for MembershipState {
         }
     }
 }
+impl EventIn {
+    pub(crate) fn core(self) -> Result<MembershipEvent> {
+        Ok(MembershipEvent {
+            batch_id: self.batch_id,
+            revision: self.revision.0,
+            ordinal: usize::try_from(self.ordinal.0).map_err(|_| "INVALID_REQUEST")?,
+            action: self.action,
+        })
+    }
+}
 impl MembershipIn {
     fn core(self, s: &ScopeIdentity) -> Result<RecordMembership> {
         Ok(RecordMembership {
             record: self.record.core(s)?,
             state: self.state.into(),
-            event: self
-                .event
-                .map(|e| {
-                    Ok(MembershipEvent {
-                        batch_id: e.batch_id,
-                        revision: e.revision.0,
-                        ordinal: usize::try_from(e.ordinal.0).map_err(|_| "INVALID_REQUEST")?,
-                        action: e.action,
-                    })
-                })
-                .transpose()?,
+            event: self.event.map(EventIn::core).transpose()?,
         })
     }
 }
@@ -438,6 +438,6 @@ pub(crate) fn execute(path: &Path, c: Command) -> Result<String> {
         }
     };
     crate::runtime_store::reply(
-        json!({"wireVersion":2,"status":"ok","operation":operation,"scope":scope,"result":result}),
+        json!({"wireVersion":3,"status":"ok","operation":operation,"scope":scope,"result":result}),
     )
 }

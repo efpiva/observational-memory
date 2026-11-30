@@ -15,7 +15,7 @@ export function validateBuilds(builds, source) {
     assert.equal(b.sourceSha256, source.sourceSha256, 'Mixed/stale source build');
     assert.equal(b.commit, source.commit, 'Mixed commit build');
     assert.match(b.sha256, /^[a-f0-9]{64}$/);
-    assert.equal(b.info.apiVersion,24); assert.equal(b.info.storeSchemaVersion,12); assert.equal(b.info.runtimeStoreWireVersion,2);
+    assert.equal(b.info.apiVersion,36); assert.equal(b.info.storeSchemaVersion,23); assert.equal(b.info.runtimeStoreWireVersion,3); assert.equal(b.info.stageWireVersion,3); assert.equal(b.info.historicalFragmentWireVersion,1);
     assert.equal(b.privatePathScan,'passed'); assert.equal(b.unicodeOperation,'passed');
     if (Object.keys(map).length) assert.deepEqual(b.info,Object.values(map)[0].info,'Binding info must match across targets');
     map[b.target] = b;

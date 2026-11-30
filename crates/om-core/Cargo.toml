@@ -13,4 +13,6 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["raw_value"] }
 
 [dev-dependencies]
+# Tests deny protected column reads at SQLite prepare time.
+rusqlite = { version = "=0.32.1", features = ["hooks"] }
 tempfile = { version = "=3.27.0", default-features = false }

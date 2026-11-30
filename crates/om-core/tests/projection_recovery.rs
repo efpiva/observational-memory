@@ -933,9 +933,9 @@ fn inspection_clean_empty_and_pending_capture_are_not_failed_or_caught_up_by_inf
 }
 
 #[test]
-fn schemas_one_through_eleven_refuse_without_mutation() {
-    assert_eq!(SCHEMA_VERSION, 12);
-    for version in 1..12 {
+fn all_older_schemas_refuse_without_mutation() {
+    assert_eq!(SCHEMA_VERSION, 23);
+    for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();
         let path = d.path().join("memory.sqlite");
         let scope = s.scope().clone();

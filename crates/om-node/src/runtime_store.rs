@@ -7,7 +7,7 @@ use napi::{
 use napi_derive::napi;
 use om_core::{
     admission::*,
-    index::{VectorInput, VectorSpace},
+    index::{OwnerVectorInput, VectorInput, VectorMetadataPage, VectorSpace},
     records::ScopeIdentity,
     store::*,
 };
@@ -199,6 +199,24 @@ struct VectorIn {
     input_digest: String,
     values: Vec<f64>,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OwnerVectorIn {
+    header: crate::installed_stage_wire::Header,
+    input_digest: String,
+    values: crate::source_json::Bounded<f64, 4096>,
+}
+fn owner_headers_in(
+    headers: crate::source_json::Bounded<crate::installed_stage_wire::Header, 128>,
+) -> std::result::Result<Vec<OwnerRecordHeader>, &'static str> {
+    headers.0.into_iter().map(|h| h.core()).collect()
+}
+fn owner_index_binding(b: &MemoryOwnerBinding) -> Value {
+    json!({"owner":crate::installed_intake_wire::owner(&b.owner),"activeWindow":b.active_window.get().to_string()})
+}
+fn vector_metadata_value(p: &VectorMetadataPage) -> Value {
+    json!({"upperRevision":p.upper_revision.to_string(),"entries":p.entries.iter().map(|e|json!({"recordId":e.record_id,"metadata":e.metadata.as_ref().map(|m|json!({"payloadDigest":m.payload_digest,"inputDigest":m.input_digest,"byteDigest":m.byte_digest,"createdRevision":m.created_revision.to_string()}))})).collect::<Vec<_>>()})
+}
 fn headers_in(
     headers: Vec<HeaderIn>,
     scope: &ScopeIdentity,
@@ -214,6 +232,11 @@ fn headers_in(
         })
         .collect()
 }
+fn nullable_owner_header<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<crate::installed_stage_wire::Header>, D::Error> {
+    Option::<crate::installed_stage_wire::Header>::deserialize(d)
+}
 fn nullable_header<'de, D: Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<HeaderIn>, D::Error> {
@@ -221,14 +244,14 @@ fn nullable_header<'de, D: Deserializer<'de>>(
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SourceHeaderIn {
+pub(crate) struct SourceHeaderIn {
     scope: ScopeWire,
     binding: crate::stage_store_wire::BindingIn,
     target: Target,
     capture_format: String,
 }
 impl SourceHeaderIn {
-    fn core(self) -> std::result::Result<CapturedSourceHeader, &'static str> {
+    pub(crate) fn core(self) -> std::result::Result<CapturedSourceHeader, &'static str> {
         Ok(CapturedSourceHeader {
             scope: self.scope.into(),
             binding: self.binding.core()?,
@@ -237,7 +260,7 @@ impl SourceHeaderIn {
         })
     }
 }
-fn source_header_value(h: &CapturedSourceHeader) -> Value {
+pub(crate) fn source_header_value(h: &CapturedSourceHeader) -> Value {
     let mut target = recorded(RecordedAdmissionTarget {
         recorded_revision: 1,
         target: h.target.clone(),
@@ -248,6 +271,48 @@ fn source_header_value(h: &CapturedSourceHeader) -> Value {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    ReadOwnerRecordHeaders {
+        scope: ScopeWire,
+        expected: crate::installed_intake_wire::BindingIn,
+        #[serde(deserialize_with = "nullable_owner_header")]
+        after: Option<crate::installed_stage_wire::Header>,
+        #[serde(rename = "upperRevision", deserialize_with = "nullable")]
+        upper_revision: Option<String>,
+        limit: u32,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u32,
+    },
+    ReadOwnerVectorMetadata {
+        scope: ScopeWire,
+        expected: crate::installed_intake_wire::BindingIn,
+        space: SpaceIn,
+        #[serde(rename = "candidateHeaders")]
+        candidate_headers: crate::source_json::Bounded<crate::installed_stage_wire::Header, 128>,
+        #[serde(rename = "upperRevision")]
+        upper_revision: crate::stage_store_wire::Decimal,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u32,
+    },
+    PutOwnerVectors {
+        scope: ScopeWire,
+        expected: crate::installed_intake_wire::BindingIn,
+        space: SpaceIn,
+        items: crate::source_json::Bounded<OwnerVectorIn, 16>,
+    },
+    RankOwnerVectors {
+        scope: ScopeWire,
+        expected: crate::installed_intake_wire::BindingIn,
+        space: SpaceIn,
+        #[serde(rename = "queryValues")]
+        query_values: crate::source_json::Bounded<f64, 4096>,
+        #[serde(rename = "candidateHeaders")]
+        candidate_headers: crate::source_json::Bounded<crate::installed_stage_wire::Header, 128>,
+        #[serde(rename = "upperRevision")]
+        upper_revision: crate::stage_store_wire::Decimal,
+        limit: u32,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u32,
+    },
     ReadRecordHeaders {
         scope: ScopeWire,
         #[serde(deserialize_with = "nullable_header")]
@@ -443,6 +508,10 @@ enum RoutedCommand {
     Existing(Command),
     Membership(crate::membership_store_wire::Command),
     Projection(crate::projection_store_wire::Command),
+    Historical(crate::historical_store_wire::Command),
+    Installed(crate::installed_intake_wire::Command),
+    InstalledStage(crate::installed_stage_wire::Command),
+    OwnerMaintenance(crate::owner_maintenance_wire::Command),
 }
 pub(crate) fn scope_value(s: &ScopeIdentity) -> Value {
     json!({"hostNamespace":s.host_namespace,"persistenceDomain":s.persistence_domain,"agentId":s.agent_id,"nativeStoreId":s.native_store_id,"sessionKey":s.session_key,"sessionId":s.session_id,"lineageId":s.lineage_id,"nativeGeneration":s.native_generation,"pluginScopeEpoch":s.plugin_scope_epoch})
@@ -570,7 +639,7 @@ fn execute(
     diagnostic: &mut Option<OwnedDiagnostic>,
 ) -> std::result::Result<String, &'static str> {
     let r: Request = serde_json::from_str(input).map_err(|_| "INVALID_REQUEST")?;
-    if r.wire_version != 2 {
+    if r.wire_version != 3 {
         return Err("INCOMPATIBLE_WIRE");
     }
     let path = Path::new(&r.database_path);
@@ -581,11 +650,127 @@ fn execute(
         RoutedCommand::Existing(c) => c,
         RoutedCommand::Membership(c) => return crate::membership_store_wire::execute(path, c),
         RoutedCommand::Projection(c) => return crate::projection_store_wire::execute(path, c),
+        RoutedCommand::Historical(c) => return crate::historical_store_wire::execute(path, c),
+        RoutedCommand::Installed(c) => return crate::installed_intake_wire::execute(path, c),
+        RoutedCommand::InstalledStage(c) => return crate::installed_stage_wire::execute(path, c),
+        RoutedCommand::OwnerMaintenance(c) => {
+            return crate::owner_maintenance_wire::execute(path, c)
+        }
     };
     let open = |s: ScopeWire| MemoryStore::open_managed(path, s.into()).map_err(code);
     let read = |s: ScopeWire| MemoryStore::open_managed_read_only(path, s.into()).map_err(code);
     use crate::stage_store_wire as stage;
     let (operation, scope, result) = match command {
+        Command::ReadOwnerRecordHeaders {
+            scope,
+            expected,
+            after,
+            upper_revision,
+            limit,
+            max_bytes,
+        } => {
+            let expected = expected.core()?;
+            let after = after.map(|h| h.core()).transpose()?;
+            let cut = upper_revision.as_deref().map(unsigned).transpose()?;
+            if after.is_some() && cut.is_none() {
+                return Err("INVALID_REQUEST");
+            }
+            let s = read(scope)?;
+            let p = s
+                .read_owner_record_headers(
+                    &expected,
+                    after.as_ref(),
+                    cut,
+                    limit as usize,
+                    max_bytes as usize,
+                )
+                .map_err(code)?;
+            let value = json!({"binding":owner_index_binding(&expected),"upperRevision":p.upper_revision.to_string(),"headers":p.headers.iter().map(crate::installed_stage_wire::header).collect::<Vec<_>>(),"hasMore":p.has_more});
+            exact_size(&value, max_bytes)?;
+            ("read_owner_record_headers", scope_value(s.scope()), value)
+        }
+        Command::ReadOwnerVectorMetadata {
+            scope,
+            expected,
+            space,
+            candidate_headers,
+            upper_revision,
+            max_bytes,
+        } => {
+            let expected = expected.core()?;
+            let headers = owner_headers_in(candidate_headers)?;
+            let s = read(scope)?;
+            let p = s
+                .read_owner_vector_metadata(
+                    &expected,
+                    &space.into(),
+                    &headers,
+                    upper_revision.0,
+                    max_bytes as usize,
+                )
+                .map_err(code)?;
+            let mut value = vector_metadata_value(&p);
+            value["binding"] = owner_index_binding(&expected);
+            exact_size(&value, max_bytes)?;
+            ("read_owner_vector_metadata", scope_value(s.scope()), value)
+        }
+        Command::PutOwnerVectors {
+            scope,
+            expected,
+            space,
+            items,
+        } => {
+            let expected = expected.core()?;
+            let items = items
+                .0
+                .into_iter()
+                .map(|i| {
+                    Ok(OwnerVectorInput {
+                        header: i.header.core()?,
+                        input_digest: i.input_digest,
+                        values: i.values.0,
+                    })
+                })
+                .collect::<std::result::Result<Vec<_>, &'static str>>()?;
+            let mut s = open(scope)?;
+            // One call, no retry: an uncertain write is never an empty success.
+            let p = s
+                .put_owner_vectors(&expected, &space.into(), &items)
+                .map_err(code)?;
+            (
+                "put_owner_vectors",
+                scope_value(s.scope()),
+                json!({"binding":owner_index_binding(&expected),"revision":p.revision.to_string(),"inserted":p.inserted,"existing":p.existing}),
+            )
+        }
+        Command::RankOwnerVectors {
+            scope,
+            expected,
+            space,
+            query_values,
+            candidate_headers,
+            upper_revision,
+            limit,
+            max_bytes,
+        } => {
+            let expected = expected.core()?;
+            let headers = owner_headers_in(candidate_headers)?;
+            let s = read(scope)?;
+            let p = s
+                .rank_owner_vectors(
+                    &expected,
+                    &space.into(),
+                    &query_values.0,
+                    &headers,
+                    upper_revision.0,
+                    limit as usize,
+                    max_bytes as usize,
+                )
+                .map_err(code)?;
+            let value = json!({"binding":owner_index_binding(&expected),"upperRevision":p.upper_revision.to_string(),"hits":p.hits.iter().map(|h|json!({"header":crate::installed_stage_wire::header(&h.header),"score":h.score})).collect::<Vec<_>>(),"missingIds":p.missing_ids});
+            exact_size(&value, max_bytes)?;
+            ("rank_owner_vectors", scope_value(s.scope()), value)
+        }
         Command::ReadRecordHeaders {
             scope,
             after,
@@ -621,7 +806,7 @@ fn execute(
             let p = s
                 .read_vector_metadata(&space.into(), &headers, cut, max_bytes as usize)
                 .map_err(code)?;
-            let value = json!({"upperRevision":p.upper_revision.to_string(),"entries":p.entries.iter().map(|e|json!({"recordId":e.record_id,"metadata":e.metadata.as_ref().map(|m|json!({"payloadDigest":m.payload_digest,"inputDigest":m.input_digest,"byteDigest":m.byte_digest,"createdRevision":m.created_revision.to_string()}))})).collect::<Vec<_>>()});
+            let value = vector_metadata_value(&p);
             exact_size(&value, max_bytes)?;
             ("read_vector_metadata", scope_value(s.scope()), value)
         }
@@ -775,7 +960,7 @@ fn execute(
                 }
             };
             return reply(
-                json!({"wireVersion":2,"status":"ok","operation":"discover_scopes","locator":locator_value(&locator),"result":result}),
+                json!({"wireVersion":3,"status":"ok","operation":"discover_scopes","locator":locator_value(&locator),"result":result}),
             );
         }
         Command::ReadStageProgress {
@@ -910,7 +1095,7 @@ fn execute(
                 LocatorReset::NotFound => "not_found",
             };
             return reply(
-                json!({"wireVersion":2,"status":"ok","operation":"reset_locator","locator":{
+                json!({"wireVersion":3,"status":"ok","operation":"reset_locator","locator":{
                 "hostNamespace":locator.host_namespace,"agentId":locator.agent_id,
                 "nativeStoreId":locator.native_store_id,"sessionKey":locator.session_key,"sessionId":locator.session_id
             },"outcome":outcome}),
@@ -980,7 +1165,7 @@ fn execute(
                 LocatorRetirement::AlreadyRetired => "already_retired",
             };
             return reply(
-                json!({"wireVersion":2,"status":"ok","operation":"retire_locator","locator":{
+                json!({"wireVersion":3,"status":"ok","operation":"retire_locator","locator":{
                 "hostNamespace":locator.host_namespace,"agentId":locator.agent_id,
                 "nativeStoreId":locator.native_store_id,"sessionKey":locator.session_key,"sessionId":locator.session_id
             },"outcome":outcome}),
@@ -1074,7 +1259,7 @@ fn execute(
         }
     };
     reply(
-        json!({"wireVersion":2,"status":"ok","operation":operation,"scope":scope,"result":result}),
+        json!({"wireVersion":3,"status":"ok","operation":operation,"scope":scope,"result":result}),
     )
 }
 // Bound the translated wire result too, not only the core serde result.
@@ -1116,7 +1301,7 @@ impl Task for RuntimeStoreTask {
         .unwrap_or((Err("NATIVE_FAILURE"), None));
         Ok(RuntimeStoreOutput {
             reply: result.unwrap_or_else(|code| {
-                format!("{{\"wireVersion\":2,\"status\":\"error\",\"code\":\"{code}\"}}")
+                format!("{{\"wireVersion\":3,\"status\":\"error\",\"code\":\"{code}\"}}")
             }),
             diagnostic,
         })
@@ -1196,6 +1381,18 @@ pub fn runtime_store_command(
     });
     Ok(AsyncTask::new(RuntimeStoreTask { input, sink }))
 }
+
+#[cfg(test)]
+#[path = "owner_vector_wire_tests.rs"]
+mod owner_vector_wire_tests;
+
+#[cfg(test)]
+#[path = "owner_maintenance_wire_tests.rs"]
+mod owner_maintenance_wire_tests;
+
+#[cfg(test)]
+#[path = "historical_store_wire_tests.rs"]
+mod historical_wire_tests;
 
 #[cfg(test)]
 mod diagnostic_tests {

@@ -34,8 +34,8 @@ pub struct CapturedMemoryIdentity {
     pub snapshot_digest: String,
 }
 #[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct CurrentMemoryRendering {
-    pub identity: CapturedMemoryIdentity,
+pub struct CurrentMemoryRendering<I = CapturedMemoryIdentity> {
+    pub identity: I,
     pub renderer_version: &'static str,
     pub estimator_version: &'static str,
     pub text: String,
@@ -60,11 +60,11 @@ impl MemoryKindCounts {
     }
 }
 #[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct MemoryOrientationSelection {
+pub struct MemoryOrientationSelection<I = CapturedMemoryIdentity, P = PositionedRecord> {
     /// This subset is not complete memory, citable evidence or a delivery receipt.
     pub purpose: &'static str,
-    pub identity: CapturedMemoryIdentity,
-    pub selected: Vec<PositionedRecord>,
+    pub identity: I,
+    pub selected: Vec<P>,
     pub selected_text_bytes: usize,
     pub total_counts: MemoryKindCounts,
     pub selected_counts: MemoryKindCounts,
@@ -257,10 +257,10 @@ fn identity(s: &ActiveMemorySnapshot) -> Result<CapturedMemoryIdentity> {
 /// Canonical display row only. Omitted immutable metadata remains available to
 /// separately authorized recall, not implicitly examined by this representation.
 #[derive(Serialize)]
-struct MemoryRow<'a> {
+struct MemoryRow<'a, B> {
     id: &'a str,
     text: &'a str,
-    source_bounds: &'a SourceBounds,
+    source_bounds: &'a B,
     source_time: &'a EvidenceTime,
     event_time: &'a EvidenceTime,
     importance: &'a Importance,
@@ -293,9 +293,9 @@ enum RowOrder {
     Committed(u64, usize),
     Pending(usize),
 }
-struct DisplayRow<'a> {
+struct DisplayRow<'a, B = SourceBounds> {
     record: &'a MemoryRecord,
-    bounds: &'a SourceBounds,
+    bounds: &'a B,
     order: RowOrder,
 }
 impl<'a> From<Candidate<'a>> for DisplayRow<'a> {
@@ -307,10 +307,32 @@ impl<'a> From<Candidate<'a>> for DisplayRow<'a> {
         }
     }
 }
-fn render_rows(mut rows: Vec<DisplayRow<'_>>) -> Result<(String, MemoryPressureSummary)> {
-    rows.sort_unstable_by_key(|r| (kind_code(r.record.kind()), r.bounds.end, r.order));
+trait RenderBounds: Serialize {
+    type Position: Copy + Ord;
+    fn end(&self) -> Self::Position;
+}
+impl RenderBounds for SourceBounds {
+    type Position = SourcePosition;
+    fn end(&self) -> Self::Position {
+        self.end
+    }
+}
+impl RenderBounds for OwnerSourceBounds {
+    type Position = OwnerSourcePosition;
+    fn end(&self) -> Self::Position {
+        self.end
+    }
+}
+fn render_rows(rows: Vec<DisplayRow<'_>>) -> Result<(String, MemoryPressureSummary)> {
+    render_rows_in(rows, PREAMBLE)
+}
+fn render_rows_in<B: RenderBounds>(
+    mut rows: Vec<DisplayRow<'_, B>>,
+    preamble: &str,
+) -> Result<(String, MemoryPressureSummary)> {
+    rows.sort_unstable_by_key(|r| (kind_code(r.record.kind()), r.bounds.end(), r.order));
     let mut text = TextWriter(Vec::new());
-    text.text(PREAMBLE)?;
+    text.text(preamble)?;
     let mut reflections = false;
     let mut selected_ids = Vec::with_capacity(rows.len());
     for r in rows {
@@ -365,6 +387,41 @@ pub fn render_current_memory(input: &CapturedMemoryInput) -> Result<CurrentMemor
     Ok(result)
 }
 
+fn select_whole<T, S: Ord, P: Ord>(
+    mut rows: Vec<T>,
+    max_records: usize,
+    max_text_bytes: usize,
+    source: impl Fn(&T) -> S,
+    presentation: impl Fn(&T) -> P,
+    kind: impl Fn(&T) -> RecordKind,
+    bytes: impl Fn(&T) -> usize,
+) -> (Vec<T>, usize, MemoryKindCounts, MemoryKindCounts) {
+    let mut total = MemoryKindCounts::default();
+    for row in &rows {
+        total.add(kind(row));
+    }
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse(source(r)));
+    let mut selected = Vec::new();
+    let mut text_bytes = 0;
+    let mut counts = MemoryKindCounts::default();
+    for row in rows {
+        if selected.len() == max_records {
+            break;
+        }
+        let n = bytes(&row);
+        if n <= max_text_bytes - text_bytes {
+            text_bytes += n;
+            counts.add(kind(&row));
+            selected.push(row);
+        }
+    }
+    selected.sort_unstable_by_key(presentation);
+    (selected, text_bytes, total, counts)
+}
+
+pub(crate) mod owner;
+pub use owner::*;
+
 /// Deterministic whole-record orientation only, never a full-memory estimate or
 /// model-delivery assertion. All input is validated even for zero budgets.
 pub fn select_memory_orientation(
@@ -375,27 +432,16 @@ pub fn select_memory_orientation(
     if max_records > MAX_ORIENTATION_RECORDS || max_text_bytes > MAX_ORIENTATION_TEXT_BYTES {
         return Err(MemoryRenderError::InvalidOrientationLimits);
     }
-    let mut rows = candidates(input)?;
-    let mut total_counts = MemoryKindCounts::default();
-    for (p, _) in &rows {
-        total_counts.add(p.header.kind);
-    }
-    rows.sort_unstable_by_key(|c| std::cmp::Reverse(source_order(c)));
-    let mut selected = Vec::new();
-    let mut selected_text_bytes = 0;
-    let mut selected_counts = MemoryKindCounts::default();
-    for candidate in rows {
-        if selected.len() == max_records {
-            break;
-        }
-        let bytes = candidate.1.record.text.len();
-        if bytes <= max_text_bytes - selected_text_bytes {
-            selected_text_bytes += bytes;
-            selected_counts.add(candidate.0.header.kind);
-            selected.push(candidate);
-        }
-    }
-    selected.sort_unstable_by_key(presentation_order);
+    let rows = candidates(input)?;
+    let (selected, selected_text_bytes, total_counts, selected_counts) = select_whole(
+        rows,
+        max_records,
+        max_text_bytes,
+        source_order,
+        presentation_order,
+        |c| c.0.header.kind,
+        |c| c.1.record.text.len(),
+    );
     let result = MemoryOrientationSelection {
         purpose: "bounded_orientation",
         identity: identity(&input.snapshot)?,

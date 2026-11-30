@@ -144,6 +144,19 @@ redacted_debug!(
     MaintenanceDraftRecorder
 );
 
+pub(super) trait MaintenanceReference {
+    fn id(&self) -> &str;
+    fn state(&self) -> &MembershipState;
+}
+impl MaintenanceReference for FullReadReference {
+    fn id(&self) -> &str {
+        self.id()
+    }
+    fn state(&self) -> &MembershipState {
+        self.state()
+    }
+}
+
 impl MaintenanceDraftRecorder {
     pub fn new(
         scope: &ScopeIdentity,
@@ -239,160 +252,28 @@ impl MaintenanceDraftRecorder {
         self.resolve(ids).map(|_| ())
     }
 
-    fn resolve_one(&self, id: &str, index: usize) -> Result<&FullReadReference> {
-        if !valid_id(id) {
-            return Err(RecordingError::InvalidCitation { index });
-        }
-        self.references
-            .iter()
-            .find(|r| r.id() == id)
-            .ok_or(RecordingError::UnknownCitation { index })
-    }
-
     fn resolve(&self, ids: &[&str]) -> Result<Vec<&FullReadReference>> {
-        if ids.len() > MAX_REFERENCES {
-            return Err(RecordingError::TooLarge);
-        }
-        let mut seen = HashSet::new();
-        ids.iter()
-            .enumerate()
-            .map(|(index, id)| {
-                let reference = self.resolve_one(id, index)?;
-                if !seen.insert(*id) {
-                    return Err(RecordingError::DuplicateCitation { index });
-                }
-                Ok(reference)
-            })
-            .collect()
+        resolve(&self.references, ids)
     }
 
     pub fn submit(&mut self, json: &str) -> Result<MaintenanceSubmissionStatus> {
         self.slot = MaintenanceSlot::Rejected;
-        if json.len() > MAX_ENCODED_BYTES {
-            return Err(RecordingError::TooLarge);
-        }
-        let submission = serde_json::from_str::<MaintenanceWire>(json)
-            .map_err(|_| RecordingError::InvalidJson)?;
-        let (additions, changes) = match submission {
-            MaintenanceWire::Incomplete {} => {
+        let prepared = prepare_maintenance_submission(json, &self.references)?;
+        let resolved = match prepared {
+            PreparedMaintenance::Incomplete => {
                 self.slot = MaintenanceSlot::Incomplete;
                 return Ok(MaintenanceSubmissionStatus::Incomplete);
             }
-            MaintenanceWire::CannotFit {} => {
+            PreparedMaintenance::CannotFit => {
                 self.slot = MaintenanceSlot::CannotFit;
                 return Ok(MaintenanceSubmissionStatus::CannotFit);
             }
-            MaintenanceWire::Complete { additions, changes } => (additions, changes),
+            PreparedMaintenance::Complete(resolved) => resolved,
         };
-        if additions.len() > MAX_DRAFTS || changes.len() > MAX_DRAFTS {
-            return Err(RecordingError::TooLarge);
-        }
-        let mut keys = HashSet::new();
-        let mut text_bytes = 0usize;
-        let mut resolved_additions = Vec::new();
-        for (index, addition) in additions.into_iter().enumerate() {
-            text_bytes += addition.text.len();
-            if text_bytes > MAX_TEXT_BYTES {
-                return Err(RecordingError::TooLarge);
-            }
-            if !valid_id(&addition.local_key)
-                || !keys.insert(addition.local_key.clone())
-                || addition.text.trim().is_empty()
-                || addition.parent_ids.len() < 2
-            {
-                return Err(RecordingError::InvalidDraft { index });
-            }
-            let classification = addition
-                .proposed_classification
-                .into_classification(index)?;
-            let parents = self.resolve(
-                &addition
-                    .parent_ids
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-            )?;
-            resolved_additions.push(AdditionView {
-                local_key: addition.local_key,
-                content: DraftContent {
-                    text: addition.text,
-                    importance: addition.importance.into(),
-                    proposed_classification: classification,
-                },
-                parents,
-            });
-        }
-        let mut targets = HashSet::new();
-        let mut resolved_changes = Vec::new();
-        for (index, change) in changes.into_iter().enumerate() {
-            let target = self.resolve_one(&change.record_id, index)?;
-            if !targets.insert(change.record_id) {
-                return Err(RecordingError::InvalidDraft { index });
-            }
-            let action = match change.action {
-                ActionWire::Remove {
-                    reason,
-                    rationale,
-                    replacements,
-                } => {
-                    if target.state != MembershipState::Active
-                        || !valid_rationale(&rationale)
-                        || (reason != RemovalReason::LowValue && replacements.is_empty())
-                    {
-                        return Err(RecordingError::InvalidDraft { index });
-                    }
-                    if replacements.len() > MAX_REFERENCES {
-                        return Err(RecordingError::TooLarge);
-                    }
-                    let mut seen = HashSet::new();
-                    let mut resolved = Vec::new();
-                    for (replacement_index, replacement) in replacements.into_iter().enumerate() {
-                        let (is_existing, id) = match &replacement {
-                            ReplacementWire::Existing { id } => (true, id.as_str()),
-                            ReplacementWire::Addition { local_key } => (false, local_key.as_str()),
-                        };
-                        if !seen.insert((is_existing, id.to_owned())) {
-                            return Err(RecordingError::DuplicateCitation {
-                                index: replacement_index,
-                            });
-                        }
-                        resolved.push(match replacement {
-                            ReplacementWire::Existing { id } => {
-                                let reference = self.resolve_one(&id, replacement_index)?;
-                                if reference.id() == target.id() {
-                                    return Err(RecordingError::InvalidDraft { index });
-                                }
-                                ReplacementView::Existing { reference }
-                            }
-                            ReplacementWire::Addition { local_key } => {
-                                if !keys.contains(&local_key) {
-                                    return Err(RecordingError::UnknownCitation {
-                                        index: replacement_index,
-                                    });
-                                }
-                                ReplacementView::Addition { local_key }
-                            }
-                        });
-                    }
-                    ActionView::Remove {
-                        reason,
-                        rationale,
-                        replacements: resolved,
-                    }
-                }
-                ActionWire::Restore { rationale } => {
-                    if !matches!(
-                        target.state,
-                        MembershipState::Removed | MembershipState::ArchivedByReset
-                    ) || !valid_rationale(&rationale)
-                    {
-                        return Err(RecordingError::InvalidDraft { index });
-                    }
-                    ActionView::Restore { rationale }
-                }
-            };
-            resolved_changes.push(ChangeView { target, action });
-        }
+        let ResolvedMaintenance {
+            additions: resolved_additions,
+            changes: resolved_changes,
+        } = resolved;
         bounded(&MaintenanceBatchView {
             scope: &self.scope,
             kind: self.kind,
@@ -491,38 +372,38 @@ impl<'a> From<&'a FullReadReference> for ReferenceView<'a> {
     }
 }
 #[derive(Serialize)]
-struct AdditionView<'a> {
-    local_key: String,
-    content: DraftContent,
-    parents: Vec<&'a FullReadReference>,
+pub(super) struct AdditionView<'a, R> {
+    pub local_key: String,
+    pub content: DraftContent,
+    pub parents: Vec<&'a R>,
 }
 #[derive(Serialize)]
-enum ReplacementView<'a> {
-    Existing { reference: &'a FullReadReference },
+pub(super) enum ReplacementView<'a, R> {
+    Existing { reference: &'a R },
     Addition { local_key: String },
 }
 #[derive(Serialize)]
-enum ActionView<'a> {
+pub(super) enum ActionView<'a, R> {
     Remove {
         reason: RemovalReason,
         rationale: String,
-        replacements: Vec<ReplacementView<'a>>,
+        replacements: Vec<ReplacementView<'a, R>>,
     },
     Restore {
         rationale: String,
     },
 }
 #[derive(Serialize)]
-struct ChangeView<'a> {
-    target: &'a FullReadReference,
-    action: ActionView<'a>,
+pub(super) struct ChangeView<'a, R> {
+    pub target: &'a R,
+    pub action: ActionView<'a, R>,
 }
 #[derive(Serialize)]
 struct MaintenanceBatchView<'a> {
     scope: &'a ScopeIdentity,
     kind: RecordKind,
-    additions: &'a [AdditionView<'a>],
-    changes: &'a [ChangeView<'a>],
+    additions: &'a [AdditionView<'a, FullReadReference>],
+    changes: &'a [ChangeView<'a, FullReadReference>],
 }
 
 #[derive(Deserialize)]
@@ -572,4 +453,181 @@ enum ReplacementWire {
         #[serde(rename = "localKey")]
         local_key: String,
     },
+}
+
+// One strict model grammar and structural resolver for legacy scopes and installed owners.
+#[derive(Serialize)]
+pub(super) struct ResolvedMaintenance<'a, R> {
+    pub additions: Vec<AdditionView<'a, R>>,
+    pub changes: Vec<ChangeView<'a, R>>,
+}
+pub(super) enum PreparedMaintenance<'a, R> {
+    Complete(ResolvedMaintenance<'a, R>),
+    Incomplete,
+    CannotFit,
+}
+fn resolve_one<'a, R: MaintenanceReference>(
+    references: &'a [R],
+    id: &str,
+    index: usize,
+) -> Result<&'a R> {
+    if !valid_id(id) {
+        return Err(RecordingError::InvalidCitation { index });
+    }
+    references
+        .iter()
+        .find(|r| r.id() == id)
+        .ok_or(RecordingError::UnknownCitation { index })
+}
+pub(super) fn resolve<'a, R: MaintenanceReference>(
+    references: &'a [R],
+    ids: &[&str],
+) -> Result<Vec<&'a R>> {
+    if ids.len() > MAX_REFERENCES {
+        return Err(RecordingError::TooLarge);
+    }
+    let mut seen = HashSet::new();
+    ids.iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let reference = resolve_one(references, id, index)?;
+            if !seen.insert(*id) {
+                return Err(RecordingError::DuplicateCitation { index });
+            }
+            Ok(reference)
+        })
+        .collect()
+}
+pub(super) fn prepare_maintenance_submission<'a, R: MaintenanceReference>(
+    json: &str,
+    references: &'a [R],
+) -> Result<PreparedMaintenance<'a, R>> {
+    if json.len() > MAX_ENCODED_BYTES {
+        return Err(RecordingError::TooLarge);
+    }
+    let submission =
+        serde_json::from_str::<MaintenanceWire>(json).map_err(|_| RecordingError::InvalidJson)?;
+    let (additions, changes) = match submission {
+        MaintenanceWire::Incomplete {} => {
+            return Ok(PreparedMaintenance::Incomplete);
+        }
+        MaintenanceWire::CannotFit {} => {
+            return Ok(PreparedMaintenance::CannotFit);
+        }
+        MaintenanceWire::Complete { additions, changes } => (additions, changes),
+    };
+    if additions.len() > MAX_DRAFTS || changes.len() > MAX_DRAFTS {
+        return Err(RecordingError::TooLarge);
+    }
+    let mut keys = HashSet::new();
+    let mut text_bytes = 0usize;
+    let mut resolved_additions = Vec::new();
+    for (index, addition) in additions.into_iter().enumerate() {
+        text_bytes += addition.text.len();
+        if text_bytes > MAX_TEXT_BYTES {
+            return Err(RecordingError::TooLarge);
+        }
+        if !valid_id(&addition.local_key)
+            || !keys.insert(addition.local_key.clone())
+            || addition.text.trim().is_empty()
+            || addition.parent_ids.len() < 2
+        {
+            return Err(RecordingError::InvalidDraft { index });
+        }
+        let classification = addition
+            .proposed_classification
+            .into_classification(index)?;
+        let parents = resolve(
+            references,
+            &addition
+                .parent_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )?;
+        resolved_additions.push(AdditionView {
+            local_key: addition.local_key,
+            content: DraftContent {
+                text: addition.text,
+                importance: addition.importance.into(),
+                proposed_classification: classification,
+            },
+            parents,
+        });
+    }
+    let mut targets = HashSet::new();
+    let mut resolved_changes = Vec::new();
+    for (index, change) in changes.into_iter().enumerate() {
+        let target = resolve_one(references, &change.record_id, index)?;
+        if !targets.insert(change.record_id) {
+            return Err(RecordingError::InvalidDraft { index });
+        }
+        let action = match change.action {
+            ActionWire::Remove {
+                reason,
+                rationale,
+                replacements,
+            } => {
+                if *target.state() != MembershipState::Active
+                    || !valid_rationale(&rationale)
+                    || (reason != RemovalReason::LowValue && replacements.is_empty())
+                {
+                    return Err(RecordingError::InvalidDraft { index });
+                }
+                if replacements.len() > MAX_REFERENCES {
+                    return Err(RecordingError::TooLarge);
+                }
+                let mut seen = HashSet::new();
+                let mut resolved = Vec::new();
+                for (replacement_index, replacement) in replacements.into_iter().enumerate() {
+                    let (is_existing, id) = match &replacement {
+                        ReplacementWire::Existing { id } => (true, id.as_str()),
+                        ReplacementWire::Addition { local_key } => (false, local_key.as_str()),
+                    };
+                    if !seen.insert((is_existing, id.to_owned())) {
+                        return Err(RecordingError::DuplicateCitation {
+                            index: replacement_index,
+                        });
+                    }
+                    resolved.push(match replacement {
+                        ReplacementWire::Existing { id } => {
+                            let reference = resolve_one(references, &id, replacement_index)?;
+                            if reference.id() == target.id() {
+                                return Err(RecordingError::InvalidDraft { index });
+                            }
+                            ReplacementView::Existing { reference }
+                        }
+                        ReplacementWire::Addition { local_key } => {
+                            if !keys.contains(&local_key) {
+                                return Err(RecordingError::UnknownCitation {
+                                    index: replacement_index,
+                                });
+                            }
+                            ReplacementView::Addition { local_key }
+                        }
+                    });
+                }
+                ActionView::Remove {
+                    reason,
+                    rationale,
+                    replacements: resolved,
+                }
+            }
+            ActionWire::Restore { rationale } => {
+                if !matches!(
+                    target.state(),
+                    MembershipState::Removed | MembershipState::ArchivedByReset
+                ) || !valid_rationale(&rationale)
+                {
+                    return Err(RecordingError::InvalidDraft { index });
+                }
+                ActionView::Restore { rationale }
+            }
+        };
+        resolved_changes.push(ChangeView { target, action });
+    }
+    Ok(PreparedMaintenance::Complete(ResolvedMaintenance {
+        additions: resolved_additions,
+        changes: resolved_changes,
+    }))
 }

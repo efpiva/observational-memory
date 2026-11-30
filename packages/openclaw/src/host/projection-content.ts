@@ -47,6 +47,15 @@ export function projectionMessageSnapshot(input: readonly unknown[], indices: re
   new ProjectionJsonBudget().copy(messages);
   return Object.freeze(messages);
 }
+/** Additive context only. Originals are neither selected nor removed. */
+export function additiveProjectionMessageSnapshot(input: readonly unknown[], rendering: string): readonly unknown[] {
+  const carrier = projectionCarrier(rendering);
+  const message = Object.freeze({ role: "user", content: Object.freeze([Object.freeze({ type: "text", text: carrier })]), timestamp: Date.now() });
+  const messages = Object.freeze([message, ...input]);
+  if (messages.length > 128) return refuse();
+  new ProjectionJsonBudget().copy(messages);
+  return messages;
+}
 const common = ["role", "timestamp", "content", "__openclaw"];
 const user = ["synthetic", "runtimeContext", "runtimeContextCarrier", "runtimeContextCarrierRetained", "operatorMessage", "idempotencyKey"];
 const assistant = ["stopReason", "endTurn", "turnId", "errorMessage", "errorCode", "errorType", "errorBody", "retryAfterMs", "diagnostics",

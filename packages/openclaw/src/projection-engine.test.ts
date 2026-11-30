@@ -251,10 +251,44 @@ async function fixture(options: { recentTokens?: number; memoryText?: string; st
     async clean() { await manager.dispose(); await access.dispose(); await consumer.dispose(); await f.clean(); } };
 }
 
+test("opt-in common compaction delegates rather than replacing raw with a legacy source graph", async () => {
+  const f = await fixture();
+  let manager: ReturnType<typeof createProjectionEngineManager> | undefined;
+  try {
+    assert.equal((await f.engine.compact(f.params)).compacted, true);
+    const saved = ok(await store.readSelectedProjection(f.native));
+    const config = { ...f.config, backfill: { ...f.config.backfill, enabled: true } };
+    f.cfg.plugins.entries["observational-memory"].config.backfill = { enabled: true };
+    const delegated: unknown[] = [], result = { ok: true, compacted: false, reason: "native fallback" };
+    let stateReads = 0, bodyReads = 0, saves = 0, comparisons = 0, viewLoads = 0, sourceLoads = 0;
+    manager = createProjectionEngineManager({ host: f.host, config, environment: target,
+      loadSdk: async () => ({ ...f.sdk, async delegateCompactionToRuntime(p) { delegated.push(p); return result; } }),
+      loadStore: async () => ({ ...store,
+        async readProjectionState(r) { stateReads++; return store.readProjectionState(r); },
+        async readRecordBound(r) { bodyReads++; return store.readRecordBound(r); },
+        async saveProjection(r) { saves++; return store.saveProjection(r); },
+      }),
+      loadMemoryView: async () => { viewLoads++; return binding; },
+      loadOwnerMemoryRendering: async () => binding,
+      loadMemoryPromptSdk: async () => ({ buildMemorySystemPromptAddition: () => "native guidance" }),
+      loadProjectionSdk: async () => { sourceLoads++; throw Error("legacy source correspondence is not common-memory coverage"); },
+      binding: { async compareProjectionCost(r) { comparisons++; return binding.compareProjectionCost(r); } },
+    });
+    const engine = manager.createEngine();
+    assert.equal(await engine.compact(f.params), result);
+    assert.deepEqual(delegated, [f.params]); assert.equal(delegated[0], f.params, "native receives the original callback object");
+    const params = { ...f.assembly(), tokenBudget: 100000 };
+    assert.equal((await engine.assemble(params)).messages, params.messages, "legacy S1 never authorizes removal in common mode");
+    assert.deepEqual({ stateReads, bodyReads, saves, comparisons, viewLoads, sourceLoads },
+      { stateReads: 0, bodyReads: 0, saves: 0, comparisons: 0, viewLoads: 0, sourceLoads: 0 });
+    assert.deepEqual(ok(await store.readSelectedProjection(f.native)), saved);
+  } finally { await manager?.dispose(); await f.clean(); }
+});
+
 test("ALPHA-CONTEXT-001 first-addition-only consumer retains exact S1 through later success and refusal", async () => {
   let refuseRead = false;
   const f = await fixture({ store: s => ({ ...s, async readSelectedProjection(r) {
-    if (refuseRead) return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" };
+    if (refuseRead) return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" };
     return s.readSelectedProjection(r);
   } }) });
   try {
@@ -512,8 +546,8 @@ for (const mode of ["selected", "body", "render", "rebuilding", "tail", "invalid
     const f = await fixture({ sinkThrows: true,
       view: { ...binding, async renderCurrentMemory(r) { if (failing && mode === "render") throw Error("SECRET render body"); return binding.renderCurrentMemory(r); } },
       store: s => ({ ...s,
-        async readSelectedProjection(r) { if (failing && mode === "selected") return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }; return s.readSelectedProjection(r); },
-        async readRecordBound(r) { if (failing && mode === "body") return { wireVersion: 2, status: "error", code: "READ_BINDING_MISMATCH" }; return s.readRecordBound(r); },
+        async readSelectedProjection(r) { if (failing && mode === "selected") return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }; return s.readSelectedProjection(r); },
+        async readRecordBound(r) { if (failing && mode === "body") return { wireVersion: 3, status: "error", code: "READ_BINDING_MISMATCH" }; return s.readRecordBound(r); },
       }),
       page(page, request) {
         if (!failing) return page;
@@ -539,7 +573,7 @@ test("concurrent projection callbacks keep independent first-failure evidence", 
   let failing = false, calls = 0;
   const entered = gate(), release = gate();
   const f = await fixture({ store: s => ({ ...s, async readSelectedProjection(r) {
-    if (failing && ++calls === 1) { entered.release(); await release.promise; return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" }; }
+    if (failing && ++calls === 1) { entered.release(); await release.promise; return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" }; }
     return s.readSelectedProjection(r);
   } }) });
   try {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
-import { projectionContent, projectionCarrier, projectionMessageSnapshot, projectionAssemblyEstimate, OM_CONTEXT_V2, assertProjectionContinuation } from "./projection-content.ts";
+import { additiveProjectionMessageSnapshot, projectionContent, projectionCarrier, projectionMessageSnapshot, projectionAssemblyEstimate, OM_CONTEXT_V2, assertProjectionContinuation } from "./projection-content.ts";
 
 test("full approved carrier is deterministic and contains the unchanged actor contract", async () => {
   const design = await readFile(new URL("../../../../docs/context-carrier.md", import.meta.url), "utf8");
@@ -33,6 +33,27 @@ test("complete replacement refuses message, encoded escaping, suffix, node and d
     const before = structuredClone(messages);
     assert.throws(() => projectionMessageSnapshot(messages, [0], rendering));
     assert.deepEqual(messages, before);
+  }
+});
+test("complete additive snapshot preserves every original and applies the same atomic representation limits", () => {
+  const messages = [{ role: "user", content: "unmatched" }, { role: "assistant", content: [{ type: "toolCall", id: "pending", name: "raw", arguments: {} }] },
+    { role: "user", content: "current" }];
+  const result = additiveProjectionMessageSnapshot(messages, "complete owner memory 雪");
+  assert.equal((result[0] as any).content[0].text, projectionCarrier("complete owner memory 雪"));
+  for (const [i, message] of messages.entries()) assert.equal(result[i + 1], message);
+  assert.equal(additiveProjectionMessageSnapshot(Array.from({ length: 127 }, () => messages[0]), "all").length, 128);
+  const deep: any = {}; let end = deep; for (let i = 0; i < 65; i++) end = end.next = {};
+  for (const [input, rendering] of [
+    [Array.from({ length: 128 }, () => messages[0]), "all"],
+    [messages, "x".repeat(1024 * 1024)],
+    [messages, '"'.repeat(600_000)],
+    [[{ role: "user", content: "b".repeat(900_000) }], "s".repeat(200_000)],
+    [[{ role: "user", content: Array.from({ length: 50_000 }, () => null) }], "all"],
+    [[{ role: "user", content: deep }], "all"],
+  ] as const) {
+    const before = structuredClone(input);
+    assert.throws(() => additiveProjectionMessageSnapshot(input, rendering));
+    assert.deepEqual(input, before);
   }
 });
 test("pinned content retains Unicode, names and opaque JSON argument text, not transport metadata", () => {

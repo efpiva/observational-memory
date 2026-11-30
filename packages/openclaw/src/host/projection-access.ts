@@ -7,11 +7,30 @@ import type { CapturedMemoryInput, CurrentMemoryRendering } from "@efpiva/observ
 import type { InputManifest } from "@efpiva/observational-memory/policy/types";
 import { projectionRequestDigest, saveProjection as captureSaveProjection, validateProjectionReply } from "@efpiva/observational-memory/projection-store-wire";
 import type { SelectedProjection, SavedProjection, ProjectionSourceBinding, ProjectionHead, ProjectionSaveReceipt, SaveProjection } from "@efpiva/observational-memory/projection-store-wire";
-import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import { RUNTIME_STORE_WIRE_VERSION, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { RuntimeScope } from "@efpiva/observational-memory/runtime-store";
+import type { CapturedOwnerMemoryIdentity } from "@efpiva/observational-memory/owner-memory-view";
+import type { prepareSessionOwnerContext } from "./session-owner-context.ts";
 import type { ProtectedProjectionMemory } from "./session-access.ts";
-import type { ProjectionState } from "@efpiva/observational-memory/runtime-store";
+import type { ProcessingCheckpoint, ProjectionState } from "@efpiva/observational-memory/runtime-store";
+import type { ProjectionCorrespondence } from "./projection-source.ts";
 import type { PreparedProjectionSource, ProjectionSourcePreparation } from "./projection-native-source.ts";
+
+/** Invocation-local disposition of optional foreground work, never coverage. */
+export interface BoundedReplacementProofNotAttempted {
+  readonly status: "bounded_proof_not_attempted";
+  readonly reason: "receipt_count_limit";
+  readonly acceptedExaminations: string;
+}
+export interface PreparedOwnerContext {
+  readonly identity: CapturedOwnerMemoryIdentity;
+  readonly replacementProof?: BoundedReplacementProofNotAttempted;
+  /** Optional removal proof, bounded by the committed accepted checkpoint.
+   * Absence does not withhold independently authorized additive owner context. */
+  readonly correspondence?: ProjectionCorrespondence;
+  /** Inert assembly only. No persisted replacement selection. */
+  expose<T>(consumer: (text: string) => T): Promise<T>;
+}
 
 /** Protected saved evidence only, not native continuity, reduction or provider authority. */
 export interface PreparedSelectedProjection {
@@ -20,13 +39,14 @@ export interface PreparedSelectedProjection {
   readonly rendering: CurrentMemoryRendering;
 }
 export type SelectedProjectionPreparation = { readonly status: "no_selection" }
-  | { readonly status: "unusable"; readonly reason: "policy_changed" }
+  | { readonly status: "unusable"; readonly reason: "policy_changed" | "legacy_memory" }
   | { readonly status: "prepared"; readonly memory: PreparedSelectedProjection };
 /** Effect knowledge is separate from permission to reuse a selection. No reduction claim. */
 export type ProjectionSaveOutcome = { readonly status: "saved"; readonly head: ProjectionHead; readonly requestDigest: string }
   | { readonly status: "unavailable"; readonly effect: "not_issued" | "not_saved" | "saved" | "unknown" };
 export interface ProjectionScopeAccess {
   readonly scope: Readonly<RuntimeScope>;
+  prepareOwnerContext?(): Promise<PreparedOwnerContext | undefined>;
   prepareProjectionMemory(): Promise<ProtectedProjectionMemory>;
   prepareSelectedProjection(): Promise<SelectedProjectionPreparation>;
   prepareProjectionSource(memory: ProtectedProjectionMemory, selectedTurnCount?: number): Promise<ProjectionSourcePreparation<ProtectedProjectionMemory>>;
@@ -42,7 +62,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export function ownSelectedProjectionReply(reply: unknown, scope: RuntimeScope): SelectedProjection {
   try {
     const r = plainData(reply, ["wireVersion", "status", "scope", "result"]);
-    if (r.wireVersion !== 2 || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return unavailable();
+    if (r.wireVersion !== RUNTIME_STORE_WIRE_VERSION || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return unavailable();
     return validateProjectionReply("read_selected_projection", r.result, {}, scope) as SelectedProjection;
   } catch { return unavailable(); }
 }
@@ -50,6 +70,9 @@ export function ownSelectedProjectionReply(reply: unknown, scope: RuntimeScope):
 /** Uses the attachment's catalog, exact reads, policy boundary and local-effect owner. */
 export function createProjectionScopeAccess(hooks: {
   noteFailure?: ProjectionFailureNote;
+  /** Legacy manifests bind a source graph, never the common owner graph. */
+  legacyReplacement?: boolean;
+  prepareOwnerContext?: () => Promise<(NonNullable<Awaited<ReturnType<typeof prepareSessionOwnerContext>>> & { checkpoint: ProcessingCheckpoint; replacementProof?: BoundedReplacementProofNotAttempted }) | undefined>;
   scope: Readonly<RuntimeScope>;
   revision: string;
   live(): void;
@@ -64,15 +87,39 @@ export function createProjectionScopeAccess(hooks: {
   render(input: CapturedMemoryInput): Promise<CurrentMemoryRendering>;
   prepareProjectionMemory(): Promise<ProtectedProjectionMemory>;
   checkWindow(start: string): Promise<void>;
-  prepareSource<M>(memory: M, state: ProjectionState, saved: ProjectionSourceBinding | undefined, check: () => Promise<void>, selectedTurnCount?: number): Promise<ProjectionSourcePreparation<M>>;
+  prepareSource<M>(memory: M, state: Pick<ProjectionState, "checkpoint">, saved: ProjectionSourceBinding | undefined, check: () => Promise<void>, selectedTurnCount?: number): Promise<ProjectionSourcePreparation<M>>;
   expose<T>(manifest: InputManifest, digest: string, check: () => Promise<void>, consumer: () => T | Promise<T>): Promise<T>;
 }): ProjectionScopeAccess {
+  const ownerContext = hooks.prepareOwnerContext ? {
+    prepareOwnerContext: () => hooks.supervise(async (): Promise<PreparedOwnerContext | undefined> => {
+      const prepared = await hooks.prepareOwnerContext!(); hooks.live();
+      if (!prepared) return undefined;
+      const check = async () => { await hooks.checkWindow(prepared.checkpoint.start); await prepared.renew(); hooks.live(); };
+      // Empty accepted coverage or known source incompatibility means no removal
+      // proof, not no owner context. Invalid/denied reads still throw and fail raw.
+      const source = prepared.replacementProof?.status === "bounded_proof_not_attempted" || prepared.checkpoint.current === prepared.checkpoint.start ? undefined
+        : await hooks.prepareSource(prepared, { checkpoint: prepared.checkpoint }, undefined, check);
+      await check(); hooks.live();
+      return Object.freeze({ identity: prepared.identity,
+        ...(prepared.replacementProof ? { replacementProof: prepared.replacementProof } : {}),
+        ...(source?.status === "prepared" ? { correspondence: source.bundle.correspondence } : {}),
+        expose: <T>(consumer: (text: string) => T) => hooks.supervise(async () => {
+          await check(); hooks.live();
+          const result = await hooks.expose(prepared.manifest, prepared.digest, check, () => {
+            hooks.live(); return consumer(prepared.text);
+          });
+          await check(); hooks.live(); return result;
+        }) });
+    }),
+  } : {};
   // Object identity belongs to this one scope invocation, not to the stored archive.
   const prepared = new WeakSet<PreparedSelectedProjection>();
   const candidates = new WeakSet<ProtectedProjectionMemory>();
   const sources = new WeakSet<PreparedProjectionSource<ProtectedProjectionMemory>>();
   const baselines = new WeakMap<SelectedProjectionPreparation, SelectedProjection>();
   async function prepareProjectionMemory(): Promise<ProtectedProjectionMemory> {
+    hooks.live();
+    if (hooks.legacyReplacement === false) return unavailable();
     return hooks.supervise(async () => {
       try {
         const value = await hooks.prepareProjectionMemory();
@@ -125,6 +172,9 @@ export function createProjectionScopeAccess(hooks: {
           baselines.set(value, captured); return value;
         }
         if (saved === null) return own(Object.freeze({ status: "no_selection" }));
+        // Do not hydrate or reuse a source-scoped S1 in the owner-bound path,
+        // even when its policy revision and native correspondence still match.
+        if (hooks.legacyReplacement === false) return own(Object.freeze({ status: "unusable", reason: "legacy_memory" }));
         if (saved.manifest.policyBinding !== hooks.revision) return own(Object.freeze({ status: "unusable", reason: "policy_changed" }));
         // Validate the COMPLETE exposure inventory before issuing any body reads.
         phase = "MANIFEST"; hooks.manifest(saved);
@@ -203,5 +253,5 @@ export function createProjectionScopeAccess(hooks: {
       } catch { noteProjection(hooks.noteFailure, "EXPOSURE"); return unavailable(); }
     });
   }
-  return Object.freeze({ scope: hooks.scope, prepareProjectionMemory, prepareSelectedProjection, prepareProjectionSource, revalidateSelectedProjectionSource, saveProjection, exposeSelectedProjection });
+  return Object.freeze({ ...ownerContext, scope: hooks.scope, prepareProjectionMemory, prepareSelectedProjection, prepareProjectionSource, revalidateSelectedProjectionSource, saveProjection, exposeSelectedProjection });
 }

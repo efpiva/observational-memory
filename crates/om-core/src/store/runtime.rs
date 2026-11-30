@@ -345,7 +345,7 @@ impl MemoryStore {
                 return Err(StoreError::RetiredScope);
             }
             *phase = Some(AcquireSqlPhase::SessionInsert);
-            tx.execute("INSERT INTO managed_sessions(locator,lineage_id,epoch,retired) VALUES (?1,lower(hex(randomblob(16))),lower(hex(randomblob(16))),0) ON CONFLICT(locator) DO NOTHING", [&key])?;
+            let new_session = tx.execute("INSERT INTO managed_sessions(locator,lineage_id,epoch,retired) VALUES (?1,lower(hex(randomblob(16))),lower(hex(randomblob(16))),0) ON CONFLICT(locator) DO NOTHING", [&key])? == 1;
             *phase = Some(AcquireSqlPhase::SessionRead);
             let (lineage_id, plugin_scope_epoch): (String, String) = tx.query_row(
                 "SELECT lineage_id,epoch FROM managed_sessions WHERE locator=?1",
@@ -366,6 +366,12 @@ impl MemoryStore {
             let scope_key = scope_key(&scope)?;
             *phase = Some(AcquireSqlPhase::ScopeCheck);
             check_scope(&tx, &scope, true)?;
+            if new_session {
+                *phase = Some(AcquireSqlPhase::WindowInitialize);
+                super::owner::initialize(&tx, &scope, &key)?;
+            } else {
+                super::owner::read_session_binding(&tx, &scope)?;
+            }
             *phase = Some(AcquireSqlPhase::ScopeInsert);
             let inserted = tx.execute("INSERT INTO scopes(identity,revision,managed_locator) VALUES (?1,0,?2) ON CONFLICT(identity) DO NOTHING", params![scope_key,key])?;
             *phase = Some(AcquireSqlPhase::ScopeCheck);
@@ -380,6 +386,9 @@ impl MemoryStore {
             if inserted == 1 {
                 *phase = Some(AcquireSqlPhase::WindowInitialize);
                 super::progress::initialize_window(&tx, &scope_key, 0)?;
+                super::owner::associate(&tx, &scope, &scope_key, &key)?;
+            } else {
+                super::owner::read_binding(&tx, &scope, &scope_key)?;
             }
             *phase = Some(AcquireSqlPhase::AcquireCommit);
             tx.commit()?;
@@ -421,7 +430,11 @@ impl MemoryStore {
             return Ok(LocatorReset::NotFound);
         }
         // Validate the retirement flag without changing it, including tombstones.
-        locator_retired(&tx, &key)?;
+        if locator_retired(&tx, &key)? {
+            // Preserve the existing reset vocabulary without reviving a tombstone.
+            tx.commit()?;
+            return Ok(LocatorReset::Reset);
+        }
         let windows = {
             let mut statement = tx.prepare("SELECT identity,processing_start,coalesce((SELECT max(recorded_revision) FROM admission_targets WHERE scope=scopes.identity AND capture_format IS NOT NULL AND messages_json IS NOT NULL),0) FROM scopes WHERE managed_locator=?1")?;
             let values = statement
@@ -435,7 +448,11 @@ impl MemoryStore {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             values
         };
+        let owner_scope: ScopeIdentity =
+            decode(&windows.first().ok_or(StoreError::InvalidStoredData)?.0)?;
         for (scope, old, new) in windows {
+            let identity: ScopeIdentity = decode(&scope)?;
+            super::owner::read_binding(&tx, &identity, &scope)?;
             if old < 0 || new < old {
                 return Err(StoreError::InvalidStoredData);
             }
@@ -445,6 +462,7 @@ impl MemoryStore {
                 super::progress::initialize_window(&tx, &scope, new as u64)?;
             }
         }
+        super::owner::advance(&tx, &owner_scope)?;
         tx.execute("UPDATE scopes SET processing_start=coalesce((SELECT max(recorded_revision) FROM admission_targets WHERE scope=scopes.identity AND capture_format IS NOT NULL AND messages_json IS NOT NULL),0), processed_through=coalesce((SELECT max(recorded_revision) FROM admission_targets WHERE scope=scopes.identity AND capture_format IS NOT NULL AND messages_json IS NOT NULL),0) WHERE managed_locator=?1", [&key])?;
         tx.commit()?;
         Ok(LocatorReset::Reset)
@@ -467,10 +485,11 @@ impl MemoryStore {
             progress::read_progress(&tx, &self.scope_key, checkpoint.start, Stage::Observer)?;
         let reflector =
             progress::read_progress(&tx, &self.scope_key, checkpoint.start, Stage::Reflector)?;
-        if observer.cursor
-            != (StageCursor::Observer {
-                captured_revision: checkpoint.current,
-            })
+        if progress::installed::destination(&tx, &self.scope_key, checkpoint.start)?.is_none()
+            && observer.cursor
+                != (StageCursor::Observer {
+                    captured_revision: checkpoint.current,
+                })
         {
             return Err(StoreError::InvalidStoredData);
         }
@@ -541,6 +560,7 @@ impl MemoryStore {
         if !present {
             return Err(StoreError::ScopeNotFound);
         }
+        super::owner::read_binding(&tx, &scope, &scope_key)?;
         tx.commit()?;
         Ok(Self {
             connection,
@@ -576,10 +596,29 @@ impl MemoryStore {
         messages_json: &str,
         phase: &mut Option<CaptureSqlPhase>,
     ) -> Result<AdmissionOutcome> {
+        self.capture_turn_inner(target, capture_format, messages_json, None, None, phase)
+            .map(|(capture, _)| capture)
+    }
+    pub(super) fn capture_turn_inner(
+        &mut self,
+        target: &AdmissionTarget,
+        capture_format: &str,
+        messages_json: &str,
+        backfill: Option<super::backfill::Request<'_>>,
+        live: Option<super::progress::installed::LiveRequest<'_>>,
+        phase: &mut Option<CaptureSqlPhase>,
+    ) -> Result<(AdmissionOutcome, Option<BackfillSetupOutcome>)> {
         *phase = None;
         let result = (|| {
             self.require_managed()?;
             validate_capture(target, &self.scope, capture_format, messages_json)?;
+            if let Some(request) = &backfill {
+                request.validate()?;
+            }
+            if let Some(request) = &live {
+                request.expected.owner.validate()?;
+                request.setup.validate()?;
+            }
             let payload = encode(target)?;
             *phase = Some(CaptureSqlPhase::BeginImmediate);
             let tx = self
@@ -587,6 +626,14 @@ impl MemoryStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             *phase = Some(CaptureSqlPhase::ScopeCheck);
             check_scope(&tx, &self.scope, true)?;
+            if let Some(request) = &backfill {
+                super::backfill::check_request(&tx, &self.scope, &self.scope_key, request)?;
+            }
+            if let Some(request) = &live {
+                if owner::read_binding(&tx, &self.scope, &self.scope_key)? != *request.expected {
+                    return Err(StoreError::ReadBindingMismatch);
+                }
+            }
             *phase = Some(CaptureSqlPhase::ReadRevision);
             let actual = admission_revision(&tx, &self.scope_key)?;
             *phase = Some(CaptureSqlPhase::ReadExisting);
@@ -603,11 +650,39 @@ impl MemoryStore {
                 {
                     return Err(invalid(ValidationError::AdmissionConflict));
                 }
+                let setup = backfill
+                    .as_ref()
+                    .map(|request| {
+                        super::backfill::capture_effect(
+                            &tx,
+                            &self.scope,
+                            &self.scope_key,
+                            target,
+                            existing.recorded_revision,
+                            false,
+                            request,
+                        )
+                    })
+                    .transpose()?;
+                if let Some(request) = &live {
+                    progress::installed::bind_live(
+                        &tx,
+                        &self.scope,
+                        &self.scope_key,
+                        target,
+                        existing.recorded_revision,
+                        false,
+                        request,
+                    )?;
+                }
                 *phase = Some(CaptureSqlPhase::CommitDuplicate);
                 tx.commit()?;
-                return Ok(AdmissionOutcome::Duplicate {
-                    recorded_revision: existing.recorded_revision,
-                });
+                return Ok((
+                    AdmissionOutcome::Duplicate {
+                        recorded_revision: existing.recorded_revision,
+                    },
+                    setup,
+                ));
             }
             let next = actual
                 .checked_add(1)
@@ -615,6 +690,7 @@ impl MemoryStore {
                 .ok_or(StoreError::RevisionExhausted)?;
             *phase = Some(CaptureSqlPhase::InsertCapture);
             tx.execute("INSERT INTO admission_targets(scope,advancement_id,recorded_revision,payload,capture_format,messages_json) VALUES (?1,?2,?3,?4,?5,?6)", params![self.scope_key,target.advancement_id,next as i64,payload,capture_format,messages_json])?;
+            progress::installed::record_delivery(&tx, &self.scope_key, next, target)?;
             *phase = Some(CaptureSqlPhase::UpdateRevision);
             if tx.execute(
                 "UPDATE scopes SET revision=?1 WHERE identity=?2 AND revision=?3",
@@ -627,11 +703,39 @@ impl MemoryStore {
             if admission_revision(&tx, &self.scope_key)? != next {
                 return Err(StoreError::InvalidStoredData);
             }
+            let setup = backfill
+                .as_ref()
+                .map(|request| {
+                    super::backfill::capture_effect(
+                        &tx,
+                        &self.scope,
+                        &self.scope_key,
+                        target,
+                        next,
+                        true,
+                        request,
+                    )
+                })
+                .transpose()?;
+            if let Some(request) = &live {
+                progress::installed::bind_live(
+                    &tx,
+                    &self.scope,
+                    &self.scope_key,
+                    target,
+                    next,
+                    true,
+                    request,
+                )?;
+            }
             *phase = Some(CaptureSqlPhase::CommitCapture);
             tx.commit()?;
-            Ok(AdmissionOutcome::Recorded {
-                recorded_revision: next,
-            })
+            Ok((
+                AdmissionOutcome::Recorded {
+                    recorded_revision: next,
+                },
+                setup,
+            ))
         })();
         if !matches!(&result, Err(StoreError::Storage { .. })) {
             *phase = None;
@@ -762,7 +866,7 @@ fn existing_acquire_domain(
     if bound {
         return database_identity(c, locator).map(Some);
     }
-    let managed: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM managed_sessions) OR EXISTS(SELECT 1 FROM scopes WHERE managed_locator IS NOT NULL)", [], |r| r.get(0))?;
+    let managed: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM managed_sessions) OR EXISTS(SELECT 1 FROM scopes WHERE managed_locator IS NOT NULL) OR EXISTS(SELECT 1 FROM memory_owners) OR EXISTS(SELECT 1 FROM memory_windows) OR EXISTS(SELECT 1 FROM managed_source_owners)", [], |r| r.get(0))?;
     if managed {
         return Err(StoreError::InvalidStoredData);
     }
@@ -816,7 +920,7 @@ fn read_acquired_scope(
             .optional()?;
         let Some((lineage_id, plugin_scope_epoch)) = session else {
             let associated: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM scopes WHERE managed_locator=?1)",
+                "SELECT EXISTS(SELECT 1 FROM scopes WHERE managed_locator=?1) OR EXISTS(SELECT 1 FROM memory_owners WHERE locator=?1) OR EXISTS(SELECT 1 FROM memory_windows WHERE locator=?1) OR EXISTS(SELECT 1 FROM managed_source_owners WHERE locator=?1)",
                 [locator_key],
                 |r| r.get(0),
             )?;
@@ -842,6 +946,7 @@ fn read_acquired_scope(
         let key = scope_key(&scope)?;
         *phase = Some(AcquireSqlPhase::ScopeCheck);
         check_scope(&tx, &scope, true)?;
+        super::owner::read_session_binding(&tx, &scope)?;
         let association: Option<Option<String>> = tx
             .query_row(
                 "SELECT managed_locator FROM scopes WHERE identity=?1",
@@ -850,8 +955,21 @@ fn read_acquired_scope(
             )
             .optional()?;
         match association {
-            None => Ok(None),
-            Some(Some(value)) if value == locator_key => Ok(Some((scope, key))),
+            None => {
+                let orphan: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM managed_source_owners WHERE scope=?1)",
+                    [&key],
+                    |r| r.get(0),
+                )?;
+                if orphan {
+                    return Err(StoreError::InvalidStoredData);
+                }
+                Ok(None)
+            }
+            Some(Some(value)) if value == locator_key => {
+                super::owner::read_binding(&tx, &scope, &key)?;
+                Ok(Some((scope, key)))
+            }
             _ => Err(StoreError::InvalidStoredData),
         }
     })()?;
@@ -898,7 +1016,56 @@ pub(super) fn locator_retired(c: &Connection, key: &str) -> Result<bool> {
     }
 }
 fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
+    c.execute(
+        "DELETE FROM owner_reflector_examinations WHERE locator=?1",
+        [key],
+    )?;
+    c.execute(
+        "DELETE FROM owner_reflector_progress WHERE locator=?1",
+        [key],
+    )?;
+    c.execute(
+        "DELETE FROM accepted_owner_outputs WHERE owner_locator=?1",
+        [key],
+    )?;
+    c.execute(
+        "DELETE FROM accepted_receipts WHERE owner_locator=?1",
+        [key],
+    )?;
+    c.execute("DELETE FROM accepted_activations WHERE locator=?1", [key])?;
+    c.execute(
+        "DELETE FROM historical_owner_outputs WHERE owner_locator=?1",
+        [key],
+    )?;
+    // Import attachments precede both their boundary and historical source.
+    c.execute(
+        "DELETE FROM backfill_import_bindings WHERE locator=?1",
+        [key],
+    )?;
+    // Boundary references must go before their immutable capture/window owners.
+    c.execute("DELETE FROM backfill_boundaries WHERE locator=?1", [key])?;
+    // Common graph dependencies must go before any terminal source association.
+    let graph_key = format!("owner:{key}");
     for table in [
+        "membership_events",
+        "maintenance_examination",
+        "maintenance_batches",
+        "maintenance_attempts",
+        "record_positions",
+    ] {
+        c.execute(&format!("DELETE FROM {table} WHERE scope=?1"), [&graph_key])?;
+    }
+    c.execute("DELETE FROM edges WHERE scope=?1", [&graph_key])?;
+    c.execute("DELETE FROM records WHERE scope=?1", [&graph_key])?;
+    for table in [
+        "historical_records",
+        "historical_fragments",
+        "historical_fragment_plans",
+        "historical_dispositions",
+        "historical_progress",
+        "historical_entries",
+        "historical_import_origins",
+        "historical_imports",
         "projection_heads",
         "projection_manifests",
         "membership_events",
@@ -915,7 +1082,11 @@ fn delete_locator_content(c: &Connection, key: &str) -> Result<()> {
     ] {
         c.execute(&format!("DELETE FROM {table} WHERE scope IN (SELECT identity FROM scopes WHERE managed_locator=?1)"), [key])?;
     }
+    c.execute("DELETE FROM managed_source_owners WHERE locator=?1", [key])?;
+    c.execute("DELETE FROM record_namespaces WHERE owner_locator=?1 OR source_scope IN (SELECT identity FROM scopes WHERE managed_locator=?1)", [key])?;
     c.execute("DELETE FROM scopes WHERE managed_locator=?1", [key])?;
+    c.execute("DELETE FROM memory_windows WHERE locator=?1", [key])?;
+    c.execute("DELETE FROM memory_owners WHERE locator=?1", [key])?;
     Ok(())
 }
 

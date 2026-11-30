@@ -19,7 +19,7 @@ const raw = createRequire(import.meta.url)(addonPath) as { runtimeStoreCommand(i
 const MAX = 2097152;
 const space: VectorSpace = { formatVersion: 1, protocol: "openai-compatible", provider: "fixture", model: "model", profileVersion: "v1", dimensions: 2, endpointDigest: `om-embedding-endpoint-v1-sha256:${"a".repeat(64)}`, textRecipe: "raw-text-json-string-v1" };
 const inputDigest = `om-embedding-input-v1-sha256:${"b".repeat(64)}`;
-const error = (code: string) => ({ wireVersion: 2, status: "error", code });
+const error = (code: string) => ({ wireVersion: 3, status: "error", code });
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") throw Error("expected success"); return r.result; }
 function nonnull<T>(v: T | null): T { assert.notEqual(v, null); return v!; }
 function capture(databasePath: string, scope: RuntimeScope, advancementId: string) {
@@ -128,7 +128,7 @@ test("raw native vector wire is strict and checks every candidate scope before d
       { operation: "put_vectors", space, items: [{ header, inputDigest, values: [1, 0] }] },
       { operation: "rank_vectors", space, candidateHeaders: [header], queryValues: [1, 0], upperRevision: page.upperRevision, limit: 1, maxBytes: MAX },
     ];
-    const call = async (command: unknown, databasePath = f.databasePath) => JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 2, databasePath, command: { scope: f.scope, ...command as object } })));
+    const call = async (command: unknown, databasePath = f.databasePath) => JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 3, databasePath, command: { scope: f.scope, ...command as object } })));
     for (const original of commands) {
       for (const key of Object.keys(f.scope)) {
         const c:any = structuredClone(original);

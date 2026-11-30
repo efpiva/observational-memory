@@ -132,7 +132,13 @@ fn projection_state_is_one_current_metadata_view_without_payload_hydration() {
     let (d, mut s) = fixture();
     let fresh = s.read_projection_state().unwrap();
     assert_eq!(fresh.scope, *s.scope());
-    assert_eq!(fresh.checkpoint, ProcessingCheckpoint { start: 0, current: 0 });
+    assert_eq!(
+        fresh.checkpoint,
+        ProcessingCheckpoint {
+            start: 0,
+            current: 0
+        }
+    );
     assert_eq!(fresh.snapshot.cut, 0);
     assert!(fresh.snapshot.active.is_empty());
     assert_eq!(fresh.observer.revision, 0);
@@ -143,15 +149,32 @@ fn projection_state_is_one_current_metadata_view_without_payload_hydration() {
     assert_eq!(captured.observer, fresh.observer);
     assert_eq!(captured.checkpoint, fresh.checkpoint);
     let input = observer(&s, 0);
-    s.commit_observer("A", &input, &[observation("one", &input, &[0])]).unwrap();
-    s.commit_reflector("clean-empty", &reflector(&s, 0, 64), &[]).unwrap();
+    s.commit_observer("A", &input, &[observation("one", &input, &[0])])
+        .unwrap();
+    s.commit_reflector("clean-empty", &reflector(&s, 0, 64), &[])
+        .unwrap();
     let committed = s.read_projection_state().unwrap();
     assert_eq!(committed.snapshot.cut, 3);
     assert_eq!(committed.checkpoint.current, 1);
-    assert_eq!(committed.observer, s.read_stage_progress(0, Stage::Observer).unwrap());
-    assert_eq!(committed.reflector, s.read_stage_progress(0, Stage::Reflector).unwrap());
-    assert!(committed.reflector.last_result.as_ref().unwrap().record_ids.is_empty());
-    assert_eq!(committed.snapshot, s.read_active_memory_snapshot(0).unwrap());
+    assert_eq!(
+        committed.observer,
+        s.read_stage_progress(0, Stage::Observer).unwrap()
+    );
+    assert_eq!(
+        committed.reflector,
+        s.read_stage_progress(0, Stage::Reflector).unwrap()
+    );
+    assert!(committed
+        .reflector
+        .last_result
+        .as_ref()
+        .unwrap()
+        .record_ids
+        .is_empty());
+    assert_eq!(
+        committed.snapshot,
+        s.read_active_memory_snapshot(0).unwrap()
+    );
     capture(&mut s, "B");
     let later = s.read_projection_state().unwrap();
     assert_eq!(later.snapshot.cut, 4);
@@ -162,19 +185,39 @@ fn projection_state_is_one_current_metadata_view_without_payload_hydration() {
     db(&d).execute_batch("UPDATE records SET payload='not json'; UPDATE admission_targets SET messages_json='not json',payload='not json'; UPDATE sources SET binding='not json'").unwrap();
     let bytes = std::fs::read(d.path().join("memory.sqlite")).unwrap();
     assert_eq!(s.read_projection_state().unwrap(), later);
-    assert_eq!(std::fs::read(d.path().join("memory.sqlite")).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read(d.path().join("memory.sqlite")).unwrap(),
+        bytes
+    );
     assert!(s.read_window_memory(0, 64, 65536, 2097152).is_err());
     MemoryStore::reset_locator(&d.path().join("memory.sqlite"), &locator()).unwrap();
     let reset = s.read_projection_state().unwrap();
-    assert_eq!(reset.checkpoint, ProcessingCheckpoint { start: 4, current: 4 });
+    assert_eq!(
+        reset.checkpoint,
+        ProcessingCheckpoint {
+            start: 4,
+            current: 4
+        }
+    );
     assert!(reset.snapshot.active.is_empty());
     assert_eq!(reset.snapshot.cut, 4);
     assert_eq!(reset.observer.revision, 0);
     assert_eq!(reset.reflector.revision, 0);
-    assert_eq!(s.read_stage_progress(0, Stage::Observer).unwrap(), committed.observer);
-    assert_eq!(s.read_stage_progress(0, Stage::Reflector).unwrap(), committed.reflector);
-    assert_eq!(s.read_active_memory_snapshot(0).unwrap().active, committed.snapshot.active);
-    let ro = MemoryStore::open_managed_read_only(&d.path().join("memory.sqlite"), s.scope().clone()).unwrap();
+    assert_eq!(
+        s.read_stage_progress(0, Stage::Observer).unwrap(),
+        committed.observer
+    );
+    assert_eq!(
+        s.read_stage_progress(0, Stage::Reflector).unwrap(),
+        committed.reflector
+    );
+    assert_eq!(
+        s.read_active_memory_snapshot(0).unwrap().active,
+        committed.snapshot.active
+    );
+    let ro =
+        MemoryStore::open_managed_read_only(&d.path().join("memory.sqlite"), s.scope().clone())
+            .unwrap();
     assert_eq!(ro.read_projection_state().unwrap(), reset);
     s.retire().unwrap();
     assert_eq!(ro.read_projection_state(), Err(StoreError::RetiredScope));
@@ -194,7 +237,8 @@ fn projection_state_refuses_incomplete_or_corrupt_metadata_and_unmanaged_scope()
         let (d, mut s) = fixture();
         capture(&mut s, "A");
         let input = observer(&s, 0);
-        s.commit_observer("A", &input, &[observation("one", &input, &[0])]).unwrap();
+        s.commit_observer("A", &input, &[observation("one", &input, &[0])])
+            .unwrap();
         db(&d).execute_batch(mutation).unwrap();
         assert!(s.read_projection_state().is_err(), "{mutation}");
     }
@@ -208,7 +252,9 @@ fn projection_state_refuses_incomplete_or_corrupt_metadata_and_unmanaged_scope()
             "lineage" => scope.lineage_id = "foreign".into(),
             _ => scope.native_generation = Some("foreign".into()),
         }
-        assert!(MemoryStore::open_managed_read_only(&d.path().join("memory.sqlite"), scope).is_err());
+        assert!(
+            MemoryStore::open_managed_read_only(&d.path().join("memory.sqlite"), scope).is_err()
+        );
     }
 }
 
@@ -228,66 +274,159 @@ fn window_memory_is_complete_creation_ordered_and_keeps_old_windows_after_reset(
     z.metadata.event_time = EvidenceTime::UnixMillis(i64::MIN);
     z.metadata.explanation = Some("retain explanation".into());
     let a_record = observation("a", &a, &[1]);
-    s.commit_observer("A", &a, &[z.clone(), a_record.clone()]).unwrap();
+    s.commit_observer("A", &a, &[z.clone(), a_record.clone()])
+        .unwrap();
     let reflected = reflection("reflection", &["z"]);
-    s.commit_reflector("R", &reflector(&s, 0, 64), &[reflected.clone()]).unwrap();
+    s.commit_reflector("R", &reflector(&s, 0, 64), &[reflected.clone()])
+        .unwrap();
     let read = s.read_window_memory(0, 64, 65536, 2097152).unwrap();
-    assert_eq!(read.records.iter().map(|r| r.record.clone()).collect::<Vec<_>>(), vec![z.clone(), a_record, reflected]);
-    assert_eq!(read.records[0].coordinate, CreationCoordinate { revision: 3, ordinal: 0 });
-    assert_eq!(read.records[1].coordinate, CreationCoordinate { revision: 3, ordinal: 1 });
-    assert_eq!(read.records[2].coordinate, CreationCoordinate { revision: 4, ordinal: 0 });
-    assert_eq!(read.records[0].bounds, s.get_record_position("z").unwrap().unwrap().1);
+    assert_eq!(
+        read.records
+            .iter()
+            .map(|r| r.record.clone())
+            .collect::<Vec<_>>(),
+        vec![z.clone(), a_record, reflected]
+    );
+    assert_eq!(
+        read.records[0].coordinate,
+        CreationCoordinate {
+            revision: 3,
+            ordinal: 0
+        }
+    );
+    assert_eq!(
+        read.records[1].coordinate,
+        CreationCoordinate {
+            revision: 3,
+            ordinal: 1
+        }
+    );
+    assert_eq!(
+        read.records[2].coordinate,
+        CreationCoordinate {
+            revision: 4,
+            ordinal: 0
+        }
+    );
+    assert_eq!(
+        read.records[0].bounds,
+        s.get_record_position("z").unwrap().unwrap().1
+    );
     let domain = b"om-window-memory-content-v1";
     let payload = serde_json::to_vec(&z).unwrap();
     let mut digest = Sha256::new();
     for value in [domain.as_slice(), payload.as_slice()] {
-        digest.update((value.len() as u64).to_be_bytes()); digest.update(value);
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value);
     }
-    assert_eq!(read.records[0].content_digest, format!("{:x}", digest.finalize()));
+    assert_eq!(
+        read.records[0].content_digest,
+        format!("{:x}", digest.finalize())
+    );
     MemoryStore::reset_locator(&d.path().join("memory.sqlite"), &locator()).unwrap();
     assert_eq!(s.read_checkpoint().unwrap().start, 1);
-    assert!(s.read_window_memory(1, 64, 65536, 2097152).unwrap().records.is_empty());
+    assert!(s
+        .read_window_memory(1, 64, 65536, 2097152)
+        .unwrap()
+        .records
+        .is_empty());
     capture(&mut s, "B");
     let b = observer(&s, 1);
-    s.commit_observer("B", &b, &[observation("new", &b, &[0])]).unwrap();
-    assert_eq!(read.records.len(), 3, "later arrivals do not alter the returned snapshot");
-    assert_eq!(s.read_window_memory(0, 64, 65536, 2097152).unwrap().records, read.records);
-    assert_eq!(s.read_window_memory(1, 64, 65536, 2097152).unwrap().records[0].record.id, "new");
-    let ro = MemoryStore::open_managed_read_only(&d.path().join("memory.sqlite"), s.scope().clone()).unwrap();
-    assert_eq!(ro.read_window_memory(0, 64, 65536, 2097152).unwrap().records, read.records);
+    s.commit_observer("B", &b, &[observation("new", &b, &[0])])
+        .unwrap();
+    assert_eq!(
+        read.records.len(),
+        3,
+        "later arrivals do not alter the returned snapshot"
+    );
+    assert_eq!(
+        s.read_window_memory(0, 64, 65536, 2097152).unwrap().records,
+        read.records
+    );
+    assert_eq!(
+        s.read_window_memory(1, 64, 65536, 2097152).unwrap().records[0]
+            .record
+            .id,
+        "new"
+    );
+    let ro =
+        MemoryStore::open_managed_read_only(&d.path().join("memory.sqlite"), s.scope().clone())
+            .unwrap();
+    assert_eq!(
+        ro.read_window_memory(0, 64, 65536, 2097152)
+            .unwrap()
+            .records,
+        read.records
+    );
     s.retire().unwrap();
-    assert_eq!(ro.read_window_memory(0, 64, 65536, 2097152), Err(StoreError::RetiredScope));
+    assert_eq!(
+        ro.read_window_memory(0, 64, 65536, 2097152),
+        Err(StoreError::RetiredScope)
+    );
 }
 
 #[test]
 fn window_memory_count_text_and_complete_encoding_overflow_refuse_without_progress() {
     let (_d, mut s) = fixture();
-    capture(&mut s, "A"); let a = observer(&s, 0);
-    s.commit_observer("A", &a, &[observation("one", &a, &[0]), observation("two", &a, &[1])]).unwrap();
+    capture(&mut s, "A");
+    let a = observer(&s, 0);
+    s.commit_observer(
+        "A",
+        &a,
+        &[observation("one", &a, &[0]), observation("two", &a, &[1])],
+    )
+    .unwrap();
     let before = s.read_checkpoint().unwrap();
     let result = s.read_window_memory(0, 2, 65536, 2097152).unwrap();
     let bytes = serde_json::to_vec(&result).unwrap().len();
     let text = result.records.iter().map(|r| r.record.text.len()).sum();
     assert_eq!(s.read_window_memory(0, 2, text, bytes).unwrap(), result);
-    for limits in [(1,65536,2097152),(2,text-1,2097152),(2,65536,bytes-1)] {
-        assert_eq!(s.read_window_memory(0, limits.0, limits.1, limits.2), Err(StoreError::Validation(ValidationError::RequestTooLarge)));
+    for limits in [
+        (1, 65536, 2097152),
+        (2, text - 1, 2097152),
+        (2, 65536, bytes - 1),
+    ] {
+        assert_eq!(
+            s.read_window_memory(0, limits.0, limits.1, limits.2),
+            Err(StoreError::Validation(ValidationError::RequestTooLarge))
+        );
     }
-    for limits in [(0,65536,2097152),(65,65536,2097152),(64,0,2097152),(64,65537,2097152),(64,65536,0),(64,65536,2097153)] {
-        assert!(s.read_window_memory(0, limits.0, limits.1, limits.2).is_err());
+    for limits in [
+        (0, 65536, 2097152),
+        (65, 65536, 2097152),
+        (64, 0, 2097152),
+        (64, 65537, 2097152),
+        (64, 65536, 0),
+        (64, 65536, 2097153),
+    ] {
+        assert!(s
+            .read_window_memory(0, limits.0, limits.1, limits.2)
+            .is_err());
     }
     assert_eq!(s.read_checkpoint().unwrap(), before);
-    capture(&mut s, "B"); let b = observer(&s, 0);
-    let records = (0..63).map(|i| observation(&format!("extra-{i}"), &b, &[0])).collect::<Vec<_>>();
+    capture(&mut s, "B");
+    let b = observer(&s, 0);
+    let records = (0..63)
+        .map(|i| observation(&format!("extra-{i}"), &b, &[0]))
+        .collect::<Vec<_>>();
     s.commit_observer("B", &b, &records).unwrap();
-    assert_eq!(s.read_window_memory(0,64,65536,2097152), Err(StoreError::Validation(ValidationError::RequestTooLarge)));
+    assert_eq!(
+        s.read_window_memory(0, 64, 65536, 2097152),
+        Err(StoreError::Validation(ValidationError::RequestTooLarge))
+    );
     // Aggregate text across different stage commits is also a whole-window bound.
     let (_d, mut s) = fixture();
     for i in 0..2 {
-        capture(&mut s, &format!("C{i}")); let a=observer(&s,0);
-        let mut r=observation(&format!("large-{i}"),&a,&[0]);r.text="x".repeat(40000);
-        s.commit_observer(&format!("C{i}"),&a,&[r]).unwrap();
+        capture(&mut s, &format!("C{i}"));
+        let a = observer(&s, 0);
+        let mut r = observation(&format!("large-{i}"), &a, &[0]);
+        r.text = "x".repeat(40000);
+        s.commit_observer(&format!("C{i}"), &a, &[r]).unwrap();
     }
-    assert_eq!(s.read_window_memory(0,64,65536,2097152), Err(StoreError::Validation(ValidationError::RequestTooLarge)));
+    assert_eq!(
+        s.read_window_memory(0, 64, 65536, 2097152),
+        Err(StoreError::Validation(ValidationError::RequestTooLarge))
+    );
 }
 
 #[test]
@@ -303,10 +442,16 @@ fn window_memory_refuses_corrupt_records_coordinates_positions_and_windows() {
         "UPDATE record_positions SET bounds='{}'",
         "UPDATE record_positions SET bounds=json_set(bounds,'$.start.segment',0)",
     ] {
-        let (d, mut s)=fixture();capture(&mut s,"A");let a=observer(&s,0);
-        s.commit_observer("A",&a,&[observation("one",&a,&[0])]).unwrap();
+        let (d, mut s) = fixture();
+        capture(&mut s, "A");
+        let a = observer(&s, 0);
+        s.commit_observer("A", &a, &[observation("one", &a, &[0])])
+            .unwrap();
         db(&d).execute_batch(mutation).unwrap();
-        assert!(s.read_window_memory(0,64,65536,2097152).is_err(),"{mutation}");
+        assert!(
+            s.read_window_memory(0, 64, 65536, 2097152).is_err(),
+            "{mutation}"
+        );
     }
 }
 
@@ -767,7 +912,7 @@ fn missing_corrupt_and_unsupported_progress_refuses_and_never_reinitializes_on_r
         assert_eq!(s.scope(),&scope);assert!(s.prepare_observer(0,MAX_STAGE_INPUT_BYTES).is_err());
         assert!(MemoryStore::reset_locator(&d.path().join("memory.sqlite"),&locator()).is_err());
     }
-    for version in 1..=8 {
+    for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();
         drop(s);
         db(&d).pragma_update(None, "user_version", version).unwrap();

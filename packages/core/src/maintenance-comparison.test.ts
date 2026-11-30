@@ -117,7 +117,7 @@ test("actual raw comparison wire refuses invalid scopes, duplicate fields, numer
   for (const field of ["fullyRead", "additions", "changes"] as const) {
     const p = structuredClone(c.proposal) as any;
     p[field] = field === "fullyRead" ? Array(129).fill(p.fullyRead[0]) : field === "additions" ? Array(65).fill(p.additions[0]) : Array.from({ length: 65 }, () => ({ recordId: "o1", action: { action: "restore", rationale: "reason" } }));
-    assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 2, databasePath: "/nonexistent/never-open.sqlite", command: { operation: "publish_maintenance", scope: c.snapshot.scope, proposal: p } }))), { wireVersion: 2, status: "error", code: "INVALID_REQUEST" });
+    assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 2, databasePath: "/nonexistent/never-open.sqlite", command: { operation: "publish_maintenance", scope: c.snapshot.scope, proposal: p } }))), { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
   }
 });
 
@@ -159,7 +159,7 @@ test("typed loader preserves the captured native receiver for comparison", async
   const dir = mkdtempSync(join(tmpdir(), "om-compare-receiver-"));
   try {
     const path = join(dir, "receiver.cjs");
-    writeFileSync(path, `const addon = module.exports = { prepareMemoryView(json) { if (this !== addon || JSON.parse(json).operation !== 'compare_maintenance') throw Error('receiver'); return '${JSON.stringify(error("CANNOT_FIT"))}'; }, runtimeStoreCommand(){}, prepareStageCandidate(){}, prepareSourceFields(){}, inspectJson(){}, readAdmission(){}, createRecorder(){}, createWorkCoordinator(){}, getBindingInfo: () => (${JSON.stringify(binding.getBindingInfo())}) };`);
+    writeFileSync(path, `const addon = module.exports = { prepareInstalledMaintenanceCandidate(){},prepareInstalledReflectorCandidate(){}, historicalFragmentCommand(){}, prepareMemoryView(json) { if (this !== addon || JSON.parse(json).operation !== 'compare_maintenance') throw Error('receiver'); return '${JSON.stringify(error("CANNOT_FIT"))}'; }, runtimeStoreCommand(){}, prepareStageCandidate(){}, prepareSourceFields(){}, inspectJson(){}, readAdmission(){}, createRecorder(){}, createWorkCoordinator(){}, getBindingInfo: () => (${JSON.stringify(binding.getBindingInfo())}) };`);
     assert.deepEqual(await loadNativeBinding(path).compareMaintenance(request(empty())), error("CANNOT_FIT"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -185,7 +185,7 @@ test("real managed consolidation/removal then reset/restoration match fresh rend
     const { supportBodies: unexaminedBodies, ...base } = unexamined;
     const unexaminedProposal: MaintenanceProposal = { ...base, changes: [{ recordId: "o1", action: { action: "remove", reason: "low_value", rationale: "pressure is not authority", replacements: [] } }] };
     assert.equal(compared(await binding.compareMaintenance({ ...initial, proposal: unexaminedProposal, supportBodies: unexaminedBodies, targetTokens: "1" })).noWorse, true);
-    assert.deepEqual(await store.publishMaintenance({ ...scoped, proposal: unexaminedProposal }), { wireVersion: 2, status: "error", code: "UNEXAMINED_OBSERVATION" });
+    assert.deepEqual(await store.publishMaintenance({ ...scoped, proposal: unexaminedProposal }), { wireVersion: 3, status: "error", code: "UNEXAMINED_OBSERVATION" });
     const ri = ok(await store.prepareReflector({ ...scoped, processingStart: "0", limit: 64, maxBytes: 2097152 })); assert.ok(ri);
     ok(await store.commitReflector({ ...scoped, batchId: "reflected", input: ri, records: ["r1", "r2"].map(id => ({ ...record(id, "reflection"), derivation: { kind: "reflection" as const, observationIds: ["o1", "o2"] } })) }));
     for (const kind of ["observation", "reflection"] as const) {

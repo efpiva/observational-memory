@@ -18,7 +18,7 @@ const fixturePath = fileURLToPath(new URL("../../../target/debug/examples/native
 const binding = loadNativeBinding(addonPath);
 const raw = createRequire(import.meta.url)(addonPath) as { runtimeStoreCommand(input: unknown, diagnostic?: unknown): Promise<string> };
 function ok<T>(r: RuntimeResult<T>) { assert.equal(r.status, "ok"); if (r.status !== "ok") throw new Error("expected persistence success"); return r; }
-function error(code: string) { return { wireVersion: 2, status: "error", code }; }
+function error(code: string) { return { wireVersion: 3, status: "error", code }; }
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "om-runtime-store-")); const databasePath = join(dir,"memory.sqlite");
   const acquire: AcquireRequest = { databasePath, locator: { hostNamespace: "host", agentId: "agent", nativeStoreId: "native", sessionKey: "key", sessionId: "session" }, nativeGeneration: null };
@@ -43,8 +43,8 @@ test("actual addon acquire diagnostics allow existing scope under a reserved wri
     closed = new Promise((resolve, reject) => { child!.once("close", (code, signal) => code === 0 && signal === null ? resolve(code) : reject(Error("obstruction fixture failed"))); child!.once("error", reject); });
     lines = createInterface({ input: child.stdout! });
     await Promise.race([new Promise<void>((resolve, reject) => { lines!.on("line", line => { if (line === "LOCKED") resolve(); }); child!.once("error", reject); }), closed.then(() => { throw Error("fixture closed before ready"); })]);
-    const wire = JSON.stringify({ wireVersion: 2, databasePath: f.databasePath, command: { operation: "acquire", locator: f.acquire.locator, nativeGeneration: null } });
-    assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(wire)), { wireVersion: 2, status: "ok", operation: "acquire", scope, result: null });
+    const wire = JSON.stringify({ wireVersion: 3, databasePath: f.databasePath, command: { operation: "acquire", locator: f.acquire.locator, nativeGeneration: null } });
+    assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(wire)), { wireVersion: 3, status: "ok", operation: "acquire", scope, result: null });
     assert.deepEqual(ok(await store.acquire(f.acquire)).scope, scope);
     assert.deepEqual(events, [], "existing acquisition emits no refusal diagnostics");
     const creating = { ...f.acquire, nativeGeneration: "new" };
@@ -69,12 +69,12 @@ test("actual addon acquire diagnostics allow existing scope under a reserved wri
   }
 });
 
-test("actual addon checkpoint diagnostics preserve wire2 under reserved/exclusive writers and release callback references", async () => {
+test("actual addon checkpoint diagnostics preserve wire3 under reserved/exclusive writers and release callback references", async () => {
   const f = fixture();
   try {
     const events: unknown[] = [], store = loadNativeBinding(addonPath, event => events.push(event)).runtimeStore;
     const scope = ok(await store.acquire(f.acquire)).scope, scoped = { databasePath: f.databasePath, scope };
-    const wire = JSON.stringify({ wireVersion: 2, databasePath: f.databasePath, command: { operation: "read_checkpoint", scope } });
+    const wire = JSON.stringify({ wireVersion: 3, databasePath: f.databasePath, command: { operation: "read_checkpoint", scope } });
     const success = await raw.runtimeStoreCommand(wire);
     assert.equal(await raw.runtimeStoreCommand(wire, (event: unknown) => events.push(event)), success);
     assert.deepEqual(events, []);
@@ -93,7 +93,7 @@ test("actual addon checkpoint diagnostics preserve wire2 under reserved/exclusiv
           assert.equal(baseline, success); assert.deepEqual(direct, []); assert.deepEqual(events, []);
         } else {
           assert.deepEqual(projection, error("STORAGE_FAILURE"));
-          assert.equal(baseline, '{"wireVersion":2,"status":"error","code":"STORAGE_FAILURE"}');
+          assert.equal(baseline, '{"wireVersion":3,"status":"error","code":"STORAGE_FAILURE"}');
           assert.equal(direct.length, 1); assert.ok(Buffer.byteLength(direct[0]) <= 512);
           const native = JSON.parse(direct[0]);
           assert.deepEqual(native, { version: 1, layer: "native", operation: "read_checkpoint", site: "reader_acquisition", sqliteCode: 5 });
@@ -116,7 +116,7 @@ test("actual addon checkpoint diagnostics preserve wire2 under reserved/exclusiv
               return weak;
             }
             const failed = ${JSON.stringify(wire)};
-            const invalid = JSON.stringify({wireVersion: 2});
+            const invalid = JSON.stringify({wireVersion: 3});
             const refs = [await invoke(failed, true), await invoke(failed, false), await invoke(invalid, false)];
             for (let attempt = 0; attempt < 40; attempt++) {
               await new Promise(resolve => setImmediate(resolve)); global.gc();
@@ -185,7 +185,7 @@ test("actual addon reset retains all archive tables, identity and revision; reop
   const f = fixture();
   try {
     const store = binding.runtimeStore, request = { databasePath: f.databasePath, locator: f.acquire.locator };
-    assert.deepEqual(await store.resetLocator(request), { wireVersion: 2, status: "ok", locator: request.locator, outcome: "not_found" });
+    assert.deepEqual(await store.resetLocator(request), { wireVersion: 3, status: "ok", locator: request.locator, outcome: "not_found" });
     assert.throws(() => readFileSync(f.databasePath), { code: "ENOENT" });
     const scope = ok(await store.acquire(f.acquire)).scope, scoped = { databasePath: f.databasePath, scope };
     const c = capture(f.databasePath, scope); ok(await store.capture(c));
@@ -203,7 +203,7 @@ test("actual addon reset retains all archive tables, identity and revision; reop
     const absent = { ...request, locator: { ...request.locator, sessionId: "absent" } };
     assert.equal((await store.resetLocator(absent)).status, "ok"); assert.deepEqual(snapshot(), before);
     assert.deepEqual(await store.resetLocator({ ...request, locator: { ...request.locator, agentId: "foreign" } }), error("UNRELATED_DATABASE"));
-    assert.deepEqual(await store.resetLocator(request), { wireVersion: 2, status: "ok", locator: request.locator, outcome: "reset" });
+    assert.deepEqual(await store.resetLocator(request), { wireVersion: 3, status: "ok", locator: request.locator, outcome: "reset" });
     assert.deepEqual(snapshot(), before); assert.equal(db.prepare("SELECT revision FROM scopes").get()!.revision, revision);
     assert.deepEqual(ok(await loadNativeBinding(addonPath).runtimeStore.acquire(f.acquire)).scope, scope);
     assert.deepEqual(ok(await loadNativeBinding(addonPath).runtimeStore.readCheckpoint(scoped)).result, { start: "1", current: "1" });
@@ -223,13 +223,13 @@ test("reset and checkpoint wire validation rejects mismatched identity, outcomes
   try {
     const scope = ok(await binding.runtimeStore.acquire(f.acquire)).scope;
     const request = { databasePath: f.databasePath, locator: f.acquire.locator };
-    const valid = { wireVersion: 2, status: "ok", operation: "reset_locator", locator: request.locator, outcome: "reset" };
+    const valid = { wireVersion: 3, status: "ok", operation: "reset_locator", locator: request.locator, outcome: "reset" };
     for (const change of [(r:any) => { r.locator.sessionId = "other"; }, (r:any) => { r.outcome = "retired"; }, (r:any) => { r.operation = "retire_locator"; }, (r:any) => { r.result = null; }]) {
       const reply = structuredClone(valid); change(reply);
       assert.deepEqual(await createRuntimeStore(() => JSON.stringify(reply)).resetLocator(request), error("INVALID_REPLY"));
     }
     for (const pair of [{ start: "01", current: "1" }, { start: "2", current: "1" }, { start: 0, current: 0 }, { start: "0", current: "9223372036854775808" }]) {
-      assert.deepEqual(await createRuntimeStore(() => JSON.stringify({ wireVersion: 2, status: "ok", operation: "read_checkpoint", scope, result: pair })).readCheckpoint({ databasePath: f.databasePath, scope }), error("INVALID_REPLY"));
+      assert.deepEqual(await createRuntimeStore(() => JSON.stringify({ wireVersion: 3, status: "ok", operation: "read_checkpoint", scope, result: pair })).readCheckpoint({ databasePath: f.databasePath, scope }), error("INVALID_REPLY"));
     }
     const db = new DatabaseSync(f.databasePath); db.exec("PRAGMA user_version=6"); db.close();
     const bytes = readFileSync(f.databasePath);
@@ -305,8 +305,8 @@ test("exact locator retirement before acquire persists a tombstone without activ
     const saved=structuredClone(request);
     const pending=binding.runtimeStore.retireLocator(request);
     request.databasePath=join(f.dir,"wrong.sqlite"); request.locator.sessionId="mutated";
-    assert.deepEqual(await pending,{wireVersion:2,status:"ok",locator:saved.locator,outcome:"retired"});
-    assert.deepEqual(await loadNativeBinding(addonPath).runtimeStore.retireLocator(saved),{wireVersion:2,status:"ok",locator:saved.locator,outcome:"already_retired"});
+    assert.deepEqual(await pending,{wireVersion:3,status:"ok",locator:saved.locator,outcome:"retired"});
+    assert.deepEqual(await loadNativeBinding(addonPath).runtimeStore.retireLocator(saved),{wireVersion:3,status:"ok",locator:saved.locator,outcome:"already_retired"});
     assert.deepEqual(await binding.runtimeStore.acquire(f.acquire),error("RETIRED_SCOPE"));
     const db=new DatabaseSync(f.databasePath);
     assert.deepEqual({...db.prepare("SELECT lineage_id,epoch,retired FROM managed_sessions").get()},{lineage_id:null,epoch:null,retired:1});
@@ -332,7 +332,7 @@ test("locator retirement shares atomic multi-generation deletion and preserves o
     for(const s of [scope,g]) assert.ok(ok(await binding.runtimeStore.read({databasePath:f.databasePath,scope:s,advancementId:"A"})).result.target);
     const reset=new DatabaseSync(f.databasePath);reset.exec("DROP TRIGGER refuse_retire");reset.close();
     for(const field of ["hostNamespace","agentId"] as const) assert.deepEqual(await binding.runtimeStore.retireLocator({...request,locator:{...request.locator,[field]:"foreign"}}),error("UNRELATED_DATABASE"));
-    assert.deepEqual(await binding.runtimeStore.retireLocator(request),{wireVersion:2,status:"ok",locator:request.locator,outcome:"retired"});
+    assert.deepEqual(await binding.runtimeStore.retireLocator(request),{wireVersion:3,status:"ok",locator:request.locator,outcome:"retired"});
     for(const s of [scope,g]) assert.deepEqual(await binding.runtimeStore.capture(capture(f.databasePath,s)),error("RETIRED_SCOPE"));
     assert.deepEqual(await binding.runtimeStore.acquire(f.acquire),error("RETIRED_SCOPE"));
     assert.ok(ok(await binding.runtimeStore.read({databasePath:f.databasePath,scope:survivor,advancementId:"A"})).result.target);
@@ -343,16 +343,16 @@ test("locator request and replies are strict, owned and operation-bound without 
   const f=fixture();
   try {
     const request={databasePath:f.databasePath,locator:f.acquire.locator};
-    const wire={wireVersion:2,databasePath:f.databasePath,command:{operation:"retire_locator",locator:request.locator}};
+    const wire={wireVersion:3,databasePath:f.databasePath,command:{operation:"retire_locator",locator:request.locator}};
     const valid=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(wire)));
-    assert.deepEqual(valid,{wireVersion:2,status:"ok",operation:"retire_locator",locator:request.locator,outcome:"retired"});
+    assert.deepEqual(valid,{wireVersion:3,status:"ok",operation:"retire_locator",locator:request.locator,outcome:"retired"});
     const mutations=[(r:any)=>{r.wireVersion=1;},(r:any)=>{r.operation="retire";},(r:any)=>{r.outcome="unknown";},(r:any)=>{delete r.outcome;},(r:any)=>{r.scope={};},(r:any)=>{r.result=null;},(r:any)=>{r.locator.extra=true;},(r:any)=>{delete r.locator.sessionId;}];
     for(const key of Object.keys(request.locator)) mutations.push((r:any)=>{r.locator[key]="foreign";});
     for(const mutate of mutations){const r: unknown=structuredClone(valid);mutate(r);assert.deepEqual(await createRuntimeStore(async()=>JSON.stringify(r)).retireLocator(request),error("INVALID_REPLY"));}
-    for(const reply of ["{","\ud800",JSON.stringify({wireVersion:2,status:"error",code:"protected SQL"}),JSON.stringify({wireVersion:2,status:"error",code:"INVALID_REPLY"})]) assert.deepEqual(await createRuntimeStore(()=>reply).retireLocator(request),error("INVALID_REPLY"));
+    for(const reply of ["{","\ud800",JSON.stringify({wireVersion:3,status:"error",code:"protected SQL"}),JSON.stringify({wireVersion:3,status:"error",code:"INVALID_REPLY"})]) assert.deepEqual(await createRuntimeStore(()=>reply).retireLocator(request),error("INVALID_REPLY"));
     assert.deepEqual(await createRuntimeStore(()=>{throw new Error("protected SQL");}).retireLocator(request),error("NATIVE_FAILURE"));
     for(const command of [{...wire.command,nativeGeneration:null},{operation:"retire_locator"},{...wire.command,locator:{...request.locator,extra:true}},{...wire.command,locator:{...request.locator,sessionId:"\ud800"}}]) assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({...wire,command}))),error("INVALID_REQUEST"));
-    for(const version of [1,2,3,4,5,6,7,8,9,10]) {
+    for(let version=1;version<binding.getBindingInfo().storeSchemaVersion;version++) {
       const db=new DatabaseSync(f.databasePath);db.exec(`PRAGMA user_version=${version}`);db.close();const bytes=readFileSync(f.databasePath);
       assert.deepEqual(await binding.runtimeStore.retireLocator(request),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(readFileSync(f.databasePath),bytes);
     }
@@ -380,31 +380,32 @@ test("raw native wire is strict, bounded, explicitly nullable and lossless",asyn
   const f=fixture();
   try {
     const command={operation:"acquire",locator:f.acquire.locator,nativeGeneration:null};
-    const r={wireVersion:2,databasePath:f.databasePath,command};
+    const r={wireVersion:3,databasePath:f.databasePath,command};
     for(const input of [{...r,extra:1},{...r,wireVersion:1},{...r,command:{...command,extra:1}},{...r,command:{operation:"acquire",locator:f.acquire.locator}},{...r,command:{...command,nativeGeneration:1}},{...r,databasePath:"relative"}]) {
       const reply=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(input))); assert.deepEqual(reply,error(input.wireVersion===1?"INCOMPATIBLE_WIRE":"INVALID_REQUEST"));
     }
-    assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand('{"wireVersion":2,"wireVersion":2}')),error("INVALID_REQUEST"));
+    assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand('{"wireVersion":3,"wireVersion":3}')),error("INVALID_REQUEST"));
     assert.throws(()=>raw.runtimeStoreCommand({}),/^Error: INVALID_REQUEST$/);
     assert.throws(()=>raw.runtimeStoreCommand("x".repeat(12*1024*1024+1)),/^Error: TOO_LARGE$/);
     assert.throws(()=>raw.runtimeStoreCommand("\ud800"),/^Error: INVALID_REQUEST$/);
     const scope=ok(await binding.runtimeStore.acquire(f.acquire)).scope; const c=capture(f.databasePath,scope);
     for (const bad of ["01",1,"18446744073709551616"]) {
       const target=structuredClone(c.target) as any; target.terminal.sequence=bad;
-      assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath:f.databasePath,command:{operation:"capture",scope,target,captureFormat:c.captureFormat,messagesJson:c.messagesJson}}))),error("INVALID_REQUEST"));
+      assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath:f.databasePath,command:{operation:"capture",scope,target,captureFormat:c.captureFormat,messagesJson:c.messagesJson}}))),error("INVALID_REQUEST"));
     }
   } finally { f.clean(); }
 });
 
-test("schema1-11 refusals preserve files, metadata-only collisions cannot become runnable, corrupt reads fail",async()=>{
+test("all older schema refusals preserve files, metadata-only collisions cannot become runnable, corrupt reads fail",async()=>{
+  const schemaVersion=binding.getBindingInfo().storeSchemaVersion;
   const f=fixture();
   try {
     const scope=ok(await binding.runtimeStore.acquire(f.acquire)).scope;
-    for(let version=1;version<=11;version++) {
+    for(let version=1;version<schemaVersion;version++) {
       const db=new DatabaseSync(f.databasePath); db.exec(`PRAGMA user_version=${version}`);db.close(); const bytes=readFileSync(f.databasePath);
       assert.deepEqual(await binding.runtimeStore.acquire(f.acquire),error("UNSUPPORTED_SCHEMA"));assert.deepEqual(bytes,readFileSync(f.databasePath));
     }
-    const db=new DatabaseSync(f.databasePath);db.exec("PRAGMA user_version=12");db.close();
+    const db=new DatabaseSync(f.databasePath);db.exec(`PRAGMA user_version=${schemaVersion}`);db.close();
     const legacy=join(f.dir,"legacy.sqlite"); assert.equal(spawnSync(fixturePath,["seed",legacy],{encoding:"utf8"}).status,0);
     const historical=new DatabaseSync(legacy); const descriptor=historical.prepare("SELECT payload FROM admission_targets LIMIT 1").get()?.payload; historical.close();assert.equal(typeof descriptor,"string");
     // Descriptor-only row at a managed advancement key. Never silently upgraded.
@@ -476,11 +477,11 @@ test("request-bound reply validation refuses wrong operation, scope, target, cut
   try {
     const scope=ok(await binding.runtimeStore.acquire(f.acquire)).scope;ok(await binding.runtimeStore.capture(capture(f.databasePath,scope)));
     const request={databasePath:f.databasePath,scope,afterRevision:"0",upperRevision:null,limit:64,maxBytes:8388608};
-    const wire={wireVersion:2,databasePath:f.databasePath,command:{operation:"page",scope,afterRevision:"0",upperRevision:null,limit:64,maxBytes:8388608}};
+    const wire={wireVersion:3,databasePath:f.databasePath,command:{operation:"page",scope,afterRevision:"0",upperRevision:null,limit:64,maxBytes:8388608}};
     const valid=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(wire)));
     const mutations=[(r:any)=>{r.operation="read";},(r:any)=>{r.scope.lineageId="foreign";},(r:any)=>{r.result.afterRevision="0";},(r:any)=>{r.result.upperRevision="0";},(r:any)=>{r.result.targets[0].target.terminal.sessionId="foreign";},(r:any)=>{r.result.targets[0].recordedRevision=1;},(r:any)=>{delete r.result.targets[0].target.owner.pluginId;},(r:any)=>{r.result.hasMore=true;},(r:any)=>{r.extra="protected";}];
     for(const mutation of mutations){const r=structuredClone(valid);mutation(r);assert.deepEqual(await createRuntimeStore(async()=>JSON.stringify(r)).page(request),error("INVALID_REPLY"));}
-    assert.deepEqual(await createRuntimeStore(async()=>JSON.stringify({wireVersion:2,status:"error",code:"protected SQL"})).page(request),error("INVALID_REPLY"));
+    assert.deepEqual(await createRuntimeStore(async()=>JSON.stringify({wireVersion:3,status:"error",code:"protected SQL"})).page(request),error("INVALID_REPLY"));
     assert.deepEqual(await createRuntimeStore(async()=>{throw new Error("protected SQL");}).page(request),error("NATIVE_FAILURE"));
     // The exact cut supplied by a continuation must be echoed, not advanced.
     assert.deepEqual(await createRuntimeStore(async()=>JSON.stringify({...valid,result:{...valid.result,upperRevision:"2"}})).page({...request,upperRevision:"1"}),error("INVALID_REPLY"));
@@ -516,7 +517,7 @@ test("actual addon window orientation is complete, immutable, bounded, read-only
   assert.deepEqual(orientation.records[0].bounds,{start:input.messages[0].position,end:input.messages[0].position});
   assert.ok(orientation.records.every(r=>/^[a-f0-9]{64}$/.test(r.contentDigest)));
   for(const bounds of [{maxRecords:2},{maxTextBytes:1},{maxBytes:1}])assert.deepEqual(await store.readWindowMemory({...request,...bounds}),error("TOO_LARGE"));
-  const wire={wireVersion:2,databasePath:f.databasePath,command:{operation:"read_window_memory",scope,processingStart:"0",maxRecords:64,maxTextBytes:65536,maxBytes:2097152}};
+  const wire={wireVersion:3,databasePath:f.databasePath,command:{operation:"read_window_memory",scope,processingStart:"0",maxRecords:64,maxTextBytes:65536,maxBytes:2097152}};
   for(const bounds of [{processingStart:0},{processingStart:"01"},{maxRecords:65},{maxTextBytes:65537},{maxBytes:2097153},{extra:true}])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({...wire,command:{...wire.command,...bounds}}))),error("INVALID_REQUEST"));
   await store.resetLocator({databasePath:f.databasePath,locator:f.acquire.locator});
   assert.deepEqual(ok(await store.readWindowMemory({...request,processingStart:"1"})).result.records,[]);
@@ -592,7 +593,7 @@ test("actual addon late old-window stage save remains archived after reset and e
 test("actual addon stage requests are owned and lossless; reply correlation rejects forged scope, window, cursor and sources",async()=>{
  const f=fixture();try{
   const store=binding.runtimeStore,scope=ok(await store.acquire(f.acquire)).scope,scoped={databasePath:f.databasePath,scope},request={...scoped,processingStart:"0",maxBytes:8388608};ok(await store.capture(capture(f.databasePath,scope)));
-  const wire={wireVersion:2,databasePath:f.databasePath,command:{operation:"prepare_observer",scope,processingStart:"0",maxBytes:8388608}};
+  const wire={wireVersion:3,databasePath:f.databasePath,command:{operation:"prepare_observer",scope,processingStart:"0",maxBytes:8388608}};
   const valid=JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(wire)));
   assert.equal(valid.status,"ok");
   const mutations=[(r:any)=>{r.scope.nativeGeneration="foreign";},(r:any)=>{r.result.processingStart="1";},(r:any)=>{r.result.scope.lineageId="foreign";},(r:any)=>{r.result.messages[0].rawJson="{}";},(r:any)=>{r.result.messages[0].binding.origin.messageIndex="1";},(r:any)=>{delete r.result.messages[0].binding.source.sequence;},(r:any)=>{r.result.capturedRevision=1;},(r:any)=>{r.result.maxBytes=1;},(r:any)=>{r.result.messages[0].position.message="1";}];
@@ -612,7 +613,7 @@ test("actual addon discovery recovers exact locator generations and reset window
   try {
     const store = binding.runtimeStore;
     const request = { databasePath: f.databasePath, locator: f.acquire.locator, maxScopes: 64, maxBytes: 1048576 };
-    assert.deepEqual(await store.discoverScopes(request), { wireVersion: 2, status: "ok", locator: request.locator, result: { status: "not_found" } });
+    assert.deepEqual(await store.discoverScopes(request), { wireVersion: 3, status: "ok", locator: request.locator, result: { status: "not_found" } });
     assert.throws(() => readFileSync(f.databasePath), { code: "ENOENT" });
     const a = ok(await store.acquire({ ...f.acquire, nativeGeneration: "a" })).scope;
     const b = ok(await store.acquire(f.acquire)).scope;
@@ -627,7 +628,7 @@ test("actual addon discovery recovers exact locator generations and reset window
     const input = nonnull(ok(await store.prepareObserver({ databasePath: f.databasePath, scope: a, processingStart: "1", maxBytes: 8388608 })).result);
     ok(await store.commitObserver({ databasePath: f.databasePath, scope: a, batchId: "large-empty-examination", input, records: [] }));
     const before = readFileSync(f.databasePath);
-    const expected = { wireVersion: 2, status: "ok", locator: request.locator, result: { status: "found", scopes: [
+    const expected = { wireVersion: 3, status: "ok", locator: request.locator, result: { status: "found", scopes: [
       { scope: a, checkpoint: { start: "1", current: "9007199254740993" } },
       { scope: b, checkpoint: { start: "0", current: "0" } },
     ] } };
@@ -636,7 +637,7 @@ test("actual addon discovery recovers exact locator generations and reset window
     assert.deepEqual(await store.discoverScopes({ ...request, maxScopes: 1 }), error("TOO_LARGE"));
     assert.deepEqual(await store.discoverScopes({ ...request, maxBytes: 1 }), error("TOO_LARGE"));
     assert.deepEqual(await store.discoverScopes({ ...request, locator: { ...request.locator, agentId: "foreign" } }), error("UNRELATED_DATABASE"));
-    const wire = { wireVersion: 2, databasePath: f.databasePath, command: { operation: "discover_scopes", locator: request.locator, maxScopes: 64, maxBytes: 1048576 } };
+    const wire = { wireVersion: 3, databasePath: f.databasePath, command: { operation: "discover_scopes", locator: request.locator, maxScopes: 64, maxBytes: 1048576 } };
     assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify(wire))), { ...expected, operation: "discover_scopes" });
     for (const command of [{ ...wire.command, extra: true }, { ...wire.command, maxScopes: 65 }, { ...wire.command, maxBytes: 1048577 }, { ...wire.command, locator: { ...request.locator, extra: true } }]) {
       assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ ...wire, command }))), error("INVALID_REQUEST"));
@@ -714,7 +715,7 @@ test("exact-record wire binds every scope dimension before native SQL and owns r
       const foreign = { ...header, scope: { ...scope, [key]: "foreign" } };
       assert.deepEqual(await never.readRecordBound({ ...request, header: foreign }), error("INVALID_REQUEST"));
       const command = { operation: "read_record_bound", scope, header: foreign, upperRevision: found.upperRevision, maxBytes: 2097152 };
-      assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 2, databasePath: absent, command }))), error("INVALID_REQUEST"));
+      assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 3, databasePath: absent, command }))), error("INVALID_REQUEST"));
       assert.equal((await store.readRecordHeader({ ...scoped, scope: { ...scope, [key]: "foreign" }, recordId: "o", upperRevision: null, maxBytes: 1048576 })).status, "error");
     }
     let accessed = false;
@@ -734,7 +735,7 @@ test("exact-record wire binds every scope dimension before native SQL and owns r
     const command = { operation: "read_record_bound", scope, header, upperRevision: found.upperRevision, maxBytes: 2097152 };
     for (const mutate of [(r: any) => { delete r.header.scope.nativeGeneration; }, (r: any) => { r.header.appendOrdinal = 0; }, (r: any) => { r.header.extra = true; }, (r: any) => { delete r.upperRevision; }, (r: any) => { r.header.admittedClassification.extra = true; }]) {
       const bad = structuredClone(command); mutate(bad);
-      assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 2, databasePath: f.databasePath, command: bad }))), error("INVALID_REQUEST"));
+      assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 3, databasePath: f.databasePath, command: bad }))), error("INVALID_REQUEST"));
     }
     const db = new DatabaseSync(f.databasePath); db.exec("PRAGMA user_version=8"); db.close(); const bytes = readFileSync(f.databasePath);
     assert.deepEqual(await store.readRecordHeader({ ...scoped, recordId: "o", upperRevision: null, maxBytes: 1048576 }), error("UNSUPPORTED_SCHEMA"));
@@ -752,11 +753,11 @@ test("exact-record strict consumers reject forged headers, bodies, cuts, scope, 
     ok(await store.commitObserver({ ...scoped, batchId: "exact", input, records: [observed("o", input)] }));
     const lookup = { ...scoped, recordId: "o", upperRevision: "2", maxBytes: 1048576 };
     const headerCommand = { operation: "read_record_header", scope, recordId: "o", upperRevision: "2", maxBytes: 1048576 };
-    const rawHeader = JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 2, databasePath: f.databasePath, command: headerCommand })));
+    const rawHeader = JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 3, databasePath: f.databasePath, command: headerCommand })));
     const header = nonnull(ok(await store.readRecordHeader(lookup)).result.header);
     const request = { ...scoped, header, upperRevision: "2", maxBytes: 2097152 };
     const boundCommand = { operation: "read_record_bound", scope, header, upperRevision: "2", maxBytes: 2097152 };
-    const rawBound = JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 2, databasePath: f.databasePath, command: boundCommand })));
+    const rawBound = JSON.parse(await raw.runtimeStoreCommand(JSON.stringify({ wireVersion: 3, databasePath: f.databasePath, command: boundCommand })));
     const common = [(r: any) => { r.operation = "read"; }, (r: any) => { r.extra = true; }, (r: any) => { r.result.header.id = "foreign"; }, (r: any) => { r.result.header.kind = "unsupported"; }, (r: any) => { r.result.header.createdRevision = "3"; }, (r: any) => { r.result.header.appendOrdinal = "64"; }, (r: any) => { r.result.header.payloadDigest = "0".repeat(64); }, (r: any) => { r.result.header.admittedClassification.extra = true; }];
     for (const key of Object.keys(scope)) {
       common.push((r: any) => { r.scope[key] = "foreign"; }, (r: any) => { r.result.header.scope[key] = "foreign"; });

@@ -87,6 +87,74 @@ pub fn prepare_source_fields(
     if sources.len() > 16 || max_output_bytes > MAX_CAPTURE {
         return Err(JsonError::CannotFit);
     }
+    validate_sources(sources)?;
+    let mut work = 0;
+    let mut extracted = 0;
+    let mut output = Vec::with_capacity(sources.len());
+    for source in sources {
+        let raw = extract_source(source, &mut work, &mut extracted)?;
+        output.push(Source {
+            source_id: &source.source_id,
+            fields: source
+                .value_paths
+                .iter()
+                .zip(raw)
+                .map(|(path, value_json)| Field { path, value_json })
+                .collect(),
+        });
+    }
+    let body = write_envelope(output, max_output_bytes)?;
+    Ok(PreparedFields {
+        body_bytes: body.len(),
+        body,
+        excluded: sources
+            .iter()
+            .map(|s| ExcludedPaths {
+                source_id: s.source_id.clone(),
+                paths: s.excluded_paths.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// The exact final fragment field representation, including ID, wrapper and escaping.
+/// Sizing templates must have the same escaped length as the eventual source ID.
+pub(crate) fn fit_fragment_source_envelope(
+    source_id: &str,
+    body: &str,
+    limit: usize,
+) -> Result<(), JsonError> {
+    let path = [PathPart::Key("fragment".into())];
+    write_envelope(
+        vec![Source {
+            source_id,
+            fields: vec![Field {
+                path: &path,
+                value_json: body,
+            }],
+        }],
+        limit,
+    )
+    .map(|_| ())
+}
+fn write_envelope(output: Vec<Source<'_>>, max_output_bytes: usize) -> Result<String, JsonError> {
+    let mut writer = BoundedWriter {
+        bytes: Vec::new(),
+        limit: max_output_bytes,
+    };
+    serde_json::to_writer(
+        &mut writer,
+        &Envelope {
+            format: "om-source-fields-v1",
+            sources: output,
+        },
+    )
+    .map_err(|_| JsonError::CannotFit)?;
+    String::from_utf8(writer.bytes).map_err(|_| JsonError::InvalidJson)
+}
+
+/// Shared structural validation only; selection assertions grant no authority.
+pub(crate) fn validate_sources(sources: &[SourceFields]) -> Result<(), JsonError> {
     let mut ids = HashSet::new();
     let mut captures = 0usize;
     let mut paths = 0usize;
@@ -132,56 +200,26 @@ pub fn prepare_source_fields(
             }
         }
     }
-    let mut work = 0;
-    let mut extracted = 0;
-    let mut output = Vec::with_capacity(sources.len());
-    for source in sources {
-        let all: Vec<_> = source
-            .value_paths
-            .iter()
-            .chain(&source.excluded_paths)
-            .cloned()
-            .collect();
-        let raw = inspect_shared(
-            &source.captured_json,
-            &source.object_paths,
-            &all,
-            &mut work,
-            &mut extracted,
-        )?;
-        output.push(Source {
-            source_id: &source.source_id,
-            fields: source
-                .value_paths
-                .iter()
-                .zip(raw)
-                .map(|(path, value_json)| Field { path, value_json })
-                .collect(),
-        });
-    }
-    let mut writer = BoundedWriter {
-        bytes: Vec::new(),
-        limit: max_output_bytes,
-    };
-    serde_json::to_writer(
-        &mut writer,
-        &Envelope {
-            format: "om-source-fields-v1",
-            sources: output,
-        },
+    Ok(())
+}
+
+/// Validate/extract every partition before rendering; exclusions remain borrowed.
+pub(crate) fn extract_source<'a>(
+    source: &'a SourceFields,
+    work: &mut usize,
+    extracted: &mut usize,
+) -> Result<Vec<&'a str>, JsonError> {
+    let all: Vec<_> = source
+        .value_paths
+        .iter()
+        .chain(&source.excluded_paths)
+        .cloned()
+        .collect();
+    inspect_shared(
+        &source.captured_json,
+        &source.object_paths,
+        &all,
+        work,
+        extracted,
     )
-    .map_err(|_| JsonError::CannotFit)?;
-    let body_bytes = writer.bytes.len();
-    let body = String::from_utf8(writer.bytes).map_err(|_| JsonError::InvalidJson)?;
-    Ok(PreparedFields {
-        body,
-        body_bytes,
-        excluded: sources
-            .iter()
-            .map(|s| ExcludedPaths {
-                source_id: s.source_id.clone(),
-                paths: s.excluded_paths.clone(),
-            })
-            .collect(),
-    })
 }

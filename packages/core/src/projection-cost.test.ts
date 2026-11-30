@@ -191,7 +191,7 @@ test("loader uses captured prepareMemoryView receiver and never creates store wo
   const dir = mkdtempSync(join(tmpdir(), "om-cost-loader-"));
   try {
     const path = join(dir, "receiver.cjs");
-    writeFileSync(path, `const addon = module.exports = { prepareMemoryView(json) { if(this !== addon || JSON.parse(json).operation !== 'compare_projection_cost') throw Error('receiver'); return '${JSON.stringify(error("CANNOT_FIT"))}'; }, runtimeStoreCommand(){throw Error('store');}, createRecorder(){throw Error('recorder');}, prepareStageCandidate(){}, prepareSourceFields(){}, inspectJson(){}, readAdmission(){}, createWorkCoordinator(){}, getBindingInfo:()=>(${JSON.stringify(binding.getBindingInfo())}) };`);
+    writeFileSync(path, `const addon = module.exports = { prepareInstalledMaintenanceCandidate(){},prepareInstalledReflectorCandidate(){}, historicalFragmentCommand(){}, prepareMemoryView(json) { if(this !== addon || JSON.parse(json).operation !== 'compare_projection_cost') throw Error('receiver'); return '${JSON.stringify(error("CANNOT_FIT"))}'; }, runtimeStoreCommand(){throw Error('store');}, createRecorder(){throw Error('recorder');}, prepareStageCandidate(){}, prepareSourceFields(){}, inspectJson(){}, readAdmission(){}, createWorkCoordinator(){}, getBindingInfo:()=>(${JSON.stringify(binding.getBindingInfo())}) };`);
     const b = loadNativeBinding(path); createRequire(import.meta.url)(path).prepareMemoryView = () => { throw Error("replaced"); };
     assert.deepEqual(await b.compareProjectionCost(raw()), error("CANNOT_FIT"));
   } finally { rmSync(dir, { recursive: true, force: true }); }

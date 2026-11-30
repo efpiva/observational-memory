@@ -17,6 +17,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
+mod owner;
+pub use owner::*;
+
 pub const OBSERVATION_MAINTENANCE_PROMPT: &str =
     include_str!("../prompts/om-observation-maintenance-v1.txt");
 pub const REFLECTION_MAINTENANCE_PROMPT: &str =
@@ -62,14 +65,14 @@ struct CandidateRecord<'a> {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Body<'a> {
+struct Body<R> {
     format: &'static str,
     stage: &'static str,
     classification_mode: &'static str,
     memory_identity: Value,
     budget: Value,
     selection: Value,
-    records: Vec<CandidateRecord<'a>>,
+    records: Vec<R>,
     orientation: Vec<Value>,
 }
 
@@ -80,22 +83,7 @@ pub fn prepare_maintenance_candidate(
     options: MaintenanceCandidateOptions,
 ) -> Result<StageCandidate> {
     let o = options;
-    if o.classification_mode != ClassificationMode::NotConfigured {
-        return Err(CandidateError::UnsupportedPolicy);
-    }
-    if o.pressure_tokens == 0
-        || o.pressure_tokens > i64::MAX as u64
-        || o.target_tokens == 0
-        || o.target_tokens > o.pressure_tokens
-        || o.max_candidates > 64
-        || o.max_candidate_text_bytes > 65536
-        || o.max_orientation_records > 64
-        || o.max_orientation_text_bytes > 65536
-        || o.max_output_bytes == 0
-        || o.max_output_bytes > MAX_REQUEST_BYTES
-    {
-        return Err(CandidateError::InvalidRequest);
-    }
+    validate_options(o)?;
     let rendered = render_current_memory(input).map_err(render_error)?;
     // Refuse incompatible evidence anywhere, not just in the chosen subsets.
     for b in &input.bodies {
@@ -113,19 +101,15 @@ pub fn prepare_maintenance_candidate(
         .iter()
         .filter(|p| p.header.kind == o.kind);
     let eligible_count = eligible.clone().count();
-    let mut selected = HashSet::new();
-    let mut text_bytes = 0;
-    // snapshot.active has already been validated in strict immutable creation order.
-    for p in eligible {
-        if selected.len() == o.max_candidates {
-            break;
-        }
-        let bytes = bodies[p.header.id.as_str()].record.text.len();
-        if bytes <= o.max_candidate_text_bytes - text_bytes {
-            text_bytes += bytes;
-            selected.insert(p.header.id.as_str());
-        }
-    }
+    let (selected, text_bytes) = select_candidates(
+        eligible.map(|p| {
+            (
+                p.header.id.as_str(),
+                bodies[p.header.id.as_str()].record.text.len(),
+            )
+        }),
+        o,
+    );
     let orientation = select_memory_orientation(
         input,
         o.max_orientation_records,
@@ -163,18 +147,7 @@ pub fn prepare_maintenance_candidate(
         MaintenanceDraftRecorder::new(&input.snapshot.scope, o.kind, &full_reads)
             .map_err(reference_error)?,
     );
-    let (stage, prompt_version, prompt) = match o.kind {
-        RecordKind::Observation => (
-            "observation_maintenance",
-            "om-observation-maintenance-v1",
-            OBSERVATION_MAINTENANCE_PROMPT,
-        ),
-        RecordKind::Reflection => (
-            "reflection_maintenance",
-            "om-reflection-maintenance-v1",
-            REFLECTION_MAINTENANCE_PROMPT,
-        ),
-    };
+    let (stage, prompt_version, prompt) = maintenance_profile(o.kind);
     let mut input_inventory = Vec::new();
     let records = ordered
         .iter()
@@ -225,15 +198,8 @@ pub fn prepare_maintenance_candidate(
         o.max_output_bytes,
     )?;
     let tools = tools(o.kind);
-    let tool_json = encode_bounded(&tools, MAX_REQUEST_BYTES)?;
-    let request_bytes = prompt
-        .len()
-        .checked_add(body.len())
-        .and_then(|n| n.checked_add(tool_json.len()))
-        .ok_or(CandidateError::CannotFit)?;
-    if request_bytes > o.max_output_bytes {
-        return Err(CandidateError::CannotFit);
-    }
+    let request_bytes =
+        crate::stage_candidate::request_size(prompt, &body, &tools, o.max_output_bytes)?;
     let references: Vec<_> = ordered.iter().map(|p| json!({"kind":"full_read","scope":scope_wire(&p.header.scope),"id":p.header.id,"recordKind":kind(p.header.kind),"state":"active"})).collect();
     let candidate = StageCandidate {
         wire_version: 1,
@@ -250,6 +216,7 @@ pub fn prepare_maintenance_candidate(
         recorder_request: json!({"wireVersion":1,"scope":scope_wire(&input.snapshot.scope),"stage":stage,"references":references}),
         input_inventory,
         excluded: vec![],
+        owner_orientation_binding: None,
     };
     encode_bounded(&candidate, MAX_WIRE_BYTES)?;
     Ok(candidate)
@@ -307,4 +274,56 @@ fn tools(own_kind: RecordKind) -> Vec<Value> {
             object(json!({"outcome":{"enum":["incomplete","cannot_fit"]}}), &["outcome"])
         ]}]}}),
     ]
+}
+
+fn validate_options(o: MaintenanceCandidateOptions) -> Result<()> {
+    if o.classification_mode != ClassificationMode::NotConfigured {
+        return Err(CandidateError::UnsupportedPolicy);
+    }
+    if o.pressure_tokens == 0
+        || o.pressure_tokens > i64::MAX as u64
+        || o.target_tokens == 0
+        || o.target_tokens > o.pressure_tokens
+        || o.max_candidates > 64
+        || o.max_candidate_text_bytes > 65536
+        || o.max_orientation_records > 64
+        || o.max_orientation_text_bytes > 65536
+        || o.max_output_bytes == 0
+        || o.max_output_bytes > MAX_REQUEST_BYTES
+    {
+        return Err(CandidateError::InvalidRequest);
+    }
+    Ok(())
+}
+/// Creation-order whole records, one byte/count budget across every source origin.
+fn select_candidates<'a>(
+    eligible: impl Iterator<Item = (&'a str, usize)>,
+    o: MaintenanceCandidateOptions,
+) -> (HashSet<&'a str>, usize) {
+    let mut selected = HashSet::new();
+    let mut text_bytes = 0;
+    for (id, bytes) in eligible {
+        if selected.len() == o.max_candidates {
+            break;
+        }
+        if bytes <= o.max_candidate_text_bytes - text_bytes {
+            text_bytes += bytes;
+            selected.insert(id);
+        }
+    }
+    (selected, text_bytes)
+}
+fn maintenance_profile(kind: RecordKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        RecordKind::Observation => (
+            "observation_maintenance",
+            "om-observation-maintenance-v1",
+            OBSERVATION_MAINTENANCE_PROMPT,
+        ),
+        RecordKind::Reflection => (
+            "reflection_maintenance",
+            "om-reflection-maintenance-v1",
+            REFLECTION_MAINTENANCE_PROMPT,
+        ),
+    }
 }

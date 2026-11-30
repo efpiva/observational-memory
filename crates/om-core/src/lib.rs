@@ -20,5 +20,5 @@ pub mod source_prepare;
 pub mod stage_candidate;
 pub mod store;
 
-pub const BINDING_API_VERSION: u32 = 24;
+pub const BINDING_API_VERSION: u32 = 36;
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");

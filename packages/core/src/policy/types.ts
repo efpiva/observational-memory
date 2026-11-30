@@ -1,5 +1,6 @@
-/** Internal v2 contract. No SDK, native bridge or production labeling authority. */
-export const POLICY_API_VERSION = 2;
+import type { MemoryOwner, OwnerRecordHeader } from "../runtime-store.ts";
+/** Internal v3 contract. No SDK, native bridge or production labeling authority. */
+export const POLICY_API_VERSION = 3;
 export const POLICY_LIMITS = Object.freeze({
   manifestItems: 128,
   opaqueBytes: 1024,
@@ -55,7 +56,7 @@ export interface ManifestItem {
 export type InputManifest = readonly ManifestItem[];
 export type GuardAction =
   | "source_access" | "record_access" | "search_rank" | "model_request"
-  | "embedding_request" | "commit";
+  | "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure" | "installed_maintenance_tool_delivery" | "commit";
 export interface EmbeddingProfileBinding {
   readonly protocol: "openai-compatible";
   readonly provider: string;
@@ -83,8 +84,99 @@ export interface EmbeddingGuardRequest {
   readonly manifest: InputManifest;
   readonly embedding: EmbeddingRequestBinding;
 }
-export type GuardRequest = EmbeddingGuardRequest | {
-  readonly action: Exclude<GuardAction, "embedding_request">;
+/** Domain-separated digest of method-owned bounded metadata, never source bodies.
+ * Only the exact background intake host may approve the matching operation. */
+export interface NativeHistoryContainerGuardRequest {
+  readonly action: "native_history_container_read";
+  readonly manifest: InputManifest;
+  readonly container: { readonly bindingDigest: string };
+}
+/** Exact owner body permission, independent of the invoker's source generation. */
+export interface OwnerRecordReadGuardRequest {
+  readonly action: "owner_record_read";
+  readonly manifest: InputManifest;
+  readonly ownerRecord: {
+    readonly owner: MemoryOwner;
+    readonly window: string;
+    readonly cut: string;
+    readonly header: OwnerRecordHeader;
+  };
+}
+/** Independent model disclosure, not a source/body-read or publication grant. */
+export interface InstalledObserverDisclosureRequest {
+  readonly action: "installed_observer_disclosure";
+  readonly manifest: InputManifest;
+  readonly disclosure: {
+    readonly version: 1;
+    readonly ownerOrientation: import("../stage-candidate.ts").OwnerOrientationBinding;
+    readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
+    readonly promptVersion: "om-observer-v5";
+    readonly candidateDigest: string;
+    readonly sourceAuthorityDigest: string;
+  };
+}
+/** Exact owner-page model disclosure. Manifest is caller context, not source identity. */
+export interface InstalledReflectorDisclosureRequest {
+  readonly action: "installed_reflector_disclosure";
+  readonly manifest: InputManifest;
+  readonly disclosure: {
+    readonly version: 1;
+    readonly owner: import("../runtime-store.ts").MemoryOwnerBinding;
+    readonly pageDigest: string;
+    readonly inventoryDigest: string;
+    readonly candidateDigest: string;
+    readonly promptVersion: "om-reflector-v5";
+    readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
+  };
+}
+/** Initial checked candidate only. No dynamic search/read/tool-result authority. */
+export interface InstalledMaintenanceDisclosureRequest {
+  readonly action: "installed_maintenance_disclosure";
+  readonly manifest: InputManifest;
+  readonly disclosure: {
+    readonly version: 1;
+    readonly identity: import("../owner-memory-view.ts").CapturedOwnerMemoryIdentity;
+    readonly recordKind: "observation" | "reflection";
+    readonly stage: "observation_maintenance" | "reflection_maintenance";
+    readonly promptVersion: "om-observation-maintenance-v1" | "om-reflection-maintenance-v1";
+    readonly inventory: import("../owner-maintenance-candidate.ts").OwnerMaintenanceCandidate["inputInventory"];
+    readonly inventoryDigest: string;
+    readonly candidateDigest: string;
+    readonly worker: { readonly agentId: string; readonly provider: string; readonly model: string; readonly api: "openai-responses" };
+  };
+}
+/** Content-free cumulative commitments. Owner evidence has no source generation. */
+export type MaintenanceDeliveryEvidence = {
+  readonly kind: "owner_excerpt"; readonly key: string; readonly owner: MemoryOwner;
+  readonly window: string; readonly cut: string; readonly id: string; readonly recordKind: "observation" | "reflection";
+  readonly integrityDigest: string; readonly payloadDigest: string; readonly membershipDigest: string;
+  readonly classification: { readonly kind: "not_configured" }; readonly citable: false;
+  readonly nodeDigest: string; readonly nodeBytes: number;
+} | {
+  readonly kind: "owner_record"; readonly key: string; readonly owner: MemoryOwner;
+  readonly window: string; readonly cut: string; readonly id: string; readonly recordKind: "observation" | "reflection";
+  readonly integrityDigest: string; readonly payloadDigest: string; readonly membershipDigest: string;
+  readonly classification: { readonly kind: "not_configured" };
+  readonly nodeDigest: string; readonly nodeBytes: number;
+} | {
+  readonly kind: "terminal_source"; readonly key: string; readonly scope: import("../runtime-store.ts").RuntimeScope;
+  readonly sourceId: string; readonly sourceDigest: string; readonly originDigest: string;
+  readonly containerDigest: string; readonly manifestDigest: string; readonly nodeDigest: string; readonly nodeBytes: number;
+};
+/** Dynamic exact-tool delivery, independent of initial candidate and read grants. */
+export interface InstalledMaintenanceToolDeliveryRequest {
+  readonly action: "installed_maintenance_tool_delivery";
+  readonly manifest: InputManifest;
+  readonly delivery: {
+    readonly version: 1; readonly initial: InstalledMaintenanceDisclosureRequest;
+    readonly invocationId: string; readonly callId: string; readonly projectedCallId: string; readonly tool: "read_memory" | "search_memory";
+    readonly argumentsDigest: string; readonly outputBytes: number; readonly outputDigest: string;
+    readonly evidence: readonly MaintenanceDeliveryEvidence[]; readonly evidenceDigest: string;
+    readonly part: "owner" | "source"; readonly selected: string | null;
+  };
+}
+export type GuardRequest = InstalledMaintenanceToolDeliveryRequest | EmbeddingGuardRequest | NativeHistoryContainerGuardRequest | OwnerRecordReadGuardRequest | InstalledObserverDisclosureRequest | InstalledReflectorDisclosureRequest | InstalledMaintenanceDisclosureRequest | {
+  readonly action: Exclude<GuardAction, "embedding_request" | "native_history_container_read" | "owner_record_read" | "installed_observer_disclosure" | "installed_reflector_disclosure" | "installed_maintenance_disclosure" | "installed_maintenance_tool_delivery">;
   readonly manifest: InputManifest;
   readonly proposed?: Classification;
 };
@@ -135,7 +227,12 @@ export type Outcome<T> =
 
 /** Replies are unknown deliberately: every capability reply is validated at runtime. */
 export interface PolicyHost {
-  readonly apiVersion: 2;
+  readonly apiVersion: 3;
+  readonly installedObserverDisclosureVersion?: 1;
+  readonly installedReflectorDisclosureVersion?: 1;
+  readonly installedMaintenanceDisclosureVersion?: 1;
+  readonly installedMaintenanceToolDeliveryVersion?: 1;
+  readonly installedMaintenanceSearchDeliveryVersion?: 1;
   resolvePolicyContext(scope: PolicyScope): unknown | Promise<unknown>;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   attachExposure(binding: ExposureBinding): unknown | Promise<unknown>;
@@ -143,14 +240,19 @@ export interface PolicyHost {
   subscribeInvalidation(scope: PolicyScope, invalidate: () => void): () => void;
 }
 export interface Policy {
-  readonly apiVersion: 2;
+  readonly apiVersion: 3;
+  readonly installedObserverDisclosureVersion?: 1;
+  readonly installedReflectorDisclosureVersion?: 1;
+  readonly installedMaintenanceDisclosureVersion?: 1;
+  readonly installedMaintenanceToolDeliveryVersion?: 1;
+  readonly installedMaintenanceSearchDeliveryVersion?: 1;
   authorizeAccess(binding: AccessBinding): unknown | Promise<unknown>;
   admitClassification(context: PolicyContext, request: AdmissionRequest): unknown | Promise<unknown>;
   authorizeExposure(binding: ExposureBinding): unknown | Promise<unknown>;
   authorizeStorage(storage: ApprovedStorage): unknown | Promise<unknown>;
 }
 export interface PolicyFactory {
-  readonly apiVersion: 2;
+  readonly apiVersion: 3;
   create(): Policy;
 }
 export interface PolicyBoundary {

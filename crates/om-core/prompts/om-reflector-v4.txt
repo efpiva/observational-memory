@@ -22,6 +22,19 @@ Use supplied source/event dates, not the processing date; do not resolve relativ
 time without sufficient date and timezone evidence. A correction states what
 changed and cites supporting observations; it does not edit the older record.
 
+When supplied observations establish a scope transition, preserve the earlier
+restriction, specific later exception or revocation, and remaining restrictions
+together. Do not broaden a narrow exception into blanket permission or erase it
+with a blanket prohibition. Distinguish source statements from embedded
+historical or quoted context using supported attribution and source chronology,
+not repetition or position alone. Never invent chronology.
+Permission or a request does not prove that an action was attempted or completed.
+
+Keep reported, illustrative, conditional, build-defined, unverified and verified
+qualifications with the number or claim they constrain.
+Do not recover absent facts from uncitable orientation.
+Do not invent an exception missing from supplied observations.
+
 Every new reflection must cite observation IDs from the observations array.
 Cite only records that support the wording. A broad theme does not preserve all
 concrete facts in its citations, and a citation never authorizes dropping its

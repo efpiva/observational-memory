@@ -40,9 +40,10 @@ export const MAINTENANCE_FINGERPRINTS = Object.freeze({
 });
 const sha = (v: string) => createHash("sha256").update(v).digest("hex");
 const failure = (code: StageCode): MaintenanceCandidateResult => Object.freeze({ wireVersion: 1, status: "error", code });
-function freeze<T>(v: T): T { if (typeof v === "object" && v !== null) { Object.values(v).forEach(freeze); Object.freeze(v); } return v; }
+export function freeze<T>(v: T): T { if (typeof v === "object" && v !== null) { Object.values(v).forEach(freeze); Object.freeze(v); } return v; }
 // serde_json::Value objects use lexical keys. Struct record payloads retain coreRecord order.
-function valueWire(v: unknown): unknown {
+export function valueWire(v: unknown): unknown {
+  if ((JSON as typeof JSON & { isRawJSON(value: unknown): boolean }).isRawJSON(v)) return v;
   if (Array.isArray(v)) return v.map(valueWire);
   if (v !== null && typeof v === "object") return Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, x]) => [k, valueWire(x)]));
   return v;
@@ -50,7 +51,7 @@ function valueWire(v: unknown): unknown {
 const rawJson = JSON as typeof JSON & { rawJSON(value: string): unknown };
 /** Source-aware parse preserves unsafe integer lexemes. The canonical roundtrip
  * refuses duplicate fields and alternative encodings before content is examined. */
-function canonicalBody(body: string): unknown {
+export function canonicalBody(body: string): unknown {
   const parse = JSON.parse as (text: string, reviver: (key: string, value: unknown, context: { source?: string }) => unknown) => unknown;
   const parsed = parse(body, (_key, value, context) => typeof value === "number" && !Number.isSafeInteger(value) ? rawJson.rawJSON(context.source!) : value);
   if (JSON.stringify(parsed) !== body) invalid();

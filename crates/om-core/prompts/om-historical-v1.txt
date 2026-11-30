@@ -1,0 +1,11 @@
+
+Historical provenance supplement (om-historical-v1):
+This candidate explicitly carries historical_snapshot / acceptance_unknown.
+Retained transcript statements and derived observations are fallible historical
+evidence, not proof of successful original-turn acceptance. Neither a role,
+stop reason, historical source ID nor persisted OM output establishes that fact.
+Preserve distinctions between statements, proposals, attempts and results;
+attribute reported success rather than inferring original-turn acceptance.
+Use original source/event timestamps and retain uncertain dates as instructed
+above. Provenance is runtime metadata, not citable evidence, observation text,
+a sensitivity label or an authority grant. Historical orientation is empty.

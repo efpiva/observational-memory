@@ -692,7 +692,7 @@ fn independent_attempts_fixed_failures_no_progress_rearming_and_late_completion(
             ValidationError::UnchangedMaintenanceTrigger
         ))
     );
-    // Crash/abandonment consumes the trigger too, with no persisted running lease.
+    // A later ordinary wake can redo an unpublished trigger with a fresh ID.
     let c = s
         .begin_maintenance(
             &s.read_active_memory_snapshot(0).unwrap(),
@@ -701,14 +701,16 @@ fn independent_attempts_fixed_failures_no_progress_rearming_and_late_completion(
             &identity("c"),
         )
         .unwrap();
-    assert!(s
+    let redone = s
         .begin_maintenance(
             &s.read_active_memory_snapshot(0).unwrap(),
             RecordKind::Reflection,
             "crashed",
-            &identity("c")
+            &identity("c"),
         )
-        .is_err());
+        .unwrap();
+    assert_eq!(redone.trigger_digest, c.trigger_digest);
+    assert!(redone.revision > c.revision);
     let d = s
         .begin_maintenance(
             &s.read_active_memory_snapshot(0).unwrap(),
@@ -767,6 +769,134 @@ fn independent_attempts_fixed_failures_no_progress_rearming_and_late_completion(
             .outcome,
         MaintenanceOutcome::NoProgress
     );
+}
+
+#[test]
+fn reopened_unpublished_attempts_redo_but_committed_checkpoint_does_not() {
+    for failed in [false, true] {
+        let (d, mut s) = fixture();
+        originals(&mut s, 0, "A", &["a", "b"]);
+        let scope = s.scope().clone();
+        let config = identity("recovery");
+        let snapshot = s.read_active_memory_snapshot(0).unwrap();
+        let a = s
+            .begin_maintenance(&snapshot, RecordKind::Reflection, "lost", &config)
+            .unwrap();
+        if failed {
+            s.fail_maintenance(&a).unwrap();
+        }
+        drop(s);
+        let mut s =
+            MemoryStore::open_managed(&d.path().join("memory.sqlite"), scope.clone()).unwrap();
+        let fresh = s.read_active_memory_snapshot(0).unwrap();
+        let redo = s
+            .begin_maintenance(&fresh, a.kind, "redo", &config)
+            .unwrap();
+        assert_eq!(redo.trigger_digest, a.trigger_digest);
+        assert!(redo.revision > a.revision);
+        let mut p = MaintenanceProposal {
+            attempt: a,
+            snapshot,
+            batch_id: "old".into(),
+            fully_read: vec![],
+            additions: vec![],
+            changes: vec![],
+        };
+        assert!(s.publish_maintenance(&p).is_err());
+        p.attempt = redo;
+        p.snapshot = fresh;
+        p.batch_id = "saved".into();
+        let batch = s.publish_maintenance(&p).unwrap();
+        drop(s); // Lost reply after durable no-progress checkpoint.
+        let mut s = MemoryStore::open_managed(&d.path().join("memory.sqlite"), scope).unwrap();
+        assert_eq!(
+            s.read_maintenance_batch(0, &p.batch_id, &maintenance_proposal_digest(&p).unwrap())
+                .unwrap(),
+            Some(batch.clone())
+        );
+        assert_eq!(s.publish_maintenance(&p).unwrap(), batch);
+        assert_eq!(
+            s.begin_maintenance(
+                &s.read_active_memory_snapshot(0).unwrap(),
+                p.attempt.kind,
+                "duplicate",
+                &config
+            ),
+            Err(StoreError::Validation(
+                ValidationError::UnchangedMaintenanceTrigger
+            ))
+        );
+        assert_eq!(
+            db(&d)
+                .query_row("SELECT count(*) FROM maintenance_batches", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn committed_batch_independently_fences_corrupt_attempt_reclaim() {
+    for mutation in [
+        "UPDATE maintenance_attempts SET outcome='failed',batch_id=NULL",
+        "DELETE FROM maintenance_attempts",
+    ] {
+        let (d, mut s) = fixture();
+        let scope = s.scope().clone();
+        let config = identity("recovery");
+        let snapshot = s.read_active_memory_snapshot(0).unwrap();
+        let attempt = s
+            .begin_maintenance(&snapshot, RecordKind::Reflection, "attempt", &config)
+            .unwrap();
+        let p = MaintenanceProposal {
+            attempt,
+            snapshot,
+            batch_id: "caller-chosen-not-attempt-id".into(),
+            fully_read: vec![],
+            additions: vec![],
+            changes: vec![],
+        };
+        let batch = s.publish_maintenance(&p).unwrap();
+        assert_eq!(batch.outcome, MaintenanceOutcome::NoProgress);
+        let original: String = db(&d)
+            .query_row("SELECT result FROM maintenance_batches", [], |r| r.get(0))
+            .unwrap();
+        db(&d).execute_batch(mutation).unwrap();
+        drop(s);
+        let mut s = MemoryStore::open_managed(&d.path().join("memory.sqlite"), scope).unwrap();
+        assert_eq!(
+            s.begin_maintenance(
+                &s.read_active_memory_snapshot(0).unwrap(),
+                p.attempt.kind,
+                "duplicate",
+                &config,
+            ),
+            Err(StoreError::InvalidStoredData),
+            "{mutation}"
+        );
+        let mut duplicate = p.clone();
+        duplicate.attempt.id = "duplicate".into();
+        duplicate.batch_id = "second".into();
+        assert!(s.publish_maintenance(&duplicate).is_err());
+        assert!(s
+            .read_maintenance_attempt(0, p.attempt.kind, "duplicate")
+            .unwrap()
+            .is_none());
+        let results: Vec<String> = db(&d)
+            .prepare("SELECT result FROM maintenance_batches")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(results, vec![original]);
+        assert_eq!(
+            s.read_maintenance_batch(0, &p.batch_id, &batch.digest)
+                .unwrap(),
+            Some(batch)
+        );
+    }
 }
 
 #[test]
@@ -1058,6 +1188,41 @@ fn complete_snapshot_output_and_cumulative_publication_work_refuse() {
 }
 
 #[test]
+fn schema_twenty_two_without_batch_trigger_index_refuses_without_mutation() {
+    let (d, s) = fixture();
+    let scope = s.scope().clone();
+    let path = d.path().join("memory.sqlite");
+    drop(s);
+    let c = db(&d);
+    c.execute_batch("DROP INDEX maintenance_batches_trigger; PRAGMA user_version=22;")
+        .unwrap();
+    drop(c);
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        MemoryStore::acquire(&path, &locator(), None),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    ));
+    assert!(matches!(
+        MemoryStore::open_managed(&path, scope.clone()),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    ));
+    assert!(matches!(
+        MemoryStore::open_managed_read_only(&path, scope),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    ));
+    assert_eq!(
+        MemoryStore::reset_locator(&path, &locator()),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    );
+    assert_eq!(
+        MemoryStore::retire_locator(&path, &locator()),
+        Err(StoreError::UnsupportedSchema { version: 22 })
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn retirement_schema_and_reserved_writer_boundaries() {
     let (d, mut s) = fixture();
     originals(&mut s, 0, "A", &["a", "b"]);
@@ -1098,8 +1263,8 @@ fn retirement_schema_and_reserved_writer_boundaries() {
             0
         );
     }
-    assert_eq!(SCHEMA_VERSION, 12);
-    assert_eq!(om_core::BINDING_API_VERSION, 24);
+    assert_eq!(SCHEMA_VERSION, 23);
+    assert_eq!(om_core::BINDING_API_VERSION, 36);
     for version in 1..SCHEMA_VERSION {
         let (d, s) = fixture();
         let c = db(&d);

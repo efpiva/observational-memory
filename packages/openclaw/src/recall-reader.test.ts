@@ -8,7 +8,7 @@ const metadata: MemoryRecord["metadata"] = { sourceTime: { kind: "unknown" }, ev
 function record(id: string, parents: string[], text = id): MemoryRecord { return { id, metadata, text, derivation: { kind: "reflection", observationIds: parents } }; }
 function reader(records: MemoryRecord[], scopes = [scope]) {
   const map = new Map(records.map(r => [r.id, r])), reads: string[] = [], headers: string[] = [];
-  const ok = <T>(result: T) => ({ wireVersion: 2 as const, status: "ok" as const, result });
+  const ok = <T>(result: T) => ({ wireVersion: 3 as const, status: "ok" as const, result });
   function header(id: string): RecordHeader | null { return map.has(id) ? { scope, id, kind: "reflection", createdRevision: "1", appendOrdinal: "0", admittedClassification: { kind: "not_configured" }, payloadDigest: "om-record-payload-v1-sha256:" + "a".repeat(64) } : null; }
   const scoped = {
     scope,

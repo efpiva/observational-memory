@@ -11,7 +11,7 @@ import { createRuntimeStore } from "./runtime-store.ts";
 import type { RuntimeResult, RuntimeScope, CaptureRequest, MemoryRecord } from "./runtime-store.ts";
 const addon = fileURLToPath(new URL("../../../.native/om-node.node", import.meta.url));
 function ok<T>(r: RuntimeResult<T>): T { assert.equal(r.status, "ok", JSON.stringify(r)); if (r.status !== "ok") throw Error("persistence refused"); return r.result; }
-const fail = (code: string) => ({ wireVersion: 2, status: "error", code });
+const fail = (code: string) => ({ wireVersion: 3, status: "error", code });
 function capture(databasePath: string, scope: RuntimeScope, advancementId: string, messagesJson: string): CaptureRequest {
   const anchor = { agentId: scope.agentId, nativeStoreId: scope.nativeStoreId, sessionKey: scope.sessionKey, sessionId: scope.sessionId, nativeGeneration: scope.nativeGeneration, entryId: "entry", sequence: "18446744073709551615", effectiveParentId: null, messagePosition: "9007199254740993", idempotencyKey: null };
   return { databasePath, scope, captureFormat: "delivered-messages-json-v1", messagesJson, target: { advancementId, owner: { engineId: "engine", pluginId: null }, admission: { anchor, logicalTurnId: "logical", role: "user" }, terminal: anchor, deliveredMessagesDigest: { scheme: "delivered-messages-json-v1-sha256", value: createHash("sha256").update("om-delivered-messages-json-v1\0").update(messagesJson).digest("hex") } } };
@@ -36,7 +36,7 @@ async function fixture() {
 test("real addon metadata-first source reads retain exact selected bytes across cut, reset, reopen and generations without writes", async () => {
   const f = await fixture();
   try {
-    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 24);
+    assert.equal(loadNativeBinding(addon).getBindingInfo().apiVersion, 36);
     assert.deepEqual(ok(await f.store.readSourceBound(f.bound)), { header: f.header, rawJson: f.raw });
     assert.equal(f.header.binding.source.timestamp.kind, "unix_millis");
     assert.deepEqual(ok(await f.store.readSourceHeader({ ...f.request, upperRevision: "0" })), { upperRevision: "0", header: null });
@@ -109,7 +109,7 @@ test("source revisions remain lossless beyond JS safe integer range", async () =
 test("strict source replies bind exact scope, source, cut, header and opaque bytes", async () => {
   const f = await fixture();
   try {
-    const reply = { wireVersion: 2, status: "ok", operation: "read_source_header", scope: f.scope, result: f.lookup };
+    const reply = { wireVersion: 3, status: "ok", operation: "read_source_header", scope: f.scope, result: f.lookup };
     for (const change of [(r: any) => { r.scope.sessionId = "foreign"; }, (r: any) => { r.result.header.binding.source.entryId = "accepted:" + "0".repeat(64); }, (r: any) => { r.result.upperRevision = "0"; }, (r: any) => { r.result.extra = true; }, (r: any) => { delete r.result.header.target.terminal.sequence; }]) {
       const r = structuredClone(reply); change(r);
       assert.deepEqual(await createRuntimeStore(() => JSON.stringify(r)).readSourceHeader({ ...f.request, upperRevision: f.lookup.upperRevision }), fail("INVALID_REPLY"));

@@ -173,7 +173,7 @@ pub(super) fn checked_cut(cut: Option<u64>, current: u64) -> Result<u64> {
     }
     Ok(cut)
 }
-fn valid_digest(digest: &str) -> bool {
+pub(super) fn valid_record_payload_digest(digest: &str) -> bool {
     digest.strip_prefix(DIGEST_PREFIX).is_some_and(|hex| {
         hex.len() == 64
             && hex
@@ -187,7 +187,7 @@ pub(crate) fn validate_header(header: &RecordHeader) -> Result<()> {
         || header.created_revision == 0
         || header.created_revision > i64::MAX as u64
         || header.append_ordinal >= MAX_APPEND_RECORDS
-        || !valid_digest(&header.payload_digest)
+        || !valid_record_payload_digest(&header.payload_digest)
     {
         return Err(StoreError::InvalidStoredData);
     }
@@ -213,6 +213,35 @@ pub(super) fn load_header(
     current: u64,
     work: &mut Work,
 ) -> Result<Option<RecordHeader>> {
+    scope_key(scope)?;
+    let fields = load_header_fields(c, key, id, current, work)?;
+    Ok(fields.map(|h| RecordHeader {
+        scope: scope.clone(),
+        id: h.id,
+        kind: h.kind,
+        created_revision: h.created_revision,
+        append_ordinal: h.append_ordinal,
+        admitted_classification: h.admitted_classification,
+        payload_digest: h.payload_digest,
+    }))
+}
+
+pub(super) struct HeaderFields {
+    pub id: String,
+    pub kind: RecordKind,
+    pub created_revision: u64,
+    pub append_ordinal: usize,
+    pub admitted_classification: Classification,
+    pub payload_digest: String,
+}
+
+pub(super) fn load_header_fields(
+    c: &Connection,
+    key: &str,
+    id: &str,
+    current: u64,
+    work: &mut Work,
+) -> Result<Option<HeaderFields>> {
     let mut statement = c.prepare(HEADER_QUERY)?;
     let mut rows = statement.query(params![
         key,
@@ -232,8 +261,7 @@ pub(super) fn load_header(
     if encode(&admitted_classification)? != classification {
         return Err(StoreError::InvalidStoredData);
     }
-    let header = RecordHeader {
-        scope: scope.clone(),
+    let header = HeaderFields {
         id: row_id.into(),
         kind: kind(row, 3)?,
         created_revision: positive(row, 4)?,
@@ -241,8 +269,13 @@ pub(super) fn load_header(
         admitted_classification,
         payload_digest: digest.into(),
     };
-    validate_header(&header)?;
-    if header.id != id || header.created_revision > current {
+    validate_classification(&header.admitted_classification)
+        .map_err(|_| StoreError::InvalidStoredData)?;
+    if !valid_id(&header.id)
+        || !valid_record_payload_digest(&header.payload_digest)
+        || header.id != id
+        || header.created_revision > current
+    {
         return Err(StoreError::InvalidStoredData);
     }
     charge_classification(work, &header.admitted_classification)?;
@@ -419,7 +452,7 @@ fn charge_classification(work: &mut Work, value: &Classification) -> Result<()> 
         Classification::NotConfigured => Ok(()),
     }
 }
-fn charge_vectors(work: &mut Work, record: &MemoryRecord) -> Result<()> {
+pub(super) fn charge_vectors(work: &mut Work, record: &MemoryRecord) -> Result<()> {
     charge_classification(work, &record.metadata.proposed_classification)?;
     charge_classification(work, &record.metadata.admitted_classification)?;
     let bytes = match &record.derivation {

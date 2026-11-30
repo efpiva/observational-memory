@@ -79,7 +79,18 @@ impl NativeRecorder {
     #[napi]
     pub fn register_full_reads(&mut self, value: JsUnknown) -> Result<AsyncTask<RecorderTask>> {
         let recorder = self.recorder.take().ok_or_else(|| fixed("CLOSED"))?;
-        let input = input(value)?;
+        let input = if matches!(&recorder, OwnedRecorder::OwnerMaintenance(_)) {
+            crate::source_json::bounded_input(value, crate::installed_maintenance_wire::INPUT_BYTES)
+                .map_err(|e| {
+                    if e.reason == "CANNOT_FIT" {
+                        fixed("TOO_LARGE")
+                    } else {
+                        e
+                    }
+                })?
+        } else {
+            input(value)?
+        };
         Ok(AsyncTask::new(RecorderTask {
             recorder: Some(recorder),
             input,
@@ -127,7 +138,13 @@ impl Task for RecorderTask {
                         crate::maintenance_recording_wire::register(r, &self.input)
                             .map_err(fixed)?
                     }
-                    OwnedRecorder::Extraction(_) => return Err(fixed("INVALID_REQUEST")),
+                    OwnedRecorder::OwnerMaintenance(r) => {
+                        crate::installed_maintenance_wire::register(r, &self.input)
+                            .map_err(fixed)?
+                    }
+                    OwnedRecorder::Extraction(_) | OwnedRecorder::OwnerReflector(_) => {
+                        return Err(fixed("INVALID_REQUEST"))
+                    }
                 };
                 Ok(Continuation {
                     reply,
@@ -182,6 +199,46 @@ impl Task for RecorderTask {
         }))
     }
 }
+pub struct InstalledReflectorTask {
+    input: String,
+}
+impl Task for InstalledReflectorTask {
+    type Output = (
+        String,
+        om_core::recording::owner_reflector::OwnerReflectorRecorder,
+    );
+    type JsValue = JsObject;
+    fn compute(&mut self) -> Result<Self::Output> {
+        std::panic::catch_unwind(|| crate::stage_candidate::prepare_owner(&self.input))
+            .unwrap_or(Err("NATIVE_FAILURE"))
+            .map_err(fixed)
+    }
+    fn resolve(&mut self, env: Env, (reply, recorder): Self::Output) -> Result<JsObject> {
+        let mut envelope = env.create_object().map_err(|_| fixed("NATIVE_FAILURE"))?;
+        envelope
+            .set_named_property("reply", reply)
+            .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        // Move the exact constructor-owned recorder. Never reconstruct it from JSON.
+        let holder = NativeRecorder {
+            recorder: Some(OwnedRecorder::OwnerReflector(recorder)),
+        }
+        .into_instance(env)
+        .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        envelope
+            .set_named_property("recorder", holder.as_object(env))
+            .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        Ok(envelope)
+    }
+    fn reject(&mut self, _env: Env, error: Error) -> Result<JsObject> {
+        Err(error)
+    }
+}
+#[napi(js_name = "prepareInstalledReflectorCandidate")]
+pub fn prepare_installed_reflector(value: JsUnknown) -> Result<AsyncTask<InstalledReflectorTask>> {
+    Ok(AsyncTask::new(InstalledReflectorTask {
+        input: crate::source_json::bounded_input(value, om_core::stage_candidate::MAX_WIRE_BYTES)?,
+    }))
+}
 pub struct CreateRecorderTask {
     input: String,
 }
@@ -210,5 +267,50 @@ impl Task for CreateRecorderTask {
 pub fn create_recorder(value: JsUnknown) -> Result<AsyncTask<CreateRecorderTask>> {
     Ok(AsyncTask::new(CreateRecorderTask {
         input: input(value)?,
+    }))
+}
+
+pub struct InstalledMaintenanceTask {
+    input: String,
+}
+impl Task for InstalledMaintenanceTask {
+    type Output = (
+        String,
+        om_core::recording::owner_maintenance::OwnerMaintenanceRecorder,
+    );
+    type JsValue = JsObject;
+    fn compute(&mut self) -> Result<Self::Output> {
+        std::panic::catch_unwind(|| crate::installed_maintenance_wire::prepare(&self.input))
+            .unwrap_or(Err("NATIVE_FAILURE"))
+            .map_err(fixed)
+    }
+    fn resolve(&mut self, env: Env, (reply, recorder): Self::Output) -> Result<JsObject> {
+        let mut envelope = env.create_object().map_err(|_| fixed("NATIVE_FAILURE"))?;
+        envelope
+            .set_named_property("reply", reply)
+            .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        let holder = NativeRecorder {
+            recorder: Some(OwnedRecorder::OwnerMaintenance(recorder)),
+        }
+        .into_instance(env)
+        .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        envelope
+            .set_named_property("recorder", holder.as_object(env))
+            .map_err(|_| fixed("NATIVE_FAILURE"))?;
+        Ok(envelope)
+    }
+    fn reject(&mut self, _env: Env, error: Error) -> Result<JsObject> {
+        Err(error)
+    }
+}
+#[napi(js_name = "prepareInstalledMaintenanceCandidate")]
+pub fn prepare_installed_maintenance(
+    value: JsUnknown,
+) -> Result<AsyncTask<InstalledMaintenanceTask>> {
+    Ok(AsyncTask::new(InstalledMaintenanceTask {
+        input: crate::source_json::bounded_input(
+            value,
+            crate::installed_maintenance_wire::INPUT_BYTES,
+        )?,
     }))
 }

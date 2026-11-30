@@ -50,6 +50,40 @@ async function release(h: ReturnType<typeof harness>, count: number) {
   await h.finishes.until(items => items.length >= count);
 }
 
+for (const mode of ["pre-intake", "binding-error", "missing-boundary", "unsupported-delivery"] as const)
+test(`installed service ${mode}: capture remains scheduled and uncompleted work remains pending`, async () => {
+  const f = await captureFixture({ enabled: true }); await save(f);
+  const store = actualStore(), transport = hostScheduler(false);
+  let verified = 0, selections = 0;
+  const h = harness(f, {
+    loadStore: async () => ({ ...store,
+      async selectInstalledObserver(r) {
+        selections++;
+        if (mode === "binding-error") return { wireVersion: 3, status: "error", code: "READ_BINDING_MISMATCH" };
+        if (mode === "unsupported-delivery") return { wireVersion: 3, status: "ok", scope: r.scope, result: { status: "unsupported_pending_delivery" } };
+        return store.selectInstalledObserver(r);
+      },
+      async readBackfillBoundary(r) { return mode === "missing-boundary" ? { wireVersion: 3, status: "ok", scope: r.scope, result: null } : store.readBackfillBoundary(r); },
+    }),
+    async drive(context) {
+      assert.equal(await context.binding.verifyInstalledExtraction!(context.dispatch.scope), "history_first"); verified++;
+      const checkpoint = await context.access.readCheckpoint();
+      assert.equal(checkpoint.current, "0", "pre-intake proof cannot manufacture examined capture");
+      // This metadata-only driver deliberately does not process saved capture.
+      return "failed";
+    },
+  }, transport);
+  try {
+    h.service.start(); assert.equal(h.service.wake(activation()), true);
+    await transport.jobs[0].run(); assert.equal(h.wakes.items.length, 1);
+    await transport.jobs[1].run(); assert.equal(selections, 1);
+    assert.equal(verified, mode === "pre-intake" ? 1 : 0);
+    assert.deepEqual(h.service.status().work, { availability: "last_observed", liveCount: 0, pendingCount: 1 });
+    assert.equal(transport.jobs.length, 2, "refusal does not self-rearm or discard pending capture");
+    assert.deepEqual(h.diagnostics, mode === "pre-intake" ? [] : ["OM_SERVICE_DRIVE_FAILED"]);
+  } finally { await h.service.dispose(); await f.clean(); }
+});
+
 test("inspection status reports only last validated native counts and preserves held state", async () => {
   const f = await captureFixture(), h = harness(f);
   try {
@@ -281,6 +315,24 @@ test("actual owner defaults to four with a fifth pending, and configured six is 
       await release(h, limit + 1); assert.deepEqual(h.diagnostics, []);
     } finally { if (h) { for (const item of h.drives.items) item.done("failed"); await h.service.dispose(); } await f.clean(); }
   }
+});
+
+test("liveness checks preserve a new wake without refreshing and reject closed attempts", async () => {
+  const f = await captureFixture(); await save(f); const h = harness(f);
+  try {
+    h.service.start(); h.service.wake(activation()); await h.drives.until(items => items.length === 1);
+    const first = h.drives.items[0]; first.context.check();
+    h.service.wake(activation()); await h.wakes.until(items => items.length === 2);
+    first.context.check();
+    first.done("failed"); await h.drives.until(items => items.length === 2);
+    const second = h.drives.items[1];
+    assert.notEqual(second.context.dispatch.attempt, first.context.dispatch.attempt);
+    assert.notEqual(second.context.dispatch.wake, first.context.dispatch.wake);
+    assert.throws(first.context.check); second.context.check();
+    const invalidating = h.service.invalidate(activation());
+    assert.throws(second.context.check);
+    second.done("failed"); await invalidating;
+  } finally { for (const drive of h.drives.items) drive.done("failed"); await h.service.dispose(); await f.clean(); }
 });
 
 test("repeated arrivals coalesce, refresh retains cleanup wake, stale finish cannot remove next attempt", async () => {

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createProvider, marker, reflection, seedPrompt } from '../tests/host/alpha/provider.mjs';
 import { archive, provenance, retired, savedSelection, carrierFormatter, compactReduction, installedCore } from '../tests/host/alpha/readback.mjs';
 import { delivered, preserved, recalled, nativeFallback } from '../tests/host/alpha/oracles.mjs';
+import { responseMessages } from '../tests/host/alpha/responses-wire.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -112,7 +113,7 @@ try {
     for (const dir of ['home','tmp','config','cache','data','state','workspace','worker-workspace','observer']) await mkdir(path.join(root,dir),{mode:0o700});
     await writeFile(receiptPath,'',{mode:0o600});
     const p=await port(), model=id=>({id,name:'Canned loopback alpha model',reasoning:false,input:['text'],contextWindow:32768,maxTokens:16384,cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
-    const config={memory:{search:{provider:'none'}},logging:{file:path.join(root,'state/openclaw.log')},gateway:{mode:'local',bind:'loopback',port:p,auth:{mode:'token',token:randomUUID()},controlUi:{enabled:false}},browser:{enabled:false},discovery:{mdns:{mode:'off'}},update:{checkOnStart:false},cron:{enabled:false},agents:{ownership:'explicit',defaults:{workspace:path.join(root,'workspace'),model:{primary:'om-alpha-source/synthetic-source',fallbacks:[]},systemAgent:{agentId:'main'},thinkingDefault:'off',contextPruning:{mode:'off'}},entries:{main:{workspace:path.join(root,'workspace'),tools:{byProvider:{'om-alpha-source':{allow:['om_recall']},'om-alpha-worker':{allow:['validate_source_entry_ids','record_observations','validate_supporting_observation_ids','record_reflections']}}}},'om-fixture-worker':{workspace:path.join(root,'worker-workspace'),contextInjection:'never',model:{primary:'om-alpha-worker/synthetic-http',fallbacks:[]}}}},tools:{toolSearch:false},models:{mode:'replace',providers:Object.fromEntries([['om-alpha-source','synthetic-source'],['om-alpha-worker','synthetic-http']].map(([name,id])=>[name,{baseUrl:'http://127.0.0.1:9/v1',api:'openai-completions',apiKey:'disposable-canned-no-real-credential',models:[model(id)]}]))},plugins:{allow:['observational-memory','om-alpha-observer'],load:{paths:[path.join(root,'observer')]},entries:{'om-alpha-observer':{enabled:true,hooks:{allowConversationAccess:true}}}}};
+    const config={memory:{search:{provider:'none'}},logging:{file:path.join(root,'state/openclaw.log')},gateway:{mode:'local',bind:'loopback',port:p,auth:{mode:'token',token:randomUUID()},controlUi:{enabled:false}},browser:{enabled:false},discovery:{mdns:{mode:'off'}},update:{checkOnStart:false},cron:{enabled:false},agents:{ownership:'explicit',defaults:{workspace:path.join(root,'workspace'),model:{primary:'om-alpha-source/synthetic-source',fallbacks:[]},systemAgent:{agentId:'main'},thinkingDefault:'off',contextPruning:{mode:'off'}},entries:{main:{workspace:path.join(root,'workspace'),tools:{byProvider:{'om-alpha-source':{allow:['om_recall']},'om-alpha-worker':{allow:['validate_source_entry_ids','record_observations','validate_supporting_observation_ids','record_reflections']}}}},'om-fixture-worker':{workspace:path.join(root,'worker-workspace'),contextInjection:'never',model:{primary:'om-alpha-worker/synthetic-http',fallbacks:[]}}}},tools:{toolSearch:false},models:{mode:'replace',providers:Object.fromEntries([['om-alpha-source','synthetic-source'],['om-alpha-worker','synthetic-http']].map(([name,id])=>[name,{baseUrl:'http://127.0.0.1:9/v1',api:'openai-responses',apiKey:'disposable-canned-no-real-credential',models:[model(id)]}]))},plugins:{allow:['observational-memory','om-alpha-observer'],load:{paths:[path.join(root,'observer')]},entries:{'om-alpha-observer':{enabled:true,hooks:{allowConversationAccess:true}}}}};
     await cp(new URL('../tests/host/alpha/observer.mjs',import.meta.url),path.join(root,'observer/index.mjs'));
     await writeFile(path.join(root,'observer/package.json'),JSON.stringify({name:'om-alpha-observer',version:'0.0.0',type:'module',openclaw:{extensions:['./index.mjs']}}));
     await writeFile(path.join(root,'observer/openclaw.plugin.json'),JSON.stringify({id:'om-alpha-observer',name:'Passive alpha observer',configSchema:{type:'object',additionalProperties:false,properties:{}}}));
@@ -150,13 +151,16 @@ try {
   if(args[4]!=='--prepare-only') {
     // Instrumentation is separate from the installed production package.
     await cp(new URL('../tests/host/alpha/observer.mjs',import.meta.url),path.join(root,'observer/index.mjs'));
-    await writeFile(path.join(root,'fixture-inputs.json'),JSON.stringify(await Promise.all(['scripts/qualify-alpha.mjs','tests/host/alpha/provider.mjs','tests/host/alpha/observer.mjs','tests/host/alpha/readback.mjs','tests/host/alpha/oracles.mjs'].map(async name => ({path:name,sha256:sha(await readFile(new URL(`../${name}`,import.meta.url)))})))),{mode:0o600});
+    await writeFile(path.join(root,'fixture-inputs.json'),JSON.stringify(await Promise.all(['scripts/qualify-alpha.mjs','tests/host/alpha/provider.mjs','tests/host/alpha/observer.mjs','tests/host/alpha/readback.mjs','tests/host/alpha/oracles.mjs','tests/host/alpha/responses-wire.mjs'].map(async name => ({path:name,sha256:sha(await readFile(new URL(`../${name}`,import.meta.url)))})))),{mode:0o600});
     // One journey per instance. A failed started instance is evidence, not replayable.
     await writeFile(path.join(root,'journey-started.json'),JSON.stringify({started:Date.now(),tarballSha256:prepared.tarballSha256}),{flag:'wx',mode:0o600});
     provider=createProvider({root,rows,record,phase:()=>activePhase,fail});
     await new Promise((r,j)=>{provider.server.once('error',j);provider.server.listen(0,'127.0.0.1',r);});
     const config=JSON.parse(await readFile(env.OPENCLAW_CONFIG_PATH,'utf8'));
-    for(const p of Object.values(config.models.providers))p.baseUrl=`http://127.0.0.1:${provider.server.address().port}/v1`;
+    for(const p of Object.values(config.models.providers)) {
+      assert.equal(p.api,'openai-responses','responses_only_alpha_configuration');
+      p.baseUrl=`http://127.0.0.1:${provider.server.address().port}/v1`;
+    }
     await writeFile(env.OPENCLAW_CONFIG_PATH,JSON.stringify(config,null,2),{mode:0o600});
     await writeFile(path.join(root,'tested-config.json'),JSON.stringify(config,null,2),{mode:0o600});
     await start();
@@ -193,13 +197,13 @@ try {
     const hook=rows().filter(r=>r.kind==='llm_input'&&r.context.agentId==='main'&&r.event.prompt.includes('OM_ALPHA_CURRENT_EXCHANGE')).at(-1);assert.ok(hook);
     // Final model-visible user content is decisive, not the initial hook's
     // system addition or serialized tools/metadata. Preserve it before assertions.
-    Object.assign(contextEvidence,{hook,finalWire:contextRequest.body,httpOrder:contextRequest.order,httpSha256:contextRequest.sha256});
+    Object.assign(contextEvidence,{hook,finalWire:contextRequest.body,httpOrder:contextRequest.order,httpSha256:contextRequest.sha256,responseChain:provider.requests.filter(r=>r.order<contextRequest.order)});
     await persistContext(); // Keep independent selection and actual input even if an assertion fails.
-    const delivery=delivered(hook,contextRequest.body,{selection,projectionCarrier:await carrierFormatter(installed),removed:seedPrompt,suffix:'OM_ALPHA_UNCOVERED_SUFFIX',current:'OM_ALPHA_CURRENT_EXCHANGE'});
-    assert.ok(contextRequest.body.messages.every(m=>!JSON.stringify(m.content).includes('OM_ALPHA_ANSWER_SEED')));
+    const delivery=delivered(hook,contextRequest.body,{selection,projectionCarrier:await carrierFormatter(installed),removed:seedPrompt,suffix:'OM_ALPHA_UNCOVERED_SUFFIX',current:'OM_ALPHA_CURRENT_EXCHANGE',requests:provider.requests});
+    assert.ok(responseMessages(contextRequest.body,provider.requests).every(m=>!m.content.includes('OM_ALPHA_ANSWER_SEED')));
     const after=await archive(installed,path.join(root,'state'),key,seed.sessionId);
     assert.ok(after.snapshot.capture.targets[0].messagesJson.includes(marker));
-    const costReduction=await compactReduction(installed,selection,originalsBefore,contextRequest.body);
+    const costReduction=await compactReduction(installed,selection,originalsBefore,contextRequest.body,provider.requests);
     Object.assign(contextEvidence,{delivery,costReduction,afterSnapshot:after.snapshot}); await persistContext();
     criteria.A3={status:'manual_compact_delivery_and_preservation_passed',evidence:'context-evidence.json: complete native original/digest preservation, exact selected saved carrier once in final user text, replaced processed prompt, ordered suffix/current wire',limits:'Manual public compact path, not overflow recovery. No uniqueness assumption about assembly callbacks.'};
     await turn(key,'own',`OM_ALPHA_OWN id=${rootId}`);

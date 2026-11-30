@@ -77,10 +77,25 @@
       "types": "./dist/stage-candidate.d.ts",
       "default": "./dist/stage-candidate.js"
     },
+    "./owner-maintenance-finalization": {
+      "development": "./src/owner-maintenance-finalization.ts",
+      "types": "./dist/owner-maintenance-finalization.d.ts",
+      "default": "./dist/owner-maintenance-finalization.js"
+    },
+    "./owner-maintenance-recording-wire": {
+      "development": "./src/owner-maintenance-recording-wire.ts",
+      "types": "./dist/owner-maintenance-recording-wire.d.ts",
+      "default": "./dist/owner-maintenance-recording-wire.js"
+    },
     "./maintenance-candidate": {
       "development": "./src/maintenance-candidate.ts",
       "types": "./dist/maintenance-candidate.d.ts",
       "default": "./dist/maintenance-candidate.js"
+    },
+    "./owner-memory-view": {
+      "development": "./src/owner-memory-view.ts",
+      "types": "./dist/owner-memory-view.d.ts",
+      "default": "./dist/owner-memory-view.js"
     },
     "./memory-view": {
       "development": "./src/memory-view.ts",
@@ -126,6 +141,21 @@
       "development": "./src/stage-store-wire.ts",
       "types": "./dist/stage-store-wire.d.ts",
       "default": "./dist/stage-store-wire.js"
+    },
+    "./historical-fragment": {
+      "development": "./src/historical-fragment.ts",
+      "types": "./dist/historical-fragment.d.ts",
+      "default": "./dist/historical-fragment.js"
+    },
+    "./historical-fragment-wire": {
+      "development": "./src/historical-fragment-wire.ts",
+      "types": "./dist/historical-fragment-wire.d.ts",
+      "default": "./dist/historical-fragment-wire.js"
+    },
+    "./historical-source-input": {
+      "development": "./src/historical-source-input.ts",
+      "types": "./dist/historical-source-input.d.ts",
+      "default": "./dist/historical-source-input.js"
     },
     "./memory-record-wire": {
       "development": "./src/memory-record-wire.ts",

@@ -32,6 +32,14 @@ for (const kind of ["observation","reflection"] as const) test(`actual scoped ${
   try {
     const before = await readFile(f.f.databasePath), checkpoint = await f.scoped.readCheckpoint();
     f.scenario(async c => {
+      assert.equal(c.p.agentId,"om-worker");
+      assert.equal(c.p.sessionPersistence,"detached");
+      assert.equal(c.p.terminalReplyExpectation,"optional");
+      assert.equal(c.p.sessionId,c.p.runId);
+      assert.equal(c.p.sessionKey,`agent:om-worker:om-worker:${c.p.runId}`);
+      for (const field of ["sandboxAgentId","sandboxSessionKey","sessionTarget","sessionFile","sessionManager"]) assert.equal(field in c.p,false,field);
+      const names = ["search_memory","read_memory",`validate_${kind}_maintenance`,`record_${kind}_maintenance`];
+      assert.deepEqual(c.p.toolsAllow,names); assert.deepEqual(c.p.toolExecutionAllow,names);
       const ids = kind === "observation" ? ["one","two"] : ["r1","r2"];
       const read = await c.call("read_memory",{ ids }); assert.equal(read.status,"ok"); assert.equal(read.cut,f.request.snapshot.cut);
       let cursor = read.cursor; let source = read.page.nodes.some((n: any) => n.kind === "source" && n.status === "ok");
@@ -39,13 +47,17 @@ for (const kind of ["observation","reflection"] as const) test(`actual scoped ${
       assert.equal(source,true);
       assert.equal(await c.call(`record_${kind}_maintenance`,{ outcome: "complete",additions: [],changes: [],bad: true }),"invalid_tool_arguments");
       const recorded = await c.call(`record_${kind}_maintenance`,{ outcome: "complete",additions: [{ localKey: "new",text: "Combined unadmitted draft",importance: "high",proposedClassification: { state: "not_configured" },parentIds: ids }],changes: [] });
-      assert.equal(recorded.status,"complete"); c.turn([{ type: "text",text: "done" }]); return c.finish();
+      assert.equal(recorded.status,"complete");
+      c.turn([{ type: "thinking",thinking: "bounded reasoning",thinkingSignature: '{"encrypted_content":"synthetic opaque replay"}',
+        openclawReasoningReplay: { v: 1,source: "openai-responses",provider: c.p.provider,api: "openai-responses",model: c.p.model,sessionHash: "synthetic-hash" } },
+        { type: "text",text: "done\nsource",textSignature: '{ "v": 1, "id": "msg_done", "phase": "final_answer", "sources": "\\nsource" }' }],m => { m.usage.reasoningTokens = 10; });
+      return c.finish();
     });
     const r = await f.run(); assert.equal(r.status,"finished",JSON.stringify(r)); if (r.status !== "finished") assert.fail();
     assert.equal(r.result.status,"draft"); if (r.result.status !== "draft") assert.fail();
     assert.equal(r.result.additions.length,1); assert.equal("id" in r.result.additions[0],false);
     assert.equal(r.fullReads.length,2); assert.ok(r.sourceHeaders.length); assert.ok(r.deliveredManifest.some(m => m.kind === "source"));
-    assert.equal(r.accounting.correspondence,"retained-content-profile-assumption"); assert.ok(r.accounting.calls >= 4);
+    assert.equal(r.accounting.correspondence,"retrospective-retained-responses-representation"); assert.ok(r.accounting.calls >= 4);
     assert.ok(Object.isFrozen(r.fullReads[0].record)); assert.ok(Object.isFrozen(r.deliveredManifest));
     assert.equal(JSON.stringify(r.accounting).includes("Combined unadmitted draft"),false);
     assert.deepEqual(await f.scoped.readCheckpoint(),checkpoint); assert.deepEqual(await readFile(f.f.databasePath),before);
@@ -157,7 +169,9 @@ test("missing/changed messages, unavailable intermediate usage, budget/ID/unsupp
     async c => { await c.call("record_observation_maintenance",{ outcome: "complete",additions: [],changes: [] },{ observe: false }); return c.finish(); },
     async c => { await c.call("record_observation_maintenance",{ outcome: "complete",additions: [],changes: [] },{ mutate: m => { m.content[0].text += "changed"; } }); return c.finish(); },
     async c => { await c.call("record_observation_maintenance",{ outcome: "complete",additions: [],changes: [] }); c.turn([{ type: "text",text: "bad intermediate" }],m => { m.usage.usageReport.state = "unavailable"; m.usage.contextUsage.state = "unavailable"; }); c.turn([{ type: "text",text: "later available cannot repair" }]); return c.finish(); },
-    async c => { c.turn([{ type: "thinking",thinking: "unknown" }]); return c.finish(); },
+    async c => { c.turn([{ type: "thinking",thinking: "unknown",redacted: true }]); return c.finish(); },
+    async c => { c.turn([{ type: "text",text: "legacy API" }],m => { m.api = "openai-completions"; }); return c.finish(); },
+    async c => { c.turn([{ type: "text",text: "incomplete" }],m => { m.diagnostics[0].details.incompleteReason = "max_output_tokens"; }); return c.finish(); },
     async c => { c.turn([{ type: "text",text: "benign" }],m => { m.diagnostics = [{ type: "reasoning_suppressed" }]; }); return c.finish(); },
     async c => { c.turn([{ type: "text",text: "x".repeat(128*1024+1) }]); return c.finish(); },
     async c => { c.turn([{ type: "toolCall",id: "same-id",name: "search_memory",arguments: { query: "one" } },{ type: "toolCall",id: "sameid",name: "search_memory",arguments: { query: "two" } }]); return c.finish(); },
@@ -232,8 +246,8 @@ test("native weighted Unicode arithmetic, strict injectivity inputs and finite s
   assert.equal(nativeWeightedChars("雪".repeat(100)),400);
   assert.deepEqual(nativeResultLimits(32768),{ live: 16000,raw: 32768,history: 64000 });
   assert.equal(nativeResultLimits(99999).live,16000); assert.equal(nativeResultLimits(100000).live,32000); assert.equal(nativeResultLimits(200000).live,64000);
-  assert.equal(projectedToolId("abc-def"),"abcdef"); assert.equal(projectedToolId("a".repeat(41)),"a".repeat(40));
-  for (const id of ["---","call_abc","toolu_abc","functions.test:1"]) assert.throws(() => projectedToolId(id));
+  assert.equal(projectedToolId("call_abc-def|fc_item"),"call_abc-def"); assert.equal(projectedToolId("call_"+"a".repeat(59)),"call_"+"a".repeat(59));
+  for (const id of ["---","abc","call_","call_"+"a".repeat(60),"toolu_abc","functions.test:1"]) assert.throws(() => projectedToolId(id));
   const schema = { type: "object",properties: { limit: { type: "integer",minimum: 1,maximum: 8 } },required: [] };
   for (const limit of [0,9,1.1,Infinity]) assert.throws(() => prepareStageArguments(schema,{ limit }),/invalid_tool_arguments/);
   assert.equal(prepareStageArguments(schema,{ limit: 8 }).limit,8);

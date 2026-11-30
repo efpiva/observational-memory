@@ -18,6 +18,7 @@ import type { EvidenceTimestamp } from "@efpiva/observational-memory/recording-w
 import { recordReadManifest, sourceReadManifest } from "./recall-reader.ts";
 import type { MemoryRecord, RuntimeScope } from "@efpiva/observational-memory/runtime-store";
 import { canonical, inputHash } from "./worker-input.ts";
+import { RESPONSES_PROFILE, verifyResponsesReceipt } from "./responses-evidence.ts";
 import type { NativeMaintenanceResult, NativeStageOptions, createNativeStageWorkers } from "./workers.ts";
 
 export type MaintenancePassCode = "OM_MAINTENANCE_PREPARATION_REFUSED" | "OM_MAINTENANCE_WORKER_REFUSED" | "OM_MAINTENANCE_EVIDENCE_REFUSED"
@@ -159,10 +160,12 @@ export function createMaintenancePass(options: {
         || receipt?.version !== 1 || receipt.profile !== "openclaw-2026.11.5-llm-input-v1" || receipt.promptVersion !== candidate.promptVersion
         || receipt.bodyHash !== inputHash(candidate.body) || receipt.bodyChars !== candidate.body.length
         || receipt.manifestHash !== inputHash(JSON.stringify(candidate.inputInventory))
-        || retrospective?.version !== 1 || retrospective.profile !== "openclaw-2026.11.5-standard-http-strict40-v1"
-        || retrospective.correspondence !== "retained-content-profile-assumption" || !retrospective.observations?.length
+        || retrospective?.version !== 1 || retrospective.profile !== RESPONSES_PROFILE
+        || retrospective.correspondence !== "retrospective-retained-responses-representation" || !retrospective.observations?.length
         || retrospective.calls < 1 || retrospective.toolCalls < 1
-        || retrospective.nativeInitialEstimatedTokens !== receipt.budget.estimatedPromptTokens) refuse("OM_MAINTENANCE_EVIDENCE_REFUSED");
+        || retrospective.nativeInitialEstimatedTokens !== receipt.budget.estimatedPromptTokens
+        || !verifyResponsesReceipt(result.responses, receipt) || result.responses.calls !== retrospective.calls
+        || result.responses.contextTokenBudget !== retrospective.contextTokenBudget) refuse("OM_MAINTENANCE_EVIDENCE_REFUSED");
       // Reuse the strict recorder reply validator with wire scopes restored.
       const wireRef = (r: FullReadReference) => ({ ...r, scope: { ...r.scope, nativeGeneration: r.scope.nativeGeneration ?? null } });
       const rawDraft = result.result;
@@ -217,7 +220,8 @@ export function createMaintenancePass(options: {
         if (batch) return observed({ status: batch.outcome === "completed" ? "saved" : "no_progress", batch });
       } else if (attempt && completePolicy && completeManifest) {
         // Only a known prepublication failure, under all known delivered input.
-        // Denied authority may leave the started attempt consumed.
+        // Denied authority may leave the attempt started. Only a later ordinary
+        // wake with fresh authorization can replace that unpublished attempt.
         try {
           await storage(completePolicy);
           await completePolicy.guard({ action: "commit", manifest: completeManifest }, access => {

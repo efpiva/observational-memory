@@ -122,6 +122,7 @@ enum Kind {
     Prepare,
     Stage,
     MemoryView,
+    HistoricalFragment,
 }
 pub struct JsonTask {
     input: String,
@@ -136,6 +137,7 @@ impl Task for JsonTask {
             Kind::Prepare => prepare(&self.input),
             Kind::Stage => crate::stage_candidate::prepare(&self.input),
             Kind::MemoryView => crate::memory_view::prepare(&self.input),
+            Kind::HistoricalFragment => crate::historical_fragment_wire::execute(&self.input),
         })
         .unwrap_or(Err("NATIVE_FAILURE"));
         Ok(result.unwrap_or_else(|code| {
@@ -162,12 +164,21 @@ pub fn prepare_stage_candidate_wire(request_json: JsUnknown) -> Result<AsyncTask
 pub fn prepare_memory_view_wire(request_json: JsUnknown) -> Result<AsyncTask<JsonTask>> {
     task(request_json, Kind::MemoryView)
 }
+#[napi(js_name = "historicalFragmentCommand")]
+pub fn historical_fragment_command(request_json: JsUnknown) -> Result<AsyncTask<JsonTask>> {
+    task(request_json, Kind::HistoricalFragment)
+}
 fn task(request_json: JsUnknown, kind: Kind) -> Result<AsyncTask<JsonTask>> {
     let limit = match kind {
         Kind::Stage => om_core::stage_candidate::MAX_WIRE_BYTES,
         Kind::MemoryView => crate::memory_view::WIRE_BYTES,
+        Kind::HistoricalFragment => crate::historical_fragment_wire::REQUEST_BYTES,
         _ => WIRE_BYTES,
     };
+    let input = bounded_input(request_json, limit)?;
+    Ok(AsyncTask::new(JsonTask { input, kind }))
+}
+pub(crate) fn bounded_input(request_json: JsUnknown, limit: usize) -> Result<String> {
     if request_json
         .get_type()
         .map_err(|_| fixed("NATIVE_FAILURE"))?
@@ -190,5 +201,5 @@ fn task(request_json: JsUnknown, kind: Kind) -> Result<AsyncTask<JsonTask>> {
     if input.len() > limit {
         return Err(fixed("CANNOT_FIT"));
     }
-    Ok(AsyncTask::new(JsonTask { input, kind }))
+    Ok(input)
 }

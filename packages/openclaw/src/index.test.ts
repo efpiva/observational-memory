@@ -12,6 +12,9 @@ import { createRuntimeStore } from "@efpiva/observational-memory/runtime-store";
 import { hostScheduler } from "./service-test-scheduler.ts";
 import { createSessionAccess } from "./host/session-access.ts";
 import { STAGE_TOOL_NAMES, MAINTENANCE_TOOL_NAMES } from "./workers.ts";
+import { createStageDriver } from "./stage-driver.ts";
+import type { RegistrationDependencies } from "./index.ts";
+import type { StageWorkerRefusalDetail } from "./stage-publication.ts";
 const actualBinding = () => loadNativeBinding(addonPath);
 
 test("manifest retains the existing complete default-off config schema", async () => {
@@ -238,19 +241,19 @@ test("registration forwards sanitized checkpoint and capture diagnostics through
         const site = operation === "capture" ? "capture_execution" : "reader_acquisition";
         callback?.(JSON.stringify({ version: 1, layer: "native", operation, site, sqliteCode: 5, private: "SQL/path/content" }));
         callback?.(JSON.stringify({ version: 1, layer: "native", operation, site, sqliteCode: null }));
-        return JSON.stringify({ wireVersion: 2, status: "error", code: "STORAGE_FAILURE" });
+        return JSON.stringify({ wireVersion: 3, status: "error", code: "STORAGE_FAILURE" });
       }, sink);
       runtime = runtimeStore;
       return { ...actualBinding(), runtimeStore };
     } });
     const request = { databasePath: "/synthetic/memory.sqlite", scope: { hostNamespace: "host", persistenceDomain: "domain", agentId: "agent", nativeStoreId: "native", sessionKey: "key", sessionId: "session", lineageId: "lineage", nativeGeneration: null, pluginScopeEpoch: "epoch" } };
-    assert.deepEqual(await runtime!.readCheckpoint(request), { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" });
+    assert.deepEqual(await runtime!.readCheckpoint(request), { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" });
     const { agentId, nativeStoreId, sessionKey, sessionId, nativeGeneration } = request.scope;
     const anchor = { agentId, nativeStoreId, sessionKey, sessionId, nativeGeneration, entryId: "entry", sequence: null, effectiveParentId: null, messagePosition: null, idempotencyKey: null };
     assert.deepEqual(await runtime!.capture({ ...request, captureFormat: "delivered-messages-json-v1", messagesJson: "[]", target: {
       advancementId: "A", owner: { engineId: "engine", pluginId: null }, admission: { anchor, logicalTurnId: "turn", role: "user" }, terminal: anchor,
       deliveredMessagesDigest: { scheme: "delivered-messages-json-v1-sha256", value: "0".repeat(64) },
-    } }), { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" });
+    } }), { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" });
     assert.deepEqual(warnings.map(line => { assert.ok(line.startsWith("OM_STORE_DIAGNOSTIC ")); return JSON.parse(line.slice("OM_STORE_DIAGNOSTIC ".length)); }), [
       { version: 1, layer: "native", operation: "read_checkpoint", site: "reader_acquisition", sqliteCode: null },
       { version: 1, layer: "typescript", operation: "read_checkpoint", site: "reply_refused", code: "STORAGE_FAILURE" },
@@ -258,6 +261,48 @@ test("registration forwards sanitized checkpoint and capture diagnostics through
       { version: 1, layer: "typescript", operation: "capture", site: "reply_refused", code: "STORAGE_FAILURE" },
     ]);
     assert.ok(warnings.every(line => !line.includes("private") && !line.includes("SQL/path/content")));
+  } finally { await f.registrations.dispose?.(); await f.clean(); }
+});
+
+for (const throwing of [false, true]) test(`registration createDrive forwards worker detail through captured ${throwing ? "throwing" : "receiving"} logger without publication`, async () => {
+  const f = await captureFixture(), transport = hostScheduler(false), warnings: string[] = [], outcomes: string[] = [];
+  let commits = 0, diagnostic: Parameters<NonNullable<RegistrationDependencies["createDrive"]>>[0]["diagnostic"] | undefined;
+  try {
+    const logger = { warn(line: string) { assert.equal(this, logger); warnings.push(line); if (throwing) throw Error("SECRET-LOGGER"); } };
+    (f.api as any).logger = logger;
+    const binding = actualBinding(), store = binding.runtimeStore;
+    registerCapturePlugin(f.api, { environment: target, loadSdk: async () => f.sdk,
+      loadBinding: () => ({ ...binding, runtimeStore: { ...store,
+        async commitObserver(request) { commits++; return store.commitObserver(request); },
+        async commitReflector(request) { commits++; return store.commitReflector(request); },
+      } }),
+      createDrive(context) {
+        diagnostic = context.diagnostic;
+        const drive = createStageDriver({ binding: context.binding, diagnostic: context.diagnostic,
+          workers: { async runStage() { return { status: "error", code: "UNCLEAN_TERMINAL" }; } } });
+        return async input => { const outcome = await drive(input); outcomes.push(outcome); return outcome; };
+      } });
+    await f.registrations.service.start({ scheduler: transport.scheduler });
+    await f.registrations.engine.factory().commitTurn({ ...f.turn(), messages: [{ role: "user", content: "synthetic supported source" }, { role: "assistant", content: [{ type: "text", text: "synthetic answer" }] }] });
+    await transport.jobs[0].run(); await transport.jobs[1].run();
+    assert.deepEqual(outcomes, ["failed"]); assert.equal(commits, 0);
+    assert.equal(warnings.length, 1); assert.ok(warnings[0].startsWith("OM_STAGE_WORKER_REFUSED "), warnings[0]);
+    const detail = JSON.parse(warnings[0].slice("OM_STAGE_WORKER_REFUSED ".length));
+    assert.equal(detail.workerCode, "UNCLEAN_TERMINAL"); assert.equal(detail.stage, "observer"); assert.equal(detail.branch, "error_result");
+    assert.match(detail.dispatchCorrelation, /^om-stage-dispatch-v1-sha256:[a-f0-9]{64}$/);
+    assert.ok(warnings[0].length < 512); assert.ok(!warnings[0].includes("\n"));
+    // Overrides cannot bypass the logging allowlist or stringify arbitrary objects.
+    diagnostic!("OM_STAGE_WORKER_REFUSED", { ...detail, workerCode: "SECRET-CODE", draftStatus: "SECRET-STATUS", payload: "SECRET-PAYLOAD",
+      toJSON() { throw Error("SECRET-SERIALIZER"); } } as unknown as StageWorkerRefusalDetail);
+    const sanitized = JSON.parse(warnings[1].slice("OM_STAGE_WORKER_REFUSED ".length));
+    assert.equal(sanitized.workerCode, "unrecognized"); assert.equal(sanitized.draftStatus, "unrecognized");
+    const malformed = { ...detail, get branch() { return assert.fail("logger invoked diagnostic getter"); } };
+    diagnostic!("OM_STAGE_WORKER_REFUSED", malformed);
+    diagnostic!("OM_STAGE_WORKER_REFUSED", { ...detail, dispatchCorrelation: "SECRET-CORRELATION" });
+    diagnostic!("OM_STAGE_WORKER_REFUSED", { ...detail, resultStatus: "SECRET-STATUS" });
+    diagnostic!("OM_STAGE_DRIVER_FAILED", detail);
+    assert.deepEqual(warnings.slice(2), ["OM_STAGE_WORKER_REFUSED", "OM_STAGE_WORKER_REFUSED", "OM_STAGE_WORKER_REFUSED", "OM_STAGE_DRIVER_FAILED"]);
+    assert.ok(warnings.every(line => !line.includes("SECRET"))); assert.equal(commits, 0);
   } finally { await f.registrations.dispose?.(); await f.clean(); }
 });
 
@@ -285,6 +330,58 @@ test("registration binds reset diagnostics to the host logger without exposing f
     const stopped = f.registrations.dispose?.(); recovery.release(); await stopped; await f.clean();
   }
 });
+test("live-only default and explicit false reach normal native initialization without a backfill path", async () => {
+  const f = await captureFixture();
+  try {
+    for (const backfill of [undefined, { enabled: false }]) {
+      f.api.pluginConfig.backfill = backfill;
+      const reached = Error("synthetic native-loader sentinel"), effects: string[] = [];
+      assert.throws(() => registerCapturePlugin(f.api, { environment: target,
+        createTelemetry(enabled) { assert.equal(enabled, false); effects.push("telemetry"); return {} as ReturnType<typeof createTelemetry>; },
+        loadBinding() { effects.push("native-loader"); throw reached; },
+        loadSdk() { assert.fail("SDK loading during registration"); },
+        createDrive() { assert.fail("drive construction after failed native initialization"); },
+      }), error => error === reached);
+      assert.deepEqual(effects, ["telemetry", "native-loader"]);
+      assert.deepEqual(f.registrations, {}); assert.deepEqual(f.lookups, []);
+      assert.deepEqual(await readdir(f.stateRoot), []);
+    }
+  } finally { await f.clean(); }
+});
+
+test("backfill opt-in still refuses unsupported profiles before native loading or registration", async () => {
+  const f = await captureFixture({ enabled: true });
+  try {
+    f.api.runtime.version = "unsupported";
+    for (const register of [() => definition.register(f.api), () => registerCapturePlugin(f.api),
+      () => registerCapturePlugin(f.api, { environment: target,
+        loadBinding() { assert.fail("native loading before profile selection"); },
+        createDrive() { assert.fail("drive override before profile selection"); },
+      })]) {
+      assert.throws(register, /^Error: OM_UNSUPPORTED_TARGET$/);
+      assert.deepEqual(f.registrations, {}); assert.deepEqual(f.lookups, []);
+    }
+    assert.deepEqual(await readdir(f.stateRoot), []);
+  } finally { await f.clean(); }
+});
+
+test("disabled nested backfill opt-in is inert while invalid config still refuses before host effects", () => {
+  const effects: string[] = [];
+  function api(pluginConfig: unknown) {
+    return new Proxy({ id: "observational-memory", pluginConfig }, { get(target, key) {
+      if (key === "id" || key === "pluginConfig") return target[key];
+      effects.push(String(key)); throw Error("unexpected host access");
+    } });
+  }
+  for (const input of [undefined, { backfill: { enabled: true } }, { enabled: undefined, backfill: { enabled: true } },
+    { enabled: false, backfill: { enabled: true } }]) assert.equal(definition.register(api(input)), undefined);
+  for (const input of [{ enabled: false, backfill: { enabled: "true" } }, { enabled: false, backfill: { enabled: null } },
+    { enabled: true, backfill: { enabled: true } }, { enabled: false, backfill: { enabled: true, unexpected: "private detail" } }]) {
+    assert.throws(() => definition.register(api(input)), /^Error: OM_CAPTURE_REFUSED$/);
+  }
+  assert.deepEqual(effects, []);
+});
+
 test("disabled and unsupported registration has no native loading or registration effects", async () => {
   const f = await captureFixture();
   try {

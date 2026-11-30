@@ -2,11 +2,22 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
 import { array } from "@efpiva/observational-memory/recording-wire";
-import type { StageCandidateResult } from "@efpiva/observational-memory/stage-candidate";
+import type { OwnerOrientationBinding, StageCandidateResult } from "@efpiva/observational-memory/stage-candidate";
+import type { OwnerMaintenanceBinding, OwnerMaintenanceCandidate, OwnerReflectorCandidate } from "@efpiva/observational-memory/bridge";
 import type { MaintenanceCandidateResult } from "@efpiva/observational-memory/maintenance-candidate";
 
 type Data = Record<string, any>;
-type Candidate = Pick<Extract<StageCandidateResult | MaintenanceCandidateResult, { status: "candidate" }>,  "systemPrompt" | "body" | "tools" | "inputInventory" | "promptVersion">;
+type Candidate = Pick<Extract<StageCandidateResult | MaintenanceCandidateResult, { status: "candidate" }>, "systemPrompt" | "body" | "tools" | "inputInventory" | "promptVersion"> & { readonly ownerOrientationBinding?: OwnerOrientationBinding } | OwnerReflectorCandidate | OwnerMaintenanceCandidate;
+/** Stage names overlap legacy maintenance. Only the constructor profile selects this path. */
+const isMaintenance = (candidate: Candidate): candidate is OwnerMaintenanceCandidate => {
+  const request = inputFields(candidate, ["recorderRequest"]).recorderRequest;
+  if (request === undefined || inputFields(request, ["profile"]).profile !== "installed_owner_maintenance_v1") return false;
+  const kind = inputFields(inputFields(request, ["binding"]).binding, ["recordKind"]).recordKind;
+  const fields = inputFields(candidate, ["stage", "promptVersion"]);
+  if ((kind !== "observation" && kind !== "reflection") || fields.stage !== `${kind}_maintenance` || fields.promptVersion !== `om-${kind}-maintenance-v1`) invalid();
+  return true;
+};
+const isReflector = (candidate: Candidate): candidate is OwnerReflectorCandidate => "stage" in candidate && candidate.stage === "installed_reflector";
 function invalid(): never { throw new Error("OM_UNSUPPORTED_INPUT"); }
 export const inputHash = (s: string): string => createHash("sha256").update(s).digest("hex");
 /** Read only named own data properties. In particular, never inspect native tool methods
@@ -110,10 +121,20 @@ export interface PreparedObservation {
   readonly observationHash: string;
 }
 export interface PreparedInputReceipt extends PreparedObservation {
-  readonly version: 1; readonly profile: "openclaw-2026.11.5-llm-input-v1"; readonly promptVersion: string;
+  readonly version: 1; readonly profile: "openclaw-2026.11.5-llm-input-v1" | "openclaw-2026.11.5-installed-observer-input-v1" | "openclaw-2026.11.5-installed-reflector-input-v1" | "openclaw-2026.11.5-installed-maintenance-input-v1"; readonly promptVersion: string;
   readonly agentId: string; readonly runId: string; readonly requestedSessionId: string;
   readonly effectiveSessionId: string; readonly sessionKey: string;
   readonly budget: Readonly<Record<string, number | string | boolean>>;
+}
+export function installedMaintenanceManifestHash(binding: OwnerMaintenanceBinding, inventory: OwnerMaintenanceCandidate["inputInventory"]): string {
+  return inputHash(`om-installed-maintenance-owner-inventory-v1\0${canonical({ binding, inventory })}`);
+}
+export function candidateManifestHash(candidate: Candidate): string {
+  if (isMaintenance(candidate)) return installedMaintenanceManifestHash(candidate.recorderRequest.binding, candidate.inputInventory);
+  if (isReflector(candidate)) return inputHash(`om-installed-reflector-owner-inventory-v1\0${canonical({ page: candidate.recorderRequest.binding, observations: candidate.inputInventory, ownerOrientation: candidate.ownerOrientationBinding })}`);
+  return "ownerOrientationBinding" in candidate
+    ? inputHash(`om-installed-observer-source-owner-inventory-v1\0${canonical({ sources: candidate.inputInventory, ownerOrientation: candidate.ownerOrientationBinding })}`)
+    : inputHash(JSON.stringify(candidate.inputInventory));
 }
 export function observePreparedInput(event: unknown, candidate: Candidate, route?: { provider: string; model: string }): PreparedObservation {
   const e = plainData(event, ["runId", "sessionId", "provider", "model", "systemPrompt", "prompt", "historyMessages", "imagesCount", "tools"]);
@@ -137,7 +158,7 @@ export function observePreparedInput(event: unknown, candidate: Candidate, route
   }).sort((a, b) => a.name.localeCompare(b.name));
   if (new Set(schemas.map(s => s.name)).size !== toolCount || schemas.reduce((n, s) => n + s.schemaChars, 0) > 256 * 1024) invalid();
   const observed = { provider, model, bodyHash: inputHash(candidate.body), bodyChars: candidate.body.length,
-    manifestHash: inputHash(JSON.stringify(candidate.inputInventory)), systemHash: inputHash(system), systemChars: system.length,
+    manifestHash: candidateManifestHash(candidate), systemHash: inputHash(system), systemChars: system.length,
     tools: schemas, temporalCount: time.count, temporalChars: time.chars, timestampPrefix: prompt !== candidate.body };
   return freeze({ ...observed, observationHash: inputHash(JSON.stringify({ ...observed, promptHash: inputHash(prompt), temporalHash: time.digest })) });
 }
@@ -145,6 +166,7 @@ export function observePreparedInput(event: unknown, candidate: Candidate, route
  * an actual observation; they can never manufacture the missing observation. */
 export function correlatePreparedInput(observed: PreparedObservation, native: unknown, candidate: Candidate,
   identity: { agentId: string; runId: string; sessionId: string; sessionKey: string; workspaceDir: string }): PreparedInputReceipt {
+  if (observed.manifestHash !== candidateManifestHash(candidate)) invalid();
   const m = inputFields(inputFields(native, ["meta"]).meta, ["agentMeta", "systemPromptReport", "finalPromptText"]);
   const a = inputFields(m.agentMeta, ["sessionId", "provider", "model", "agentHarnessId", "terminalReceipt", "contextBudgetStatus", "contextTokens"]);
   const effectiveSessionId = text(a.sessionId, 1024), terminal = inputFields(a.terminalReceipt, ["runId", "sessionId", "requested", "effective", "rerouted"]);
@@ -179,6 +201,6 @@ export function correlatePreparedInput(observed: PreparedObservation, native: un
     || b.promptBudgetBeforeReserve !== b.contextTokenBudget - b.effectiveReserveTokens || b.estimatedPromptTokens > b.promptBudgetBeforeReserve
     || b.remainingPromptBudgetTokens !== b.promptBudgetBeforeReserve - b.estimatedPromptTokens || b.overflowTokens !== 0
     || (a.contextTokens !== undefined && a.contextTokens !== b.contextTokenBudget)) invalid();
-  return freeze({ ...observed, version: 1, profile: "openclaw-2026.11.5-llm-input-v1", promptVersion: candidate.promptVersion,
+  return freeze({ ...observed, version: 1, profile: isMaintenance(candidate) ? "openclaw-2026.11.5-installed-maintenance-input-v1" : isReflector(candidate) ? "openclaw-2026.11.5-installed-reflector-input-v1" : "ownerOrientationBinding" in candidate ? "openclaw-2026.11.5-installed-observer-input-v1" : "openclaw-2026.11.5-llm-input-v1", promptVersion: candidate.promptVersion,
     agentId: identity.agentId, runId: identity.runId, requestedSessionId: identity.sessionId, effectiveSessionId, sessionKey: identity.sessionKey, budget: { ...b } });
 }

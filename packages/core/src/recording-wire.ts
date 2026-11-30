@@ -133,7 +133,9 @@ export function validateRecordingError(parsed: unknown, allowed: readonly string
   if (r.index !== undefined && (!Number.isInteger(r.index) || (r.index as number) < 0 || (r.index as number) >= 128)) invalid();
   return { ...recorderFailure(r.code as RecorderCode), ...(r.index === undefined ? {} : { index: r.index as number }) };
 }
-export function validateRecorderReply(input: unknown, operation: "preflight" | "submit" | "finish", captured: CapturedRecorder, ending?: RecorderTerminal): PreflightResult | SubmitResult | FinishResult {
+export function validateRecorderReply(input: unknown, operation: "preflight" | "submit"): PreflightResult | SubmitResult;
+export function validateRecorderReply(input: unknown, operation: "preflight" | "submit" | "finish", captured: CapturedRecorder, ending?: RecorderTerminal): PreflightResult | SubmitResult | FinishResult;
+export function validateRecorderReply(input: unknown, operation: "preflight" | "submit" | "finish", captured?: CapturedRecorder, ending?: RecorderTerminal): PreflightResult | SubmitResult | FinishResult {
   const parsed: unknown = JSON.parse(boundedString(input));
   const r = plainData(parsed, ["wireVersion", "status", "code", "index", "count", "reason", "scope", "stage", "records"], ["code", "index", "count", "reason", "scope", "stage", "records"]);
   if (r.wireVersion !== 1) invalid();
@@ -171,6 +173,7 @@ export function validateRecorderReply(input: unknown, operation: "preflight" | "
     return { wireVersion: 1, status: r.status };
   }
   plainData(parsed, ["wireVersion", "status", "scope", "stage", "records"]);
+  if (!captured) invalid();
   const returnedScope = scope(r.scope, true);
   if (!same(returnedScope, captured.scope) || r.stage !== captured.stage) invalid();
   let textBytes = 0;

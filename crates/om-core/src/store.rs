@@ -13,15 +13,20 @@ pub const MAX_READ_IDS: usize = 128;
 pub const MAX_PARENTS: usize = 128;
 pub const MAX_ID_BYTES: usize = 1024;
 pub const MAX_SCOPE_BYTES: usize = 16 * 1024;
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 23;
+mod history;
+pub use history::*;
 mod inspection;
 pub use inspection::*;
 mod projection;
 pub(crate) use projection::source_shape;
 pub use projection::{projection_request_digest, validate_projection_request};
 mod index;
+mod owner_index;
 mod source_read;
 pub use source_read::*;
+mod terminal_source;
+pub use terminal_source::*;
 mod exact_read;
 pub use exact_read::*;
 pub(crate) use exact_read::{encoded_size, validate_header};
@@ -31,7 +36,17 @@ pub use membership::maintenance_proposal_digest;
 pub(crate) use membership::{memory_snapshot_digest, validate_action, validate_proposal};
 mod progress;
 pub(crate) use progress::valid_position;
+mod owner;
+mod result_graph;
+pub use result_graph::*;
+mod owner_reflector;
+pub use owner_reflector::*;
+mod owner_maintenance;
+pub use owner_maintenance::*;
+mod backfill;
 mod runtime;
+pub use backfill::*;
+pub use owner::MemoryOwnerBinding;
 mod window_memory;
 pub use discovery::*;
 pub use progress::*;
@@ -410,6 +425,16 @@ impl MemoryStore {
 /// Shared validation/insertion under the caller's transaction. Does not publish
 /// scope revision or commit, so stage records and examination progress are atomic.
 fn insert_records(tx: &Connection, scope: &str, next: u64, records: &[MemoryRecord]) -> Result<()> {
+    insert_records_in(tx, scope, next, records, None)
+}
+
+fn insert_records_in(
+    tx: &Connection,
+    scope: &str,
+    next: u64,
+    records: &[MemoryRecord],
+    owner: Option<&result_graph::OwnerBatch<'_>>,
+) -> Result<()> {
     if records.len() > MAX_APPEND_RECORDS {
         return Err(invalid(ValidationError::RequestTooLarge));
     }
@@ -459,36 +484,25 @@ fn insert_records(tx: &Connection, scope: &str, next: u64, records: &[MemoryReco
         }
     }
     for (ordinal, (record, payload)) in records.iter().zip(payloads).enumerate() {
+        let integrity = owner
+            .map(|o| result_graph::integrity_for(next, ordinal, record, o))
+            .transpose()?;
         tx.execute(
-                "INSERT INTO records(scope,id,kind,payload,created_revision,append_ordinal,admitted_classification,payload_digest) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO records(scope,id,kind,payload,created_revision,append_ordinal,admitted_classification,payload_digest,owner_locator,birth_window,owner_integrity,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![scope, record.id, kind_code(record.kind()), payload, next as i64, ordinal as i64,
-                    encode(&record.metadata.admitted_classification)?, record_payload_digest(&payload)],
+                    encode(&record.metadata.admitted_classification)?, record_payload_digest(&payload),
+                    owner.map(|o| o.locator.as_str()), owner.map(|o| o.window.get() as i64), integrity, owner.map(|o| o.created_at_ms)],
             )?;
         match &record.derivation {
             Derivation::Observation { sources } => {
                 for (ordinal, source) in sources.iter().enumerate() {
-                    let binding = encode(source)?;
-                    let existing: Option<String> = tx
-                        .query_row(
-                            "SELECT binding FROM sources WHERE scope=?1 AND id=?2",
-                            params![scope, source.entry_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(existing) = existing {
-                        let existing: SourceReference = decode(&existing)?;
-                        if existing != *source {
-                            return Err(invalid(ValidationError::SourceConflict));
-                        }
-                    } else {
-                        tx.execute(
-                            "INSERT INTO sources(scope,id,binding) VALUES (?1,?2,?3)",
-                            params![scope, source.entry_id, binding],
-                        )?;
-                    }
+                    let terminal = owner.map(|o| &o.lineage[record.id.as_str()][ordinal]);
+                    let source_scope = terminal.map(|r| scope_key(&r.scope)).transpose()?;
+                    let source_scope = source_scope.as_deref().unwrap_or(scope);
+                    insert_source_reference(tx, source_scope, source)?;
                     tx.execute(
-                        "INSERT INTO edges(scope,child,ordinal,source_id) VALUES (?1,?2,?3,?4)",
-                        params![scope, record.id, ordinal as i64, source.entry_id],
+                        "INSERT INTO edges(scope,child,ordinal,source_id,source_scope,terminal_reference,owner_locator) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        params![scope, record.id, ordinal as i64, source.entry_id, source_scope, terminal.map(encode).transpose()?, owner.map(|o| o.locator.as_str())],
                     )?;
                 }
             }
@@ -497,12 +511,31 @@ fn insert_records(tx: &Connection, scope: &str, next: u64, records: &[MemoryReco
                     memory_parents(derivation).ok_or(StoreError::InvalidStoredData)?;
                 for (ordinal, parent) in parents.iter().enumerate() {
                     tx.execute(
-                        "INSERT INTO edges(scope,child,ordinal,parent_id) VALUES (?1,?2,?3,?4)",
-                        params![scope, record.id, ordinal as i64, parent],
+                        "INSERT INTO edges(scope,child,ordinal,parent_id,owner_locator) VALUES (?1,?2,?3,?4,?5)",
+                        params![scope, record.id, ordinal as i64, parent, owner.map(|o| o.locator.as_str())],
                     )?;
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn insert_source_reference(c: &Connection, key: &str, source: &SourceReference) -> Result<()> {
+    let binding = encode(source)?;
+    let existing: Option<String> = c.query_row(
+        "SELECT CASE WHEN typeof(binding)='text' AND length(CAST(binding AS BLOB))<=?3 THEN binding END FROM sources WHERE scope=?1 AND id=?2",
+        params![key, source.entry_id, MAX_APPEND_ENCODED_BYTES as i64], |r| r.get(0),
+    ).optional()?;
+    if let Some(existing) = existing {
+        if decode::<SourceReference>(&existing)? != *source {
+            return Err(invalid(ValidationError::SourceConflict));
+        }
+    } else {
+        c.execute(
+            "INSERT INTO sources(scope,id,binding) VALUES (?1,?2,?3)",
+            params![key, source.entry_id, binding],
+        )?;
     }
     Ok(())
 }
@@ -792,10 +825,137 @@ CREATE TABLE scopes (
     managed_locator TEXT REFERENCES managed_sessions(locator),
     revision INTEGER NOT NULL CHECK(revision >= 0),
     processing_start INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processing_start)='integer' AND processing_start >= 0),
-    processed_through INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processed_through)='integer' AND processed_through >= processing_start)
+    processed_through INTEGER NOT NULL DEFAULT 0 CHECK(typeof(processed_through)='integer' AND processed_through >= processing_start),
+    UNIQUE(identity,managed_locator)
 ) WITHOUT ROWID;
-CREATE TABLE records (
+-- One exact managed owner, with immutable owner-local windows. The deferred
+-- pointer permits owner/window creation and deletion in the existing transaction.
+CREATE TABLE memory_owners (
+    locator TEXT PRIMARY KEY NOT NULL REFERENCES managed_sessions(locator),
+    persistence_singleton INTEGER NOT NULL CHECK(persistence_singleton=1) REFERENCES persistence_identity(singleton),
+    identity TEXT UNIQUE NOT NULL CHECK(typeof(identity)='text' AND length(CAST(identity AS BLOB))<=16384),
+    active_window INTEGER NOT NULL CHECK(typeof(active_window)='integer' AND active_window>0),
+    graph_revision INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_revision)='integer' AND graph_revision>=0),
+    FOREIGN KEY(locator,active_window) REFERENCES memory_windows(locator,id) DEFERRABLE INITIALLY DEFERRED
+) WITHOUT ROWID;
+CREATE TABLE memory_windows (
+    locator TEXT NOT NULL REFERENCES memory_owners(locator),
+    id INTEGER NOT NULL CHECK(typeof(id)='integer' AND id>0),
+    PRIMARY KEY(locator,id)
+) WITHOUT ROWID;
+CREATE TRIGGER memory_windows_immutable BEFORE UPDATE ON memory_windows
+BEGIN SELECT RAISE(ABORT,'immutable memory window'); END;
+CREATE TABLE managed_source_owners (
+    scope TEXT PRIMARY KEY NOT NULL,
+    locator TEXT NOT NULL REFERENCES memory_owners(locator),
+    UNIQUE(scope,locator),
+    FOREIGN KEY(scope,locator) REFERENCES scopes(identity,managed_locator)
+) WITHOUT ROWID;
+-- Historical intake is isolated from ordinary records and accepted progress.
+CREATE TABLE historical_imports (
     scope TEXT NOT NULL REFERENCES scopes(identity),
+    import_id TEXT NOT NULL,
+    descriptor TEXT NOT NULL,
+    stored_event_count INTEGER NOT NULL CHECK(typeof(stored_event_count)='integer' AND stored_event_count>=0 AND stored_event_count<=100000),
+    stored_encoded_bytes INTEGER NOT NULL CHECK(typeof(stored_encoded_bytes)='integer' AND stored_encoded_bytes>=0 AND stored_encoded_bytes<=536870912),
+    sealed INTEGER NOT NULL CHECK(typeof(sealed)='integer' AND sealed IN (0,1)),
+    PRIMARY KEY(scope,import_id)
+) WITHOUT ROWID;
+CREATE TABLE historical_import_origins (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    destination INTEGER NOT NULL CHECK(typeof(destination)='integer' AND destination IN (0,1)),
+    integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
+    PRIMARY KEY(scope,import_id),
+    UNIQUE(scope,import_id,destination),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+CREATE TRIGGER historical_import_origin_immutable BEFORE UPDATE ON historical_import_origins
+BEGIN SELECT RAISE(ABORT,'immutable historical origin'); END;
+CREATE TABLE historical_entries (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>=0 AND ordinal<100000),
+    raw_json TEXT NOT NULL,
+    raw_json_bytes INTEGER GENERATED ALWAYS AS (CASE WHEN typeof(raw_json)='text' THEN length(CAST(raw_json AS BLOB)) END) STORED,
+    native_entry_id TEXT NOT NULL,
+    native_metadata TEXT NOT NULL,
+    event_digest TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    PRIMARY KEY(scope,import_id,ordinal),
+    UNIQUE(scope,import_id,native_entry_id),
+    UNIQUE(scope,import_id,source_id),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+CREATE TABLE historical_progress (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('observer','reflector')),
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0),
+    cursor TEXT NOT NULL,
+    last_batch_id TEXT, last_batch_digest TEXT, last_result TEXT,
+    CHECK((revision=0 AND last_batch_id IS NULL AND last_batch_digest IS NULL AND last_result IS NULL)
+       OR (revision>0 AND last_batch_id IS NOT NULL AND last_batch_digest IS NOT NULL AND last_result IS NOT NULL)),
+    PRIMARY KEY(scope,import_id,stage),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+CREATE TABLE historical_dispositions (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    observer_revision INTEGER NOT NULL CHECK(typeof(observer_revision)='integer' AND observer_revision>0),
+    disposition TEXT NOT NULL CHECK(disposition IN ('examined','generated_summary','runtime_bookkeeping','before_lookback')),
+    PRIMARY KEY(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_entries(scope,import_id,ordinal)
+) WITHOUT ROWID;
+CREATE TABLE historical_fragment_plans (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    payload TEXT NOT NULL CHECK(typeof(payload)='text' AND length(CAST(payload AS BLOB))<=2359296),
+    manifest_digest TEXT NOT NULL CHECK(length(manifest_digest)=64),
+    fragment_count INTEGER NOT NULL CHECK(typeof(fragment_count)='integer' AND fragment_count>0 AND fragment_count<=1024),
+    PRIMARY KEY(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_entries(scope,import_id,ordinal)
+) WITHOUT ROWID;
+CREATE TABLE historical_fragments (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    fragment_index INTEGER NOT NULL CHECK(typeof(fragment_index)='integer' AND fragment_index>=0 AND fragment_index<1024),
+    source_id TEXT NOT NULL, body_digest TEXT NOT NULL,
+    body_bytes INTEGER NOT NULL CHECK(typeof(body_bytes)='integer' AND body_bytes>0 AND body_bytes<=65536),
+    observer_revision INTEGER CHECK(observer_revision IS NULL OR (typeof(observer_revision)='integer' AND observer_revision>0)),
+    PRIMARY KEY(scope,import_id,ordinal,fragment_index),
+    UNIQUE(scope,import_id,source_id),
+    FOREIGN KEY(scope,import_id,ordinal) REFERENCES historical_fragment_plans(scope,import_id,ordinal)
+) WITHOUT ROWID;
+CREATE TABLE historical_records (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL, id TEXT NOT NULL,
+    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+    stage_revision INTEGER NOT NULL CHECK(typeof(stage_revision)='integer' AND stage_revision>0),
+    append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal>=0 AND append_ordinal<64),
+    start_ordinal INTEGER NOT NULL CHECK(typeof(start_ordinal)='integer' AND start_ordinal>=0),
+    end_ordinal INTEGER NOT NULL CHECK(typeof(end_ordinal)='integer' AND end_ordinal>=start_ordinal),
+    payload TEXT NOT NULL, payload_digest TEXT NOT NULL,
+    first_reflector_revision INTEGER,
+    CHECK(first_reflector_revision IS NULL OR (kind=0 AND typeof(first_reflector_revision)='integer' AND first_reflector_revision>0)),
+    PRIMARY KEY(scope,import_id,id),
+    UNIQUE(scope,import_id,kind,stage_revision,append_ordinal),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+-- Private, disjoint authority domains. A key is exactly one real source OR owner.
+CREATE TABLE record_namespaces (
+    identity TEXT PRIMARY KEY NOT NULL,
+    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+    source_scope TEXT UNIQUE REFERENCES scopes(identity) ON DELETE CASCADE,
+    owner_locator TEXT UNIQUE REFERENCES memory_owners(locator),
+    UNIQUE(identity,owner_locator),
+    CHECK((kind=0 AND source_scope IS NOT NULL AND owner_locator IS NULL AND identity=source_scope)
+       OR (kind=1 AND source_scope IS NULL AND owner_locator IS NOT NULL AND identity='owner:'||owner_locator))
+) WITHOUT ROWID;
+CREATE TRIGGER source_record_namespace AFTER INSERT ON scopes
+BEGIN INSERT INTO record_namespaces(identity,kind,source_scope) VALUES (NEW.identity,0,NEW.identity); END;
+CREATE TRIGGER owner_record_namespace AFTER INSERT ON memory_owners
+BEGIN INSERT INTO record_namespaces(identity,kind,owner_locator) VALUES ('owner:'||NEW.locator,1,NEW.locator); END;
+CREATE TABLE records (
+    scope TEXT NOT NULL REFERENCES record_namespaces(identity),
+    owner_locator TEXT,
+    birth_window INTEGER,
+    owner_integrity TEXT,
+    created_at_ms INTEGER,
     id TEXT NOT NULL,
     kind INTEGER NOT NULL CHECK(kind IN (0,1)),
     payload TEXT NOT NULL,
@@ -804,8 +964,22 @@ CREATE TABLE records (
     created_revision INTEGER NOT NULL CHECK(typeof(created_revision)='integer' AND created_revision > 0),
     append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal >= 0 AND append_ordinal < 64),
     PRIMARY KEY(scope,id),
-    UNIQUE(scope,created_revision,append_ordinal)
+    UNIQUE(scope,created_revision,append_ordinal),
+    UNIQUE(scope,id,owner_locator,birth_window,created_revision,append_ordinal),
+    CHECK((owner_locator IS NULL AND birth_window IS NULL AND owner_integrity IS NULL AND created_at_ms IS NULL)
+       OR (owner_locator IS NOT NULL AND typeof(birth_window)='integer' AND birth_window>0 AND owner_integrity IS NOT NULL AND typeof(created_at_ms)='integer' AND created_at_ms>=0)),
+    CHECK(owner_locator IS NULL OR length(CAST(owner_integrity AS BLOB))=64),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,birth_window) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER record_namespace_kind BEFORE INSERT ON records
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'record namespace mismatch'); END;
+CREATE TRIGGER record_namespace_update BEFORE UPDATE OF scope,owner_locator ON records
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'record namespace mismatch'); END;
+CREATE TRIGGER owner_record_immutable BEFORE UPDATE ON records WHEN OLD.owner_locator IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'immutable owner record'); END;
 -- Empty under ordinary writes. This bounded scalar index lets page reads reject
 -- invalid coordinates even outside the selected window, without scanning payloads.
 CREATE INDEX records_invalid_coordinates ON records(scope)
@@ -835,14 +1009,29 @@ CREATE TABLE edges (
     ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
     source_id TEXT,
     parent_id TEXT,
+    source_scope TEXT,
+    terminal_reference TEXT,
+    owner_locator TEXT,
+    CHECK(source_id IS NULL OR ((owner_locator IS NULL AND terminal_reference IS NULL AND source_scope=scope) OR (owner_locator IS NOT NULL AND terminal_reference IS NOT NULL))),
+    CHECK((source_id IS NULL AND source_scope IS NULL AND terminal_reference IS NULL)
+       OR (source_id IS NOT NULL AND source_scope IS NOT NULL)),
     PRIMARY KEY(scope,child,ordinal),
     UNIQUE(scope,child,source_id),
     UNIQUE(scope,child,parent_id),
     CHECK((source_id IS NULL) != (parent_id IS NULL)),
     FOREIGN KEY(scope,child) REFERENCES records(scope,id),
-    FOREIGN KEY(scope,source_id) REFERENCES sources(scope,id),
+    FOREIGN KEY(source_scope,source_id) REFERENCES sources(scope,id),
+    FOREIGN KEY(source_scope,source_id,terminal_reference) REFERENCES terminal_bindings(scope,id,reference),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(source_scope,owner_locator) REFERENCES managed_source_owners(scope,locator),
     FOREIGN KEY(scope,parent_id) REFERENCES records(scope,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER edge_namespace_kind BEFORE INSERT ON edges
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'edge namespace mismatch'); END;
+CREATE TRIGGER edge_namespace_update BEFORE UPDATE OF scope,owner_locator ON edges
+WHEN NEW.owner_locator IS NOT (SELECT owner_locator FROM record_namespaces WHERE identity=NEW.scope)
+BEGIN SELECT RAISE(ABORT,'edge namespace mismatch'); END;
 CREATE TABLE admission_targets (
     scope TEXT NOT NULL REFERENCES scopes(identity),
     advancement_id TEXT NOT NULL,
@@ -851,11 +1040,210 @@ CREATE TABLE admission_targets (
     capture_format TEXT,
     messages_json TEXT,
     PRIMARY KEY(scope,advancement_id),
-    UNIQUE(scope,recorded_revision)
+    UNIQUE(scope,recorded_revision),
+    UNIQUE(scope,advancement_id,recorded_revision)
 ) WITHOUT ROWID;
+CREATE INDEX captured_delivery_metadata ON admission_targets(scope,recorded_revision) WHERE capture_format IS NOT NULL;
+-- Transactional metadata index of retained captures, not another source cursor.
+-- Schema-23 native coordinate/conflict columns and native-ordering indexes are
+-- compatibility residue, not active processing policy. New rows keep optional
+-- coordinates NULL and conflict=0. Physical cleanup requires separate migration
+-- and rollback design; old native-order builds must not reuse advanced stores.
+CREATE TABLE delivery_order (
+    scope TEXT NOT NULL, owner_locator TEXT NOT NULL,
+    captured_revision INTEGER NOT NULL CHECK(captured_revision>0),
+    anchor TEXT NOT NULL CHECK(typeof(anchor)='text' AND length(CAST(anchor AS BLOB)) BETWEEN 1 AND 1024),
+    terminal TEXT NOT NULL CHECK(typeof(terminal)='text' AND length(CAST(terminal AS BLOB)) BETWEEN 1 AND 1024),
+    parent TEXT CHECK(parent IS NULL OR (typeof(parent)='text' AND length(CAST(parent AS BLOB)) BETWEEN 1 AND 1024)),
+    sequence_start TEXT CHECK(sequence_start IS NULL OR (typeof(sequence_start)='text' AND length(sequence_start)=16 AND sequence_start NOT GLOB '*[^0-9a-f]*')),
+    sequence_end TEXT CHECK(sequence_end IS NULL OR (typeof(sequence_end)='text' AND length(sequence_end)=16 AND sequence_end NOT GLOB '*[^0-9a-f]*')),
+    position_start TEXT CHECK(position_start IS NULL OR (typeof(position_start)='text' AND length(position_start)=16 AND position_start NOT GLOB '*[^0-9a-f]*')),
+    position_end TEXT CHECK(position_end IS NULL OR (typeof(position_end)='text' AND length(position_end)=16 AND position_end NOT GLOB '*[^0-9a-f]*')),
+    pending INTEGER NOT NULL CHECK(pending IN (0,1)),
+    conflict INTEGER NOT NULL CHECK(conflict IN (0,1)),
+    PRIMARY KEY(scope,captured_revision),
+    FOREIGN KEY(scope,captured_revision) REFERENCES admission_targets(scope,recorded_revision) ON DELETE CASCADE,
+    FOREIGN KEY(scope,owner_locator) REFERENCES managed_source_owners(scope,locator)
+) WITHOUT ROWID;
+CREATE INDEX delivery_order_locator_pending ON delivery_order(owner_locator,pending);
+CREATE INDEX delivery_order_anchor ON delivery_order(scope,anchor);
+CREATE INDEX delivery_order_terminal ON delivery_order(scope,terminal);
+CREATE INDEX delivery_order_parent ON delivery_order(scope,parent);
+CREATE INDEX delivery_order_sequence ON delivery_order(scope,sequence_start,sequence_end) WHERE sequence_start IS NOT NULL AND sequence_end IS NOT NULL;
+CREATE INDEX delivery_order_position ON delivery_order(scope,position_start,position_end) WHERE position_start IS NOT NULL AND position_end IS NOT NULL;
+CREATE INDEX delivery_order_pending ON delivery_order(scope,pending,captured_revision);
+CREATE INDEX delivery_order_pending_sequence ON delivery_order(scope,pending,sequence_start);
+CREATE INDEX delivery_order_pending_position ON delivery_order(scope,pending,position_start);
+CREATE INDEX delivery_order_conflict ON delivery_order(scope) WHERE conflict=1;
+-- One immutable initial cut, referencing rather than copying the saved delivery.
+CREATE TABLE backfill_boundaries (
+    locator TEXT NOT NULL,
+    window INTEGER NOT NULL CHECK(typeof(window)='integer' AND window=1),
+    scope TEXT NOT NULL,
+    advancement_id TEXT NOT NULL,
+    captured_revision INTEGER NOT NULL CHECK(typeof(captured_revision)='integer' AND captured_revision>0),
+    setup TEXT NOT NULL CHECK(typeof(setup)='text' AND length(CAST(setup AS BLOB))<=4096),
+    import_id TEXT NOT NULL UNIQUE CHECK(typeof(import_id)='text' AND length(CAST(import_id AS BLOB))<=128),
+    integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
+    PRIMARY KEY(locator,window),
+    UNIQUE(locator,window,integrity_digest),
+    FOREIGN KEY(locator,window) REFERENCES memory_windows(locator,id),
+    FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(scope,advancement_id,captured_revision) REFERENCES admission_targets(scope,advancement_id,recorded_revision)
+) WITHOUT ROWID;
+CREATE TRIGGER backfill_boundary_complete BEFORE INSERT ON backfill_boundaries
+WHEN NOT EXISTS(SELECT 1 FROM admission_targets WHERE scope=NEW.scope AND advancement_id=NEW.advancement_id AND recorded_revision=NEW.captured_revision AND capture_format='delivered-messages-json-v1' AND typeof(messages_json)='text')
+BEGIN SELECT RAISE(ABORT,'incomplete boundary capture'); END;
+CREATE TRIGGER backfill_boundary_immutable BEFORE UPDATE ON backfill_boundaries
+BEGIN SELECT RAISE(ABORT,'immutable backfill boundary'); END;
+CREATE TRIGGER backfill_capture_immutable BEFORE UPDATE ON admission_targets
+WHEN EXISTS(SELECT 1 FROM backfill_boundaries WHERE scope=OLD.scope AND advancement_id=OLD.advancement_id)
+BEGIN SELECT RAISE(ABORT,'immutable boundary capture'); END;
+-- Immutable prefix selection and original full-read diagnostics. Source bytes,
+-- progress and mutable intake status remain solely in the historical store.
+CREATE TABLE backfill_import_bindings (
+    locator TEXT NOT NULL,
+    window INTEGER NOT NULL CHECK(typeof(window)='integer' AND window=1),
+    boundary_digest TEXT NOT NULL CHECK(typeof(boundary_digest)='text' AND length(CAST(boundary_digest AS BLOB))=64),
+    scope TEXT NOT NULL,
+    import_id TEXT NOT NULL,
+    prefix TEXT NOT NULL CHECK(typeof(prefix)='text' AND length(CAST(prefix AS BLOB))<=8192),
+    original_read TEXT NOT NULL CHECK(typeof(original_read)='text' AND length(CAST(original_read AS BLOB))<=256),
+    integrity_digest TEXT NOT NULL CHECK(typeof(integrity_digest)='text' AND length(CAST(integrity_digest AS BLOB))=64),
+    destination INTEGER NOT NULL DEFAULT 1 CHECK(destination=1),
+    PRIMARY KEY(locator,window),
+    UNIQUE(scope,import_id),
+    UNIQUE(scope,import_id,locator,window),
+    FOREIGN KEY(scope,import_id,destination) REFERENCES historical_import_origins(scope,import_id,destination),
+    FOREIGN KEY(locator,window,boundary_digest) REFERENCES backfill_boundaries(locator,window,integrity_digest),
+    FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(scope,import_id) REFERENCES historical_imports(scope,import_id)
+) WITHOUT ROWID;
+CREATE TRIGGER backfill_import_binding_immutable BEFORE UPDATE ON backfill_import_bindings
+BEGIN SELECT RAISE(ABORT,'immutable backfill import binding'); END;
+CREATE TRIGGER backfill_import_descriptor_immutable BEFORE UPDATE OF scope,import_id,descriptor ON historical_imports
+WHEN EXISTS(SELECT 1 FROM backfill_import_bindings WHERE scope=OLD.scope AND import_id=OLD.import_id)
+BEGIN SELECT RAISE(ABORT,'immutable backfill import descriptor'); END;
+-- Payload-free source output positions. Common graph coordinates are NOT source revisions.
+CREATE TABLE historical_owner_outputs (
+    scope TEXT NOT NULL, import_id TEXT NOT NULL,
+    observer_revision INTEGER NOT NULL CHECK(typeof(observer_revision)='integer' AND observer_revision>0),
+    append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal>=0 AND append_ordinal<64),
+    owner_locator TEXT NOT NULL, window INTEGER NOT NULL,
+    graph_scope TEXT NOT NULL CHECK(graph_scope='owner:'||owner_locator),
+    id TEXT NOT NULL,
+    graph_revision INTEGER NOT NULL CHECK(typeof(graph_revision)='integer' AND graph_revision>0),
+    graph_ordinal INTEGER NOT NULL CHECK(graph_ordinal=append_ordinal),
+    encoded_bytes INTEGER NOT NULL CHECK(typeof(encoded_bytes)='integer' AND encoded_bytes>0 AND encoded_bytes<=524288),
+    start_ordinal INTEGER NOT NULL CHECK(typeof(start_ordinal)='integer' AND start_ordinal>=0),
+    end_ordinal INTEGER NOT NULL CHECK(typeof(end_ordinal)='integer' AND end_ordinal>=start_ordinal),
+    fragment_index INTEGER CHECK(fragment_index IS NULL OR (typeof(fragment_index)='integer' AND fragment_index>=0 AND fragment_index<1024 AND start_ordinal=end_ordinal)),
+    PRIMARY KEY(scope,import_id,observer_revision,append_ordinal),
+    UNIQUE(graph_scope,id),
+    FOREIGN KEY(scope,import_id,owner_locator,window) REFERENCES backfill_import_bindings(scope,import_id,locator,window),
+    FOREIGN KEY(scope,import_id,start_ordinal) REFERENCES historical_entries(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,end_ordinal) REFERENCES historical_entries(scope,import_id,ordinal),
+    FOREIGN KEY(scope,import_id,start_ordinal,fragment_index) REFERENCES historical_fragments(scope,import_id,ordinal,fragment_index),
+    FOREIGN KEY(scope,owner_locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(graph_scope,id,owner_locator,window,graph_revision,graph_ordinal) REFERENCES records(scope,id,owner_locator,birth_window,created_revision,append_ordinal)
+) WITHOUT ROWID;
+CREATE TRIGGER historical_owner_output_immutable BEFORE UPDATE ON historical_owner_outputs
+BEGIN SELECT RAISE(ABORT,'immutable historical output'); END;
+-- Startup mode and first actual capture are fixed in the capture transaction.
+CREATE TABLE accepted_activations (
+    locator TEXT NOT NULL, window INTEGER NOT NULL CHECK(window=1),
+    scope TEXT NOT NULL, advancement_id TEXT NOT NULL,
+    captured_revision INTEGER NOT NULL CHECK(typeof(captured_revision)='integer' AND captured_revision>0),
+    mode TEXT NOT NULL CHECK(mode IN ('history','live')),
+    setup TEXT NOT NULL CHECK(typeof(setup)='text' AND length(CAST(setup AS BLOB))<=4096),
+    PRIMARY KEY(locator,window), UNIQUE(scope),
+    FOREIGN KEY(locator,window) REFERENCES memory_windows(locator,id),
+    FOREIGN KEY(scope,locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(scope,advancement_id,captured_revision) REFERENCES admission_targets(scope,advancement_id,recorded_revision)
+) WITHOUT ROWID;
+CREATE TRIGGER accepted_activation_complete BEFORE INSERT ON accepted_activations
+WHEN NOT EXISTS(SELECT 1 FROM admission_targets WHERE scope=NEW.scope AND advancement_id=NEW.advancement_id AND recorded_revision=NEW.captured_revision AND capture_format='delivered-messages-json-v1' AND typeof(messages_json)='text')
+BEGIN SELECT RAISE(ABORT,'incomplete activation capture'); END;
+CREATE TRIGGER accepted_activation_immutable BEFORE UPDATE ON accepted_activations
+BEGIN SELECT RAISE(ABORT,'immutable accepted activation'); END;
+-- Small examination receipts, including clean-empty. No record or capture bodies.
+CREATE TABLE accepted_receipts (
+    scope TEXT NOT NULL, owner_locator TEXT NOT NULL, window INTEGER NOT NULL CHECK(window=1),
+    ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal>0),
+    predecessor INTEGER CHECK(predecessor IS NULL OR predecessor=ordinal-1),
+    advancement_id TEXT NOT NULL, captured_revision INTEGER NOT NULL CHECK(captured_revision>0),
+    delivery_digest TEXT NOT NULL CHECK(length(delivery_digest)=64),
+    batch_id TEXT NOT NULL CHECK(length(CAST(batch_id AS BLOB))<=1024),
+    batch_digest TEXT NOT NULL CHECK(length(batch_digest)=64),
+    result TEXT NOT NULL CHECK(typeof(result)='text' AND length(CAST(result AS BLOB))<=131072),
+    CHECK((ordinal=1 AND predecessor IS NULL) OR (ordinal>1 AND predecessor IS NOT NULL)),
+    PRIMARY KEY(scope,ordinal), UNIQUE(scope,captured_revision), UNIQUE(scope,batch_id),
+    UNIQUE(owner_locator,window,ordinal),
+    FOREIGN KEY(scope) REFERENCES accepted_activations(scope),
+    FOREIGN KEY(owner_locator,window) REFERENCES accepted_activations(locator,window),
+    FOREIGN KEY(scope,predecessor) REFERENCES accepted_receipts(scope,ordinal),
+    FOREIGN KEY(scope,advancement_id,captured_revision) REFERENCES admission_targets(scope,advancement_id,recorded_revision)
+) WITHOUT ROWID;
+CREATE TRIGGER accepted_receipt_immutable BEFORE UPDATE ON accepted_receipts
+BEGIN SELECT RAISE(ABORT,'immutable accepted receipt'); END;
+CREATE TRIGGER accepted_capture_immutable BEFORE UPDATE ON admission_targets
+WHEN EXISTS(SELECT 1 FROM accepted_activations WHERE scope=OLD.scope AND advancement_id=OLD.advancement_id)
+  OR EXISTS(SELECT 1 FROM accepted_receipts WHERE scope=OLD.scope AND advancement_id=OLD.advancement_id)
+BEGIN SELECT RAISE(ABORT,'immutable accepted capture'); END;
+-- Accepted output metadata, not a second source cursor or a payload copy.
+CREATE TABLE accepted_owner_outputs (
+    scope TEXT NOT NULL,
+    processing_start INTEGER NOT NULL CHECK(processing_start=0),
+    observer_revision INTEGER NOT NULL CHECK(typeof(observer_revision)='integer' AND observer_revision>0),
+    source_revision INTEGER NOT NULL CHECK(typeof(source_revision)='integer' AND source_revision>captured_revision),
+    captured_revision INTEGER NOT NULL CHECK(typeof(captured_revision)='integer' AND captured_revision>0),
+    append_ordinal INTEGER NOT NULL CHECK(typeof(append_ordinal)='integer' AND append_ordinal>=0 AND append_ordinal<64),
+    owner_locator TEXT NOT NULL, window INTEGER NOT NULL CHECK(window=1),
+    graph_scope TEXT NOT NULL CHECK(graph_scope='owner:'||owner_locator), id TEXT NOT NULL,
+    graph_revision INTEGER NOT NULL CHECK(typeof(graph_revision)='integer' AND graph_revision>0),
+    bounds TEXT NOT NULL CHECK(typeof(bounds)='text' AND length(CAST(bounds AS BLOB))<=1024),
+    encoded_bytes INTEGER NOT NULL CHECK(typeof(encoded_bytes)='integer' AND encoded_bytes>0 AND encoded_bytes<=524288),
+    PRIMARY KEY(scope,processing_start,observer_revision,append_ordinal),
+    UNIQUE(graph_scope,id),
+    FOREIGN KEY(scope,owner_locator) REFERENCES managed_source_owners(scope,locator),
+    FOREIGN KEY(owner_locator,window) REFERENCES accepted_activations(locator,window),
+    FOREIGN KEY(scope,captured_revision) REFERENCES admission_targets(scope,recorded_revision),
+    FOREIGN KEY(graph_scope,id,owner_locator,window,graph_revision,append_ordinal) REFERENCES records(scope,id,owner_locator,birth_window,created_revision,append_ordinal)
+) WITHOUT ROWID;
+CREATE TRIGGER accepted_owner_output_immutable BEFORE UPDATE ON accepted_owner_outputs
+BEGIN SELECT RAISE(ABORT,'immutable accepted output'); END;
+-- One common Reflector checkpoint per exact stored owner and birth window.
+CREATE TABLE owner_reflector_progress (
+    locator TEXT NOT NULL, window INTEGER NOT NULL,
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0),
+    payload TEXT NOT NULL CHECK(typeof(payload)='text' AND length(CAST(payload AS BLOB))<=131072),
+    PRIMARY KEY(locator,window),
+    FOREIGN KEY(locator,window) REFERENCES memory_windows(locator,id)
+) WITHOUT ROWID;
+CREATE TABLE owner_reflector_examinations (
+    locator TEXT NOT NULL, window INTEGER NOT NULL,
+    graph_scope TEXT NOT NULL CHECK(graph_scope='owner:'||locator), id TEXT NOT NULL,
+    created_revision INTEGER NOT NULL, append_ordinal INTEGER NOT NULL,
+    first_reflector_revision INTEGER NOT NULL CHECK(typeof(first_reflector_revision)='integer' AND first_reflector_revision>0),
+    PRIMARY KEY(locator,window,id),
+    UNIQUE(locator,window,created_revision,append_ordinal),
+    FOREIGN KEY(locator,window) REFERENCES owner_reflector_progress(locator,window),
+    FOREIGN KEY(graph_scope,id,locator,window,created_revision,append_ordinal) REFERENCES records(scope,id,owner_locator,birth_window,created_revision,append_ordinal)
+) WITHOUT ROWID;
+CREATE TRIGGER owner_reflector_examination_immutable BEFORE UPDATE ON owner_reflector_examinations
+BEGIN SELECT RAISE(ABORT,'immutable first examination'); END;
 CREATE TABLE source_bindings (
     scope TEXT NOT NULL, id TEXT NOT NULL, origin TEXT NOT NULL,
     PRIMARY KEY(scope,id),
+    FOREIGN KEY(scope,id) REFERENCES sources(scope,id) ON DELETE CASCADE
+) WITHOUT ROWID;
+-- Exact typed lineage binding, including origin. One bare source ID cannot
+-- acquire a second meaning even when all of its bare metadata is unchanged.
+CREATE TABLE terminal_bindings (
+    scope TEXT NOT NULL, id TEXT NOT NULL,
+    reference TEXT NOT NULL CHECK(typeof(reference)='text' AND length(CAST(reference AS BLOB))<=131072),
+    PRIMARY KEY(scope,id),
+    UNIQUE(scope,id,reference),
     FOREIGN KEY(scope,id) REFERENCES sources(scope,id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 CREATE TABLE record_positions (
@@ -863,9 +1251,19 @@ CREATE TABLE record_positions (
     processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
     bounds TEXT NOT NULL,
     origin TEXT NOT NULL CHECK(origin IN ('observer','reflector','maintenance')),
+    owner_locator TEXT,
+    owner_integrity TEXT,
+    CHECK((owner_locator IS NULL AND owner_integrity IS NULL) OR (owner_locator IS NOT NULL AND typeof(owner_integrity)='text' AND length(owner_integrity)=64)),
     PRIMARY KEY(scope,id),
-    FOREIGN KEY(scope,id) REFERENCES records(scope,id) ON DELETE CASCADE
+    FOREIGN KEY(scope,id) REFERENCES records(scope,id) ON DELETE CASCADE,
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,processing_start) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER position_namespace_kind BEFORE INSERT ON record_positions
+WHEN NOT EXISTS(SELECT 1 FROM records WHERE scope=NEW.scope AND id=NEW.id AND owner_locator IS NEW.owner_locator AND (NEW.owner_locator IS NULL OR birth_window=NEW.processing_start))
+BEGIN SELECT RAISE(ABORT,'position namespace mismatch'); END;
+CREATE TRIGGER owner_position_immutable BEFORE UPDATE ON record_positions WHEN OLD.owner_locator IS NOT NULL OR NEW.owner_locator IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'immutable owner position'); END;
 CREATE TABLE stage_progress (
     scope TEXT NOT NULL REFERENCES scopes(identity) ON DELETE CASCADE,
     processing_start INTEGER NOT NULL CHECK(typeof(processing_start)='integer' AND processing_start>=0),
@@ -885,19 +1283,45 @@ CREATE TABLE maintenance_attempts (
     trigger_digest TEXT NOT NULL, descriptor TEXT NOT NULL,
     outcome TEXT NOT NULL CHECK(outcome IN ('started','failed','no_progress','completed')),
     batch_id TEXT,
+    owner_locator TEXT,
     PRIMARY KEY(scope,processing_start,kind,attempt_id),
     UNIQUE(scope,processing_start,kind,attempt_revision),
     UNIQUE(scope,processing_start,kind,trigger_digest),
-    FOREIGN KEY(scope) REFERENCES scopes(identity)
+    FOREIGN KEY(scope) REFERENCES record_namespaces(identity),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,processing_start) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+CREATE TRIGGER maintenance_attempt_namespace BEFORE INSERT ON maintenance_attempts
+WHEN NOT EXISTS(SELECT 1 FROM record_namespaces WHERE identity=NEW.scope AND owner_locator IS NEW.owner_locator)
+ OR (NEW.owner_locator IS NULL AND (SELECT count(*) FROM stage_progress WHERE scope=NEW.scope AND processing_start=NEW.processing_start)!=2)
+BEGIN SELECT RAISE(ABORT,'attempt namespace window mismatch'); END;
+CREATE TRIGGER maintenance_attempt_binding BEFORE UPDATE OF scope,processing_start,owner_locator ON maintenance_attempts
+BEGIN SELECT RAISE(ABORT,'immutable attempt binding'); END;
 CREATE TABLE maintenance_batches (
     scope TEXT NOT NULL, processing_start INTEGER NOT NULL, batch_id TEXT NOT NULL,
     committed_revision INTEGER NOT NULL CHECK(committed_revision>0),
     digest TEXT NOT NULL, result TEXT NOT NULL,
+    owner_locator TEXT,
     PRIMARY KEY(scope,processing_start,batch_id),
     UNIQUE(scope,committed_revision),
-    FOREIGN KEY(scope) REFERENCES scopes(identity)
+    FOREIGN KEY(scope) REFERENCES record_namespaces(identity),
+    FOREIGN KEY(scope,owner_locator) REFERENCES record_namespaces(identity,owner_locator),
+    FOREIGN KEY(owner_locator,processing_start) REFERENCES memory_windows(locator,id)
 ) WITHOUT ROWID;
+-- A durable publication must remain independently locatable even when its
+-- mutable attempt receipt loses batch_id. Guard malformed result bodies so
+-- exact typed readers, rather than index maintenance, diagnose corruption.
+CREATE UNIQUE INDEX maintenance_batches_trigger ON maintenance_batches(
+    scope,processing_start,
+    json_extract(CASE WHEN json_valid(result) THEN result END,'$.attempt.kind'),
+    json_extract(CASE WHEN json_valid(result) THEN result END,'$.attempt.trigger_digest')
+);
+CREATE TRIGGER maintenance_batch_namespace BEFORE INSERT ON maintenance_batches
+WHEN NOT EXISTS(SELECT 1 FROM record_namespaces WHERE identity=NEW.scope AND owner_locator IS NEW.owner_locator)
+ OR (NEW.owner_locator IS NULL AND (SELECT count(*) FROM stage_progress WHERE scope=NEW.scope AND processing_start=NEW.processing_start)!=2)
+BEGIN SELECT RAISE(ABORT,'batch namespace window mismatch'); END;
+CREATE TRIGGER maintenance_batch_binding BEFORE UPDATE OF scope,processing_start,owner_locator ON maintenance_batches
+BEGIN SELECT RAISE(ABORT,'immutable batch binding'); END;
 CREATE TABLE membership_events (
     scope TEXT NOT NULL, processing_start INTEGER NOT NULL, record_id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision>0), ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<64),

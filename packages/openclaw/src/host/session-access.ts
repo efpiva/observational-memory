@@ -1,3 +1,5 @@
+import { createActorOwnerRecall } from "./actor-owner-recall.ts";
+import type { ActorOwnerRecall } from "./actor-owner-recall.ts";
 import { counter, id, plainData, text } from "@efpiva/observational-memory/admission-wire";
 import { inspection } from "@efpiva/observational-memory/inspection-wire";
 import type { Inspection } from "@efpiva/observational-memory/inspection-wire";
@@ -7,10 +9,13 @@ import { memoryInputBudget } from "@efpiva/observational-memory/memory-view";
 import { noteProjection, projectionGuard, projectionReplyReason } from "./projection-diagnostic.ts";
 import type { ProjectionFailureNote } from "./projection-diagnostic.ts";
 import { createProjectionScopeAccess, ownSelectedProjectionReply } from "./projection-access.ts";
-import type { ProjectionScopeAccess } from "./projection-access.ts";
+import type { BoundedReplacementProofNotAttempted, ProjectionScopeAccess } from "./projection-access.ts";
 import { captureProjectionCommand, validateProjectionReply } from "@efpiva/observational-memory/projection-store-wire";
 import type { ProjectionSaveReceipt, SavedProjection } from "@efpiva/observational-memory/projection-store-wire";
 import { prepareNativeProjectionSource } from "./projection-native-source.ts";
+import { prepareCommonProjectionSource } from "./projection-receipt-source.ts";
+import { historyHash } from "./session-history-policy.ts";
+import type { AcceptedReceiptSource, CapturedTurn, MemoryOwnerBinding } from "@efpiva/observational-memory/runtime-store";
 import type { ProjectionSdk } from "./projection-native-source.ts";
 import { ProjectionJsonBudget } from "./projection-source.ts";
 import type { CapturedMemoryInput, CurrentMemoryRendering, MemoryOrientationSelection } from "@efpiva/observational-memory/memory-view";
@@ -25,7 +30,7 @@ import { recordHeader, validateExactReply } from "@efpiva/observational-memory/e
 import { capturedSourceHeader } from "@efpiva/observational-memory/exact-source-wire";
 import { captureMembershipCommand, validateMembershipReply } from "@efpiva/observational-memory/membership-store-wire";
 import type { ActiveMemorySnapshot, RecordMembership } from "@efpiva/observational-memory/membership-store-wire";
-import { captureRuntimeRequest, validateRuntimeReply, projectionState, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import { RUNTIME_STORE_WIRE_VERSION, captureRuntimeRequest, validateRuntimeReply, projectionState, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { CaptureHost, PublicCaptureSdk } from "./accepted-capture.ts";
 import { own, PLUGIN_ID } from "./capture-data.ts";
 import type { HostEnvironment } from "./profile.ts";
@@ -36,8 +41,29 @@ import type { StorageIdentity } from "./storage-identity.ts";
 import type { MemoryView } from "@efpiva/observational-memory/stage-candidate";
 import { captureVectorCommand, validateVectorReply } from "@efpiva/observational-memory/vector-index-wire";
 import type { RecordHeaderPage, VectorMetadataPage, VectorPutOutcome, VectorRanking } from "@efpiva/observational-memory/vector-index-wire";
-import { documentBatches, indexItems, indexSpace, ownHeaderSearch, ownIndexPage, verifyIndexEmbedding, INDEX_BYTES } from "./indexing.ts";
+import { indexHeaderPage, searchHeaderPages, indexItems, indexSpace, ownHeaderSearch, ownIndexPage, verifyIndexEmbedding, INDEX_BYTES } from "./indexing.ts";
 import type { HeaderSearchRequest, HeaderSearchResult, IndexDocument, IndexPageRequest, IndexPageResult, IndexUnavailable } from "./indexing.ts";
+import { createHistoricalScopeAccess } from "./historical-access.ts";
+import type { HistoricalScopeAccess } from "./historical-access.ts";
+import type { HistoricalDescriptor } from "@efpiva/observational-memory/runtime-store";
+import { intakeSessionHistory } from "./session-history-intake.ts";
+import { verifySessionInstalledExtraction } from "./session-installed-extraction.ts";
+import type { SessionHistoryIntakeResult } from "./session-history-intake.ts";
+import type { HistoryIntakeModuleLoader } from "./history-intake.ts";
+import { prepareSessionInstalledObserver } from "./installed-observer-execution.ts";
+import { prepareSessionInstalledMaintenance, runSessionInstalledMaintenancePublication, runSessionInstalledReflectorPublication, runSessionInstalledObserverPublication } from "../workers.ts";
+import type { createNativeStageWorkers, InstalledObserverPublicationResult, InstalledReflectorPublicationResult } from "../workers.ts";
+import { prepareSessionHistoricalObserver } from "./session-history-observer.ts";
+import type { SessionHistoricalObserverResult } from "./session-history-observer.ts";
+import type { ObserverPreparationBinding } from "./historical-observer-unit.ts";
+import { prepareSessionOwnerOrientation } from "./session-owner-orientation.ts";
+import { prepareSessionOwnerContext } from "./session-owner-context.ts";
+import type { ProtectedOwnerOrientation } from "./session-owner-orientation.ts";
+import { readSessionOwnerPressure } from "./session-owner-pressure.ts";
+import type { OwnerMemoryPressure } from "./session-owner-pressure.ts";
+import { prepareSessionAcceptedDelivery } from "./session-accepted-delivery.ts";
+import { prepareSessionOwnerReflector } from "./session-owner-reflector.ts";
+import type { ProtectedOwnerReflector } from "./session-owner-reflector.ts";
 
 /** Complete protected evidence at one captured cut, not freshness or model delivery. */
 export interface ProtectedMemoryAccounting {
@@ -56,6 +82,10 @@ export interface SessionActivation { readonly agentId: string; readonly sessionK
 export interface SessionInspectionAccess { readInspection(): Promise<Inspection> }
 export interface SessionScopeAccess {
   readonly scope: Readonly<RuntimeScope>;
+  /** Present only for invocation-bound actors. No maintenance-worker authority. */
+  readonly ownerRecall?: ActorOwnerRecall;
+  /** Trusted background-only sealed import. No discovery, acquisition or ordinary exposure. */
+  forHistoricalImport(descriptor: HistoricalDescriptor): HistoricalScopeAccess;
   readCheckpoint(): Promise<Readonly<ProcessingCheckpoint>>;
   prepareObserver(): Promise<ObserverInput | null>;
   prepareReflector(): Promise<ReflectorInput | null>;
@@ -87,6 +117,30 @@ export interface SessionAccess {
   readonly signal: AbortSignal;
   discoverScopes(): Promise<readonly Readonly<RuntimeScope>[]>;
   forScope(scope: RuntimeScope): SessionScopeAccess;
+  /** Background-only exact installed activation/mode proof. Metadata only. */
+  verifyInstalledExtraction?(scope: RuntimeScope): Promise<"history_first" | "live_only">;
+  /** Trusted background-only intake. No body return, stage execution or public route. */
+  intakeHistory?(scope: RuntimeScope): Promise<SessionHistoryIntakeResult>;
+  /** Trusted source preparation only. No model, publication or advancement grant. */
+  prepareHistoricalObserver?(scope: RuntimeScope): Promise<SessionHistoricalObserverResult>;
+  /** Trusted background-only exact disclosure pair. No activation or progress writes. */
+  prepareInstalledObserverExecution?(scope: RuntimeScope): ReturnType<typeof prepareSessionInstalledObserver>;
+  /** Trusted one-unit background publication. Bounded status, no draft resubmission. */
+  publishInstalledObserver?(scope: RuntimeScope): Promise<InstalledObserverPublicationResult>;
+  /** Background-only common Reflector. One exact owner page and atomic publication. */
+  publishInstalledReflector?(scope: RuntimeScope): Promise<InstalledReflectorPublicationResult>;
+  /** Fixed background-only one-shot worker ticket; no candidate/grant parameter. */
+  prepareInstalledMaintenanceExecution?(scope: RuntimeScope, kind: "observation" | "reflection"): ReturnType<typeof prepareSessionInstalledMaintenance>;
+  /** Private finite installed maintenance publication. Never a dispatch route. */
+  publishInstalledMaintenance?(scope: RuntimeScope, kind: "observation" | "reflection"): ReturnType<typeof runSessionInstalledMaintenancePublication>;
+  /** Service-only owner-bound prior memory. No source, model or disclosure grant. */
+  prepareOwnerOrientation?(scope: RuntimeScope): Promise<ProtectedOwnerOrientation>;
+  /** Trusted background-only complete owner accounting. No maintenance or disclosure grant. */
+  readOwnerMemoryPressure?(scope: RuntimeScope): Promise<OwnerMemoryPressure>;
+  /** Service-only exact accepted source unit. No model, publication or advancement grant. */
+  prepareInstalledAcceptedDelivery?(scope: RuntimeScope): ReturnType<typeof prepareSessionAcceptedDelivery>;
+  /** Service-only frozen original observations. No model or progress-write grant. */
+  prepareOwnerReflector?(scope: RuntimeScope): Promise<ProtectedOwnerReflector>;
   /** Foreground-only metadata grant. No body read, stage or store capability. */
   forInspectionScope(scope: RuntimeScope): SessionInspectionAccess;
   /** Present only on callback-owned projection attachments. Ordinary forScope refuses there. */
@@ -99,8 +153,28 @@ export interface SessionAccessOptions {
   environment?: HostEnvironment; policy?: CapturePolicySelection;
   /** Optional trusted pure-native operations. Absence disables accounting. */
   loadMemoryView?(): Promise<Pick<NativeBinding, "renderCurrentMemory" | "selectMemoryOrientation">>;
+  /** Trusted background pure owner selector. No registration-time I/O. */
+  loadOwnerMemorySelection?(): Promise<Pick<NativeBinding, "selectOwnerMemoryOrientation">>;
+  /** Trusted checked complete-owner renderer. Exposure requires a separate grant. */
+  loadOwnerMemoryRendering?(): Promise<Pick<NativeBinding, "renderOwnerCurrentMemory">>;
   /** Trusted foreground public-reader seam. Default imports only the public facade. */
   loadProjectionSdk?(): Promise<ProjectionSdk>;
+  /** Trusted background public-reader seam. Never operator/model configuration. */
+  loadHistoryIntakeModule?: HistoryIntakeModuleLoader;
+  /** Trusted packaged pure operations. Absence disables installed preparation. */
+  loadHistoricalObserverPreparation?(): Promise<ObserverPreparationBinding>;
+  /** Trusted packaged candidate constructor. Not an operator/model permission seam. */
+  loadInstalledObserverCandidate?(): Promise<Pick<NativeBinding, "prepareInstalledObserverCandidate">>;
+  /** Trusted construction-time worker owner, never caller-selected per wake. */
+  installedObserverWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledObserver">;
+  /** Internal matched native pair and fixed worker owner. No public registration. */
+  loadInstalledReflectorCandidate?(): Promise<Pick<NativeBinding, "prepareInstalledReflectorCandidate">>;
+  installedReflectorWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledReflector">;
+  /** Fixed construction-time maintenance worker and checked pair, never tool inputs. */
+  installedMaintenanceWorkers?: Pick<ReturnType<typeof createNativeStageWorkers>, "runInstalledMaintenance">;
+  loadInstalledMaintenanceCandidate?(): Promise<Pick<NativeBinding,"prepareInstalledMaintenanceCandidate">>;
+  /** Matched pure comparison only. Absence keeps publication unavailable. */
+  loadOwnerMaintenanceComparison?(): Promise<Pick<NativeBinding, "compareOwnerMaintenance">>;
   /** Actor-only live native authority. Background stages intentionally omit it. */
   assertActorInvocationCurrent?: () => void;
   /** Projection-only live callback authority. Mutually exclusive with actor mode. */
@@ -125,7 +199,8 @@ function ownedManifest(input: InputManifest, bound: PolicyScope, allowEmptyInven
   return Object.freeze(result);
 }
 
-/** Attach read-only to an existing archive. No acquisition, identity publication or body read. */
+/** Attachment itself only reopens an existing archive. No acquisition, identity
+ * publication or body read. Opt-in intake is a separate background-only operation. */
 export async function createSessionAccess(activation: SessionActivation, options: SessionAccessOptions): Promise<SessionAttachment> {
   if (options.assertActorInvocationCurrent && options.assertProjectionInvocationCurrent) return refuse();
   // Own all activation data before loading SDK/storage or awaiting the host.
@@ -133,6 +208,9 @@ export async function createSessionAccess(activation: SessionActivation, options
   const active = Object.freeze({ agentId: id(raw.agentId), sessionKey: id(raw.sessionKey), sessionId: id(raw.sessionId),
     ...(raw.storePath === undefined ? {} : { storePath: text(raw.storePath, 4096) }) });
   const { host } = options;
+  const maintenanceWorker = options.installedMaintenanceWorkers;
+  const installedWorker = options.installedObserverWorkers && Object.freeze({ runInstalledObserver: options.installedObserverWorkers.runInstalledObserver.bind(options.installedObserverWorkers) });
+  const reflectorWorker = options.installedReflectorWorkers && Object.freeze({ runInstalledReflector: options.installedReflectorWorkers.runInstalledReflector.bind(options.installedReflectorWorkers) });
   const controller = new AbortController(), invalidators = new Set<() => void>(), boundaries = new Set<PolicyBoundary>();
   const pending = new Set<Promise<unknown>>();
   let closed = false;
@@ -222,20 +300,20 @@ export async function createSessionAccess(activation: SessionActivation, options
       const captured = Object.freeze(runtimeScope(value)), key = JSON.stringify(captured), scope = catalog.get(key);
       if (!scope) return refuse();
       const bound = Object.freeze(policyScope(recorderScope({ ...scope, nativeGeneration: scope.nativeGeneration ?? undefined }, false)));
-      function makeBoundary(mode: "inspection" | "source_access" | "record_access" | "stage" | "record_read" | "source_read" | "recall" | "embedding" | "index_metadata" | "index_commit" | "index_rank" | "projection" | "projection_commit" | "projection_readback", manifest?: InputManifest, embedding?: EmbeddingGuardRequest,
-        projection?: { readonly digest?: string; check(): Promise<void> }): PolicyBoundary {
+      function makeBoundary(mode: "inspection" | "source_access" | "record_access" | "stage" | "record_read" | "source_read" | "recall" | "embedding" | "index_metadata" | "index_commit" | "index_rank" | "projection" | "projection_commit" | "projection_readback" | "historical_source" | "historical_record" | "historical_stage", manifest?: InputManifest, embedding?: EmbeddingGuardRequest,
+        projection?: { readonly digest?: string; check(): Promise<void> }, historical?: () => Promise<void>): PolicyBoundary {
         live();
         if (boundaries.size >= 64) return refuse();
         const context: PolicyContext = Object.freeze({ scope: bound, policyRevision: env.revision, classificationMode: "not_configured", trustedCaller: PLUGIN_ID });
-        async function authorized() { await checkpoint(scope!); if (mode === "projection" || mode === "projection_commit") await projection!.check(); live(); }
+        async function authorized() { await checkpoint(scope!); if (mode === "projection" || mode === "projection_commit") await projection!.check(); if (historical) await historical(); live(); }
         const hostPolicy: PolicyHost = {
-          apiVersion: 2,
+          apiVersion: 3,
           async resolvePolicyContext() { await authorized(); return context; },
           async authorizeAccess(binding) {
             await authorized();
             const r = binding.request;
             const allowed = mode === "inspection" ? !!actorCurrent && r.action === "record_access" && r.manifest.length === 0 && !("proposed" in r)
-              : r.action === "storage_resolution" ? mode === "stage" && r.manifest.length === 0
+              : r.action === "storage_resolution" ? (mode === "stage" || mode === "historical_stage") && r.manifest.length === 0
               : mode === "index_metadata" || mode === "index_commit" || mode === "index_rank"
                 ? !actorCurrent && r.action === (mode === "index_metadata" ? "record_access" : mode === "index_commit" ? "commit" : "search_rank")
                   && !!manifest?.length && same(r.manifest, manifest) && !("proposed" in r)
@@ -245,6 +323,10 @@ export async function createSessionAccess(activation: SessionActivation, options
                 : mode === "projection" ? !!projectionCurrent && ["projection", "classification_admission"].includes(r.action)
                   && same(r.manifest, manifest) && "proposed" in r && same(r.proposed, { kind: "not_configured" })
                   && (r.action === "classification_admission" || ("contentDigest" in r && r.contentDigest === projection!.digest))
+                : mode === "historical_source" || mode === "historical_record" ? !foregroundCurrent && !!manifest?.length
+                  && r.action === (mode === "historical_source" ? "source_access" : "record_access") && same(r.manifest, manifest) && !("proposed" in r)
+                : mode === "historical_stage" ? !foregroundCurrent && !!manifest?.length
+                  && ["model_request", "classification_admission", "commit"].includes(r.action) && same(r.manifest, manifest)
                 : mode === "stage" ? ["model_request", "classification_admission", "commit"].includes(r.action) && same(r.manifest, manifest)
                 : mode === "recall" ? ["recall", "classification_admission"].includes(r.action) && same(r.manifest, manifest)
                   : mode === "record_read" || mode === "source_read"
@@ -259,7 +341,7 @@ export async function createSessionAccess(activation: SessionActivation, options
                 && same(binding.proposed, { kind: "not_configured" }) && same(binding.admitted, { kind: "not_configured" }));
             return allowed ? { status: "allowed", value: binding } : { status: "denied" };
           },
-          async resolveStorage() { await authorized(); return mode === "stage"
+          async resolveStorage() { await authorized(); return mode === "stage" || mode === "historical_stage"
             ? { status: "allowed", value: { context, mode: "local_database", databasePath: identity!.databasePath } } : { status: "denied" }; },
           subscribeInvalidation(_scope, invalidate) { invalidators.add(invalidate); return () => { invalidators.delete(invalidate); }; },
         };
@@ -310,28 +392,20 @@ export async function createSessionAccess(activation: SessionActivation, options
         } finally { boundary.dispose(); }
       }
       async function readOrientation(processingStart: string): Promise<readonly MemoryView[]> {
-        // Own the exact prepared window before any authority awaits. Reset may
-        // advance the active pair, but does not revoke this retained window.
-        const window = counter(processingStart, "9223372036854775807");
-        const boundary = makeBoundary("record_access");
-        try {
-          const result = await boundary.guard({ action: "record_access", manifest: [] }, async () => {
-            await current(); live();
-            return store.readWindowMemory({ databasePath: identity!.databasePath, scope: scope!, processingStart: window,
-              maxRecords: 64, maxTextBytes: 64 * 1024, maxBytes: 2 * 1024 * 1024 });
+        // Accounting owns the retained window, complete inventory and separate
+        // exact-header permissions. Reuse its bounded whole-record selection.
+        const { input, orientation } = await prepareMemoryAccounting(processingStart);
+        live();
+        const bodies = new Map(input.bodies.map(body => [JSON.stringify(body.header), body.record]));
+        return Object.freeze(orientation.selected.map(({ header }) => {
+          const record = bodies.get(JSON.stringify(header));
+          if (!record) return refuse();
+          return Object.freeze({
+            scope: bound, id: header.id, recordKind: header.kind, text: record.text, contentDigest: header.payloadDigest,
+            sourceTime: record.metadata.sourceTime, eventTime: record.metadata.eventTime,
+            importance: record.metadata.importance, classification: header.admittedClassification,
           });
-          if (result.status !== "allowed") return refuse();
-          if (result.value.status !== "ok") {
-            if (result.value.code === "TOO_LARGE") throw new Error("OM_ORIENTATION_TOO_LARGE");
-            return refuse();
-          }
-          live();
-          return Object.freeze(result.value.result.records.map(({ record, contentDigest }) => Object.freeze({
-            scope: bound, id: record.id, recordKind: record.derivation.kind === "observation" || record.derivation.kind === "consolidated_observation" ? "observation" as const : "reflection" as const,
-            text: record.text, contentDigest, sourceTime: record.metadata.sourceTime, eventTime: record.metadata.eventTime,
-            importance: record.metadata.importance, classification: record.metadata.admittedClassification,
-          })));
-        } finally { boundary.dispose(); }
+        }));
       }
       // These permissions are deliberately distinct from stage/model/commit grants.
       async function protectedRead<T>(mode: "record_access" | "source_access" | "record_read" | "source_read", manifest: InputManifest, effect: () => Promise<T>): Promise<T> {
@@ -442,92 +516,75 @@ export async function createSessionAccess(activation: SessionActivation, options
         return indexOperation(request.signal, async (config, check) => {
           const space = indexSpace(config);
           const page = await headerPage(request.after, request.upperRevision, 16, check);
-          let present = 0, inserted = 0, existing = 0;
-          if (page.headers.length) {
-            const manifest = ownedManifest(page.headers.flatMap(h => recordManifest(h)), bound);
-            const args = { space, candidateHeaders: page.headers, upperRevision: null, maxBytes: INDEX_BYTES };
-            captureVectorCommand("read_vector_metadata", args, scope!);
-            const metadata = await indexGuard("index_metadata", manifest, check, async () => {
-              check();
-              const reply = await store.readVectorMetadata({ databasePath: identity!.databasePath, scope: scope!, ...args });
-              if (reply.status !== "ok") return refuse();
-              return validateVectorReply("read_vector_metadata", reply.result, args, scope!) as VectorMetadataPage;
-            });
-            const documents: IndexDocument[] = [];
-            for (const [i, entry] of metadata.entries.entries()) {
-              if (entry.metadata) { present++; continue; }
-              check(); documents.push(await prepareDocument(page.headers[i], page.upperRevision, request.signal)); check();
-            }
-            for (const batch of documentBatches(documents)) {
-              check();
-              const prepared = prepareEmbedding(config, ownedManifest(batch.map(d => d.manifest), bound), batch.map(d => d.text), "documents");
-              const result = await embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal);
-              if (result.status !== "ok") return result;
-              check();
+          const result = await indexHeaderPage(request, space, page, { check,
+            async metadata(headers) {
+              const manifest = ownedManifest(headers.flatMap(h => recordManifest(h)), bound);
+              const args = { space, candidateHeaders: headers, upperRevision: null, maxBytes: INDEX_BYTES };
+              captureVectorCommand("read_vector_metadata", args, scope!);
+              return indexGuard("index_metadata", manifest, check, async () => {
+                check();
+                const reply = await store.readVectorMetadata({ databasePath: identity!.databasePath, scope: scope!, ...args });
+                if (reply.status !== "ok") return refuse();
+                return validateVectorReply("read_vector_metadata", reply.result, args, scope!) as VectorMetadataPage;
+              });
+            },
+            document: (header, cut) => prepareDocument(header, cut, request.signal),
+            prepare: batch => prepareEmbedding(config, ownedManifest(batch.map(d => d.manifest), bound), batch.map(d => d.text), "documents"),
+            embed: prepared => embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal),
+            async put(batch, prepared, result) {
               const items = indexItems(batch, prepared, result, space), put = { space, items };
               captureVectorCommand("put_vectors", put, scope!);
               let issued = false;
               try {
-                const outcome = await indexGuard("index_commit", prepared.request.manifest, check, async () => {
+                return await indexGuard("index_commit", prepared.request.manifest, check, async () => {
                   // Reprove retained success correspondence immediately before the owned write.
                   indexItems(batch, prepared, result, space); check(); issued = true;
                   const reply = await store.putVectors({ databasePath: identity!.databasePath, scope: scope!, ...put });
                   if (reply.status !== "ok") return refuse();
                   return validateVectorReply("put_vectors", reply.result, put, scope!) as VectorPutOutcome;
                 });
-                inserted += outcome.inserted; existing += outcome.existing;
               } catch (error) {
                 if (issued) return Object.freeze({ status: "unavailable", code: "commit_unconfirmed" });
                 throw error;
               }
-            }
-          }
-          await current(); check();
-          return Object.freeze({ status: "ok", coverage: "page_metadata_only", space, upperRevision: page.upperRevision,
-            after: page.headers.at(-1) ?? request.after, hasMore: page.hasMore, examined: page.headers.length, present, inserted, existing });
+            },
+          });
+          if (result.status !== "ok") return result;
+          await current(); check(); return result;
         });
       }
       function searchMemoryHeaders(input: HeaderSearchRequest): Promise<HeaderSearchResult> {
         let request: HeaderSearchRequest;
         try { request = ownHeaderSearch(input); } catch { return Promise.resolve(embeddingUnavailable("invalid_input")); }
         return indexOperation(request.signal, async (config, check) => {
-          const space = indexSpace(config), prepared = queryPreparation(config, request.text);
-          let page = await headerPage(null, request.upperRevision ?? null, Math.min(64, request.maxRecords), check);
-          const cut = page.upperRevision;
-          let examined = 0, missing = 0, hits: VectorRanking["hits"] = Object.freeze([]);
-          if (!page.headers.length) {
-            // Even the no-HTTP empty-corpus path checks the owned query permission.
-            const boundary = makeBoundary("embedding", prepared.request.manifest, prepared.request);
-            try {
-              const permission = await boundary.guard(prepared.request, async () => { await current(); check(); });
-              if (permission.status !== "allowed") return refuse();
-            } finally { boundary.dispose(); }
-          } else {
-            const result = await embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal);
-            if (result.status !== "ok") return result;
-            verifyIndexEmbedding(prepared, result, space); check();
-            while (true) {
-              const headers = Object.freeze([...page.headers, ...hits.map(h => h.header)]);
+          const space = indexSpace(config);
+          const result = await searchHeaderPages<RecordHeader>(request, space, { check,
+            page: (after, cut, limit) => headerPage(after, cut, limit, check),
+            prepare: () => queryPreparation(config, request.text),
+            async authorizeEmpty(prepared) {
+              // Even the no-HTTP empty-corpus path checks the owned query permission.
+              const boundary = makeBoundary("embedding", prepared.request.manifest, prepared.request);
+              try {
+                const permission = await boundary.guard(prepared.request, async () => { await current(); check(); });
+                if (permission.status !== "allowed") return refuse();
+              } finally { boundary.dispose(); }
+            },
+            embed: prepared => embed(prepared, r => makeBoundary("embedding", r.manifest, r), controller.signal, request.signal),
+            async rank(headers, cut, prepared, result) {
               const manifest = ownedManifest([...headers.flatMap(h => recordManifest(h)), ...prepared.request.manifest], bound);
+              verifyIndexEmbedding(prepared, result, space);
               const args = { space, candidateHeaders: headers, upperRevision: cut, queryValues: result.vectors[0].values, limit: request.limit, maxBytes: INDEX_BYTES };
               captureVectorCommand("rank_vectors", args, scope!);
-              const ranking = await indexGuard("index_rank", manifest, check, async () => {
+              return indexGuard("index_rank", manifest, check, async () => {
                 verifyIndexEmbedding(prepared, result, space); check();
                 const reply = await store.rankVectors({ databasePath: identity!.databasePath, scope: scope!, ...args });
                 if (reply.status !== "ok") return refuse();
                 return validateVectorReply("rank_vectors", reply.result, args, scope!) as VectorRanking;
               });
-              examined += page.headers.length;
-              // Retained hits already have vectors at this cut; only fresh missing candidates count.
-              missing += ranking.missingIds.length; hits = ranking.hits;
-              if (!page.hasMore || examined === request.maxRecords) break;
-              page = await headerPage(page.headers.at(-1)!, cut, Math.min(64, request.maxRecords - examined), check);
-            }
-          }
-          await current(); check();
-          const partialReasons = Object.freeze([...(missing ? ["missing_vectors" as const] : []), ...(page.hasMore ? ["scan_limit" as const] : [])]);
-          return Object.freeze({ status: "ok", availability: partialReasons.length ? "partial" : "complete", partialReasons,
-            space, upperRevision: cut, examined, missing, hasMore: page.hasMore, hits });
+            },
+          });
+          if (result.status !== "ok") return result;
+          await current(); check(); return result;
         });
       }
       async function activeMemorySnapshot(args: { processingStart: string }): Promise<RuntimeResult<ActiveMemorySnapshot>> {
@@ -650,15 +707,64 @@ export async function createSessionAccess(activation: SessionActivation, options
           }
         });
       }
+      const receiptSources = new WeakMap<object, AcceptedReceiptSource>();
+      async function ownStoreRead<T>(operation: Parameters<typeof captureRuntimeRequest>[0], args: object, effect: () => Promise<RuntimeResult<T>>): Promise<T> {
+        const captured = captureRuntimeRequest(operation, args);
+        const raw = new ProjectionJsonBudget().copy(await effect(), 4 * 1024 * 1024);
+        const r = plainData(raw, ["wireVersion", "status", "scope", "result", "code"], ["scope", "result", "code"]);
+        const reply = validateRuntimeReply(JSON.stringify(r.status === "ok" ? { ...r, operation } : r), captured);
+        if (reply.status !== "ok" || !("result" in reply)) return refuse();
+        return new ProjectionJsonBudget().copy(reply.result, 4 * 1024 * 1024) as T;
+      }
       if (projectionCurrent) return createProjectionScopeAccess({
         scope, revision: env.revision, live, supervise, capturedMemoryInput, prepareProjectionMemory, noteFailure: projectionNote,
+        legacyReplacement: !options.config.backfill.enabled,
+        ...(options.config.backfill.enabled && options.loadOwnerMemoryRendering ? {
+          async prepareOwnerContext() {
+            // Capture the window and immutable examination metadata before the
+            // complete owner cut. Later Observer work cannot widen this prefix
+            // or renumber captures. Coverage grants removal only, not additive access.
+            const covered = await checkpoint(scope);
+            let receipts: AcceptedReceiptSource | undefined, replacementProof: BoundedReplacementProofNotAttempted | undefined;
+            let expected: MemoryOwnerBinding | undefined;
+            // Historical-only attachments have no accepted-delivery route. Empty
+            // accepted coverage needs no removal proof, but still prepares the owner.
+            if (covered.current !== covered.start) {
+              const scoped = { databasePath: identity!.databasePath, scope };
+              expected = await protectedRead("record_access", [], () => ownStoreRead("read_memory_owner_binding", scoped, () => store.readMemoryOwnerBinding(scoped)));
+              // Installed accepted receipts use the original processing window.
+              // Bind the count to that exact owner/window, not a legacy cursor or
+              // lifetime capture count. Malformed/failed/denied reads still throw.
+              if (covered.start !== "0" || expected.activeWindow !== "1") return refuse();
+              const progressArgs = { ...scoped, expected };
+              const progress = await protectedRead("record_access", [], () => ownStoreRead("read_installed_observer_progress", progressArgs, () => store.readInstalledObserverProgress(progressArgs)));
+              if (BigInt(progress.revision) > 64n) {
+                // No receipt enumeration or source I/O. The count proves only
+                // that complete replacement proof exceeds this call's work cap.
+                replacementProof = Object.freeze({ status: "bounded_proof_not_attempted", reason: "receipt_count_limit", acceptedExaminations: progress.revision });
+              } else {
+                const args = { ...scoped, expected, maxBytes: 1024 * 1024 };
+                receipts = await protectedRead("record_access", [], () => ownStoreRead("read_accepted_receipts", args, () => store.readAcceptedReceipts(args)));
+              }
+            }
+            const prepared = await prepareSessionOwnerContext({ scope, identity: identity!, store, revision: env.revision,
+              live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+              loadRendering: options.loadOwnerMemoryRendering! });
+            if (!prepared) return undefined;
+            if (expected && (!same(prepared.identity.owner, expected.owner) || prepared.identity.window !== expected.activeWindow)) return refuse();
+            const result = Object.freeze({ ...prepared, checkpoint: covered, ...(replacementProof ? { replacementProof } : {}) });
+            if (receipts) receiptSources.set(result, receipts);
+            return result;
+          },
+        } : {}),
         checkWindow: start => projectionGuard(projectionNote, "WINDOW", async () => {
           if ((await checkpoint(scope)).start !== start) return refuse();
         }),
         async prepareSource(memory, state, saved, check, selectedTurnCount) {
           let loaded: ProjectionSdk | undefined, fence: Error | undefined;
           try {
-            return await prepareNativeProjectionSource({ memory, state, saved, scope, check, selectedTurnCount, noteFailure: projectionNote,
+            const common = typeof memory === "object" && memory !== null ? receiptSources.get(memory) : undefined;
+            const hooks = { memory, state, saved, scope, check, selectedTurnCount, noteFailure: projectionNote,
               async captures() {
                 const request = { databasePath: identity!.databasePath, scope, afterRevision: state.checkpoint.start,
                   upperRevision: state.checkpoint.current, limit: 64, maxBytes: 1024 * 1024 };
@@ -674,7 +780,7 @@ export async function createSessionAccess(activation: SessionActivation, options
                   return new ProjectionJsonBudget().copy(reply.result, 4 * 1024 * 1024) as import("@efpiva/observational-memory/runtime-store").CapturePage;
                 }));
               },
-              async read(cursor, maxMessages, ownResult) {
+              async read<T>(cursor: string | undefined, maxMessages: number, ownResult: (raw: unknown) => T): Promise<T> {
                 if (!loaded) {
                   const publicSubpath = "openclaw/plugin-sdk/context-engine-transcript-runtime";
                   const sdk: ProjectionSdk = await (options.loadProjectionSdk ? options.loadProjectionSdk() : import(publicSubpath));
@@ -704,7 +810,26 @@ export async function createSessionAccess(activation: SessionActivation, options
                   return refuse();
                 }
               },
-            });
+            };
+            if (common) {
+              if (saved || selectedTurnCount !== undefined) return refuse();
+              return await prepareCommonProjectionSource({ memory, scope, source: common, check, read: hooks.read, noteFailure: projectionNote,
+                async capture(receipt) {
+                  const args = { databasePath: identity!.databasePath, scope, advancementId: receipt.target.advancementId };
+                  const manifest = ownedManifest([
+                    { kind: "read", id: receipt.target.advancementId, scope: bound, contentDigest: receipt.target.deliveredMessagesDigest.value, classification: { kind: "not_configured" } },
+                    { kind: "read", id: "om-projection-receipt-container-v1", scope: bound, contentDigest: historyHash("om-projection-receipt-container-v1", receipt), classification: { kind: "not_configured" } },
+                  ], bound);
+                  const body = await protectedRead("source_read", manifest, () => ownStoreRead("read", args, () => store.read(args)));
+                  if (!body.target) return refuse();
+                  return body.target as CapturedTurn;
+                },
+              });
+            }
+            // Absence of common receipt proof never authorizes the legacy
+            // arrival-page reader, including deliberately bounded-out calls.
+            if (options.config.backfill.enabled) return refuse();
+            return await prepareNativeProjectionSource(hooks);
           } catch (error) {
             if (fence !== undefined && error === fence) throw fence;
             throw new Error("OM_PROJECTION_UNAVAILABLE");
@@ -732,7 +857,7 @@ export async function createSessionAccess(activation: SessionActivation, options
               const raw = await store.saveProjection({ databasePath: identity!.databasePath, scope, request });
               // Capture effect knowledge before the guard's post-effect authority checks.
               const r = plainData(raw, ["wireVersion", "status", "scope", "result"]);
-              if (r.wireVersion !== 2 || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
+              if (r.wireVersion !== RUNTIME_STORE_WIRE_VERSION || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
               receipt(validateProjectionReply("save_projection", r.result, args, scope) as ProjectionSaveReceipt);
             });
             if (result.status !== "allowed") return refuse();
@@ -748,7 +873,7 @@ export async function createSessionAccess(activation: SessionActivation, options
               const raw = await store.readSavedProjection({ databasePath: identity!.databasePath, scope, selectionId, expectedRequestDigest });
               if (raw.status !== "ok") noteProjection(projectionNote, "SELECTED_READ", projectionReplyReason(raw));
               const r = plainData(raw, ["wireVersion", "status", "scope", "result"]);
-              if (r.wireVersion !== 2 || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
+              if (r.wireVersion !== RUNTIME_STORE_WIRE_VERSION || r.status !== "ok" || !same(runtimeScope(r.scope), scope)) return refuse();
               return validateProjectionReply("read_saved_projection", r.result, args, scope) as SavedProjection | null;
             });
             if (result.status !== "allowed") return refuse();
@@ -771,7 +896,25 @@ export async function createSessionAccess(activation: SessionActivation, options
           } finally { boundary.dispose(); }
         },
       });
+      async function exposeRecall<T>(input: InputManifest, contentDigest: string, consumer: () => T): Promise<T> {
+        const manifest = ownedManifest(input, bound), digest = id(contentDigest), boundary = makeBoundary("recall", manifest);
+        return supervise(async () => {
+          try {
+            const result = await boundary.expose({ use: "recall", manifest, proposed: { kind: "not_configured" }, contentDigest: digest }, consumer);
+            if (result.status !== "allowed") throw new Error("OM_RECALL_DENIED");
+            await current(); live(); return result.value;
+          } finally { boundary.dispose(); }
+        });
+      }
       return Object.freeze({ scope, indexMemoryPage, searchMemoryHeaders, readActiveMemorySnapshot, prepareMemoryAccounting, prepareProjectionMemory,
+        ...(actorCurrent ? { ownerRecall: createActorOwnerRecall({ scope, databasePath: identity!.databasePath, store, live,
+          protect: (mode, manifest, effect) => supervise(() => protectedRead(mode, ownedManifest(manifest, bound), effect)), expose: exposeRecall }) } : {}),
+        forHistoricalImport(descriptor: HistoricalDescriptor) {
+          if (foregroundCurrent) return refuse();
+          return createHistoricalScopeAccess(descriptor, { scope, bound, databasePath: identity!.databasePath, store, live, current, supervise,
+            manifest: value => ownedManifest(value, bound),
+            boundary: (mode, manifest, check) => makeBoundary(mode, manifest, undefined, undefined, check) });
+        },
         async readMemoryMemberships(request: { readonly processingStart: string; readonly cut: string; readonly headers: readonly RecordHeader[] }): Promise<readonly RecordMembership[]> {
           let args: { processingStart: string; cut: string; headers: readonly RecordHeader[] }, manifest: InputManifest;
           try {
@@ -851,16 +994,7 @@ export async function createSessionAccess(activation: SessionActivation, options
           const header = capturedSourceHeader(value, scope), cut = counter(upperRevision, "9223372036854775807"), manifest = sourceManifest(header);
           return supervise(() => protectedRead("source_read", manifest, () => store.readSourceBound({ databasePath: identity!.databasePath, scope, header, upperRevision: cut, maxBytes: 8 * 1024 * 1024 })));
         },
-        exposeRecall<T>(input: InputManifest, contentDigest: string, consumer: () => T): Promise<T> {
-          const manifest = ownedManifest(input, bound), digest = id(contentDigest), boundary = makeBoundary("recall", manifest);
-          return supervise(async () => {
-            try {
-              const result = await boundary.expose({ use: "recall", manifest, proposed: { kind: "not_configured" }, contentDigest: digest }, consumer);
-              if (result.status !== "allowed") throw new Error("OM_RECALL_DENIED");
-              await current(); live(); return result.value;
-            } finally { boundary.dispose(); }
-          });
-        },
+        exposeRecall,
         readCheckpoint: () => supervise(() => checkpoint(scope)),
         prepareObserver: () => supervise(() => prepare("observer")),
         prepareReflector: () => supervise(() => prepare("reflector")),
@@ -871,8 +1005,123 @@ export async function createSessionAccess(activation: SessionActivation, options
         },
       });
     }
+    async function historyCurrent() {
+      await current();
+      const configured = env.configured(), logicalStore = env.configuredStore(configured, agentId);
+      live();
+      const latest = await host.getSessionEntryAsync({ agentId, storePath: logicalStore,
+        sessionKey: active.sessionKey, readConsistency: "latest" });
+      env.configured(); live();
+      if (!latest || own(latest, "sessionId") !== active.sessionId) return refuse();
+      const placement = await env.placement(sdk, agentId, identity!.nativeStoreId);
+      env.configured(); live();
+      if (env.configuredStore(env.configured(), agentId) !== logicalStore) return refuse();
+      return Object.freeze({ storePath: logicalStore, placement });
+    }
+    function historyScope(value: RuntimeScope) {
+      live(); env.configured();
+      const captured = Object.freeze(runtimeScope(value)), scope = catalog.get(JSON.stringify(captured));
+      if (!scope) return refuse();
+      return scope;
+    }
+    function historySubscribe(invalidate: () => void) { invalidators.add(invalidate); return () => { invalidators.delete(invalidate); }; }
     const binding: SessionAccess = Object.freeze({ locator, identity, signal: controller.signal,
       discoverScopes: () => supervise(discoverScopes),
+      ...(!foregroundCurrent ? {
+        verifyInstalledExtraction(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => verifySessionInstalledExtraction({ scope, identity, store, revision: env.revision,
+            historyEnabled: options.config.backfill.enabled, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe }));
+        },
+        prepareInstalledAcceptedDelivery(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionAcceptedDelivery({ scope, identity, store, revision: env.revision,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemoryRendering && options.loadInstalledMaintenanceCandidate && options.loadOwnerMaintenanceComparison && maintenanceWorker ? {
+        publishInstalledMaintenance(value: RuntimeScope, recordKind: "observation" | "reflection") {
+          const scope = historyScope(value);
+          return supervise(() => runSessionInstalledMaintenancePublication({ scope, identity, store, revision: env.revision, config: options.config, host, signal: controller.signal,
+            environment: options.environment, supervise, recordKind, live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadRendering: options.loadOwnerMemoryRendering!, loadCandidate: options.loadInstalledMaintenanceCandidate!, loadComparison: options.loadOwnerMaintenanceComparison!,
+            embeddingDependencies: options.embeddingDependencies }, maintenanceWorker));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemoryRendering && options.loadInstalledMaintenanceCandidate && maintenanceWorker ? {
+        prepareInstalledMaintenanceExecution(value:RuntimeScope,recordKind:"observation"|"reflection") {
+          const scope=historyScope(value);
+          return supervise(()=>prepareSessionInstalledMaintenance({scope,identity,store,revision:env.revision,config:options.config,host,signal:controller.signal,
+            environment:options.environment,supervise,recordKind,live(){live();env.configured();},current:historyCurrent,subscribe:historySubscribe,
+            loadRendering:options.loadOwnerMemoryRendering!,loadCandidate:options.loadInstalledMaintenanceCandidate!,embeddingDependencies:options.embeddingDependencies}, maintenanceWorker));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemoryRendering ? {
+        readOwnerMemoryPressure(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => readSessionOwnerPressure({ scope, identity, store, revision: env.revision,
+            config: options.config, live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadRendering: options.loadOwnerMemoryRendering! }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemorySelection ? {
+        prepareOwnerReflector(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionOwnerReflector({ scope, identity, store, revision: env.revision,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe }));
+        },
+        prepareOwnerOrientation(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionOwnerOrientation({ scope, identity, store, revision: env.revision,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadSelection: options.loadOwnerMemorySelection! }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadOwnerMemorySelection && options.loadInstalledReflectorCandidate && reflectorWorker ? {
+        publishInstalledReflector(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => runSessionInstalledReflectorPublication({ scope, identity, store, revision: env.revision,
+            config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledReflectorCandidate! }, reflectorWorker));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.config.backfill.enabled ? {
+        intakeHistory(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => intakeSessionHistory({ scope, locator, identity, store, revision: env.revision,
+            live() { live(); env.configured(); }, current: historyCurrent, subscribe: historySubscribe,
+            loadModule: options.loadHistoryIntakeModule,
+          }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.loadHistoricalObserverPreparation && options.loadOwnerMemorySelection && options.loadInstalledObserverCandidate ? {
+        ...(installedWorker ? { publishInstalledObserver(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => runSessionInstalledObserverPublication({ scope, identity, store, revision: env.revision,
+            config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+            batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
+            loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }, installedWorker));
+        } } : {}),
+        prepareInstalledObserverExecution(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionInstalledObserver({ scope, identity, store, revision: env.revision,
+            config: options.config, host, signal: controller.signal, environment: options.environment, supervise,
+            batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation!,
+            loadSelection: options.loadOwnerMemorySelection!, loadCandidate: options.loadInstalledObserverCandidate! }));
+        },
+      } : {}),
+      ...(!foregroundCurrent && options.config.backfill.enabled && options.loadHistoricalObserverPreparation ? {
+        prepareHistoricalObserver(value: RuntimeScope) {
+          const scope = historyScope(value);
+          return supervise(() => prepareSessionHistoricalObserver({ scope, identity, store, revision: env.revision,
+            batchMaxTokens: options.config.observer.batchMaxTokens, live() { live(); env.configured(); },
+            current: historyCurrent, subscribe: historySubscribe, loadPreparation: options.loadHistoricalObserverPreparation! }));
+        },
+      } : {}),
       forScope(value: RuntimeScope) { if (projectionCurrent) return refuse(); return scopeAccess(value) as SessionScopeAccess; },
       forInspectionScope(value: RuntimeScope) { return scopeAccess(value, true) as SessionInspectionAccess; },
       ...(projectionCurrent ? { forProjectionScope: (value: RuntimeScope) => scopeAccess(value) as ProjectionScopeAccess } : {}), close, dispose });

@@ -9,6 +9,7 @@ import type { MemoryRecord, RuntimeResult, RuntimeStore, SaveProjection, Project
 import { addonPath, captureFixture, gate, target } from "./capture-test-fixture.ts";
 import { createSessionAccess } from "./session-access.ts";
 import type { SessionAccess, SessionAccessOptions } from "./session-access.ts";
+import { ownSelectedProjectionReply } from "./projection-access.ts";
 import type { PreparedSelectedProjection } from "./projection-access.ts";
 import type { ProjectionNativeRead, ProjectionSdk, ProjectionSourcePreparation } from "./projection-native-source.ts";
 import type { ProtectedProjectionMemory } from "./session-access.ts";
@@ -95,6 +96,28 @@ async function fixture(options: {
   } catch (e) { await Promise.all(attachments.map(a => a.dispose())); await consumer.dispose(); await f.clean(); throw e; }
 }
 
+test("opt-in common memory never hydrates a legacy selection or prepares its source graph", async () => {
+  const f = await fixture();
+  try {
+    const saved = ok(await store.readSelectedProjection(f.native));
+    const config = { ...f.config, backfill: { ...f.config.backfill, enabled: true } };
+    f.cfg.plugins.entries["observational-memory"].config.backfill = { enabled: true };
+    let stateReads = 0, bodyReads = 0, viewLoads = 0;
+    const access = await f.attach({ config,
+      loadMemoryView: async () => { viewLoads++; return binding; },
+      loadStore: async () => ({ ...store,
+        async readProjectionState(r) { stateReads++; return store.readProjectionState(r); },
+        async readRecordBound(r) { bodyReads++; return store.readRecordBound(r); },
+      }),
+    });
+    const scope = access.forProjectionScope!((await access.discoverScopes())[0]);
+    assert.deepEqual(await scope.prepareSelectedProjection(), { status: "unusable", reason: "legacy_memory" });
+    await assert.rejects(scope.prepareProjectionMemory(), unavailable);
+    assert.deepEqual({ stateReads, bodyReads, viewLoads }, { stateReads: 0, bodyReads: 0, viewLoads: 0 });
+    assert.deepEqual(ok(await store.readSelectedProjection(f.native)), saved, "refusal does not clear or rewrite legacy S1");
+  } finally { await f.clean(); }
+});
+
 test("projection failure notes identify selected currentness and exposure without changing refusal", async () => {
   const f = await fixture();
   try {
@@ -176,15 +199,25 @@ test("known null and verified policy mismatch are distinct and never hydrate bod
   }
 });
 
-for (const kind of ["storage", "throw", "null", "corruption", "scope", "window", "wire"] as const) test(`selected ${kind} reply is unavailable, never no-selection`, async () => {
+test("actual addon no-selection reply requires the current runtime envelope, not legacy v2", async () => {
+  const f = await fixture({ save: false });
+  try {
+    const reply = await store.readSelectedProjection(f.native);
+    assert.equal(reply.wireVersion, 3);
+    assert.deepEqual(ownSelectedProjectionReply(reply, f.scope), { processingStart: "0", selected: null });
+    assert.throws(() => ownSelectedProjectionReply({ ...reply, wireVersion: 2 }, f.scope), unavailable);
+  } finally { await f.clean(); }
+});
+
+for (const kind of ["storage", "throw", "null", "corruption", "scope", "window", "wire", "legacy"] as const) test(`selected ${kind} reply is unavailable, never no-selection`, async () => {
   let reads = 0;
   const f = await fixture({ store: s => ({ ...s,
     async readSelectedProjection(r) {
-      if (kind === "storage") return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" };
+      if (kind === "storage") return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" };
       if (kind === "throw") throw Error("private storage diagnostic");
       const reply = structuredClone(await s.readSelectedProjection(r)); if (reply.status !== "ok") return reply;
       if (kind === "null") (reply as any).result = null;
-      else if (kind === "wire") (reply as any).wireVersion = 999;
+      else if (kind === "wire" || kind === "legacy") (reply as any).wireVersion = kind === "legacy" ? 2 : 999;
       else if (kind === "scope") reply.scope.sessionId = "foreign";
       else if (kind === "window") (reply.result as any).processingStart = "99";
       else (reply.result.selected!.head as any).digest = "0".repeat(64);
@@ -336,7 +369,7 @@ for (const kind of ["partial", "empty", "corrupt", "scope", "error"] as const) t
     if (kind === "empty") { reply.result.targets = []; reply.result.afterRevision = "0"; }
     if (kind === "corrupt") reply.result.targets[0].messagesJson = "[]";
     if (kind === "scope") reply.scope.sessionId = "other";
-    if (kind === "error") return { wireVersion: 2, status: "error", code: "STORAGE_FAILURE" };
+    if (kind === "error") return { wireVersion: 3, status: "error", code: "STORAGE_FAILURE" };
     return reply;
   } }) });
   try {
@@ -398,7 +431,7 @@ for (const kind of ["digest", "parent", "ordinal", "owner", "cursor"] as const) 
       bodies: p2.input.bodies, source, policyBinding: sha(JSON.stringify(f.config)) } });
     if (kind === "parent" || kind === "owner") {
       // The real store already binds these descriptors to its accepted containers.
-      assert.deepEqual(savedReply, { wireVersion: 2, status: "error", code: "INVALID_REQUEST" });
+      assert.deepEqual(savedReply, { wireVersion: 3, status: "error", code: "INVALID_REQUEST" });
       assert.equal(ok(await store.readSelectedProjection(f.native)).selected, null); return;
     }
     ok(savedReply);
@@ -681,6 +714,12 @@ test("guarded save owns no-selection baseline, keeps complete P2 and reconstruct
     assert.notEqual(laterP2.state.checkpoint.current, p2.state.checkpoint.current);
     assert.deepEqual((await f.memory()).selected, saved.memory.selected);
     assert.equal(saves, 1);
+    await f.access.dispose();
+    const reopened = await f.attach(), scope = (await reopened.discoverScopes())[0];
+    const restored = await reopened.forProjectionScope!(scope).prepareSelectedProjection();
+    assert.equal(restored.status, "prepared"); if (restored.status !== "prepared") assert.fail();
+    assert.deepEqual(restored.memory.selected, saved.memory.selected);
+    assert.deepEqual(restored.memory.rendering, saved.memory.rendering);
   } finally { await f.clean(); }
 });
 
@@ -770,6 +809,28 @@ test("guarded save permits exactly 128 combined memory/turn inputs without count
     assert.equal((await f.scoped.saveProjection(source, baseline)).status, "saved");
   } finally { await f.clean(); }
 });
+
+for (const operation of ["save", "readback"] as const) for (const wireVersion of [2, 999])
+  test(`guarded ${operation} refuses runtime wire v${wireVersion} without retrying the save`, async () => {
+    let saves = 0, readbacks = 0;
+    const f = await sourceFixture({ store: s => ({ ...s, async saveProjection(r) {
+      saves++;
+      const reply = await s.saveProjection(r); assert.equal(reply.status, "ok");
+      if (operation === "readback") throw Error("lost save reply");
+      return { ...reply, wireVersion } as typeof reply;
+    }, async readSavedProjection(r) {
+      readbacks++;
+      const reply = await s.readSavedProjection(r); assert.equal(reply.status, "ok");
+      return operation === "readback" ? { ...reply, wireVersion } as typeof reply : reply;
+    } }) });
+    try {
+      const { source, baseline } = await saveInputs(f);
+      const outcome = await f.scoped.saveProjection(source, baseline);
+      assert.equal(saves, 1); assert.equal(readbacks, 1);
+      if (operation === "save") assert.equal(outcome.status, "saved", "invalid receipt must reconcile through exact current-version readback");
+      else assert.deepEqual(outcome, { status: "unavailable", effect: "unknown" });
+    } finally { await f.clean(); }
+  });
 
 for (const kind of ["lost", "refused", "unavailable", "conflict", "revoked", "superseded"] as const)
   test(`guarded save reconciles ${kind} reply once without a write retry`, async () => {

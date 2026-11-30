@@ -55,7 +55,7 @@ fn cut(cut: Option<u64>, current: u64) -> Result<u64> {
     }
     Ok(cut)
 }
-fn digest(s: &str) -> bool {
+pub(super) fn source_digest_valid(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -63,7 +63,14 @@ fn digest(s: &str) -> bool {
 fn validate(h: &CapturedSourceHeader) -> Result<()> {
     scope_key(&h.scope)?;
     crate::admission::validate(&h.target, &h.scope).map_err(|_| StoreError::InvalidStoredData)?;
-    let b = &h.binding;
+    validate_binding(&h.binding)?;
+    let AcceptedOrigin::AcceptedDelivery { advancement_id, .. } = &h.binding.origin;
+    if h.target.advancement_id != *advancement_id || h.capture_format != CAPTURE_FORMAT {
+        return Err(StoreError::InvalidStoredData);
+    }
+    Ok(())
+}
+pub(super) fn validate_binding(b: &AcceptedSourceBinding) -> Result<()> {
     let AcceptedOrigin::AcceptedDelivery {
         advancement_id,
         captured_revision,
@@ -74,16 +81,15 @@ fn validate(h: &CapturedSourceHeader) -> Result<()> {
         .source
         .entry_id
         .strip_prefix("accepted:")
-        .is_some_and(digest)
-        || !digest(&b.source.content_digest)
+        .is_some_and(source_digest_valid)
+        || !source_digest_valid(&b.source.content_digest)
         || b.source.content_digest != *message_digest
         || b.source.parent_entry_id.is_some()
         || b.source.sequence.is_some()
         || *captured_revision == 0
         || *captured_revision > i64::MAX as u64
         || *message_index >= MAX_CAPTURE_MESSAGES as u64
-        || h.target.advancement_id != *advancement_id
-        || h.capture_format != CAPTURE_FORMAT
+        || !valid_id(advancement_id)
     {
         return Err(StoreError::InvalidStoredData);
     }
@@ -91,7 +97,7 @@ fn validate(h: &CapturedSourceHeader) -> Result<()> {
 }
 // Deliberately excludes messages_json and records entirely. A broken referenced
 // row is not absence: LEFT JOIN keeps orphaned normalized metadata visible.
-fn load(
+pub(super) fn load(
     c: &Connection,
     key: &str,
     scope: &ScopeIdentity,
@@ -204,42 +210,54 @@ impl MemoryStore {
         if header != *expected {
             return Err(StoreError::ReadBindingMismatch);
         }
-        let capture = runtime::captured_exact(
+        let result = read_body(
             &tx,
             &self.scope_key,
             &self.scope,
-            &header.target.advancement_id,
-            current,
-        )?
-        .ok_or(StoreError::InvalidStoredData)?;
-        let AcceptedOrigin::AcceptedDelivery {
-            captured_revision,
-            message_index,
-            ..
-        } = header.binding.origin;
-        if capture.target != header.target
-            || capture.capture_format != header.capture_format
-            || capture.recorded_revision != captured_revision
-        {
-            return Err(StoreError::InvalidStoredData);
-        }
-        let messages: Vec<&serde_json::value::RawValue> =
-            serde_json::from_str(&capture.messages_json)
-                .map_err(|_| StoreError::InvalidStoredData)?;
-        let raw = messages
-            .get(message_index as usize)
-            .ok_or(StoreError::InvalidStoredData)?;
-        let selected =
-            progress::accepted_message(&self.scope, &capture, message_index as usize, raw)?;
-        if selected.binding != header.binding {
-            return Err(StoreError::InvalidStoredData);
-        }
-        let result = BoundCapturedSource {
             header,
-            raw_json: selected.raw_json,
-        };
-        size(&result, max_bytes)?;
+            current,
+            max_bytes,
+        )?;
         tx.commit()?;
         Ok(Some(result))
     }
+}
+
+/// Same-snapshot body verification after the caller has matched the exact header.
+pub(super) fn read_body(
+    c: &Connection,
+    key: &str,
+    scope: &ScopeIdentity,
+    header: CapturedSourceHeader,
+    current: u64,
+    max_bytes: usize,
+) -> Result<BoundCapturedSource> {
+    let capture = runtime::captured_exact(c, key, scope, &header.target.advancement_id, current)?
+        .ok_or(StoreError::InvalidStoredData)?;
+    let AcceptedOrigin::AcceptedDelivery {
+        captured_revision,
+        message_index,
+        ..
+    } = header.binding.origin;
+    if capture.target != header.target
+        || capture.capture_format != header.capture_format
+        || capture.recorded_revision != captured_revision
+    {
+        return Err(StoreError::InvalidStoredData);
+    }
+    let messages: Vec<&serde_json::value::RawValue> =
+        serde_json::from_str(&capture.messages_json).map_err(|_| StoreError::InvalidStoredData)?;
+    let raw = messages
+        .get(message_index as usize)
+        .ok_or(StoreError::InvalidStoredData)?;
+    let selected = progress::accepted_message(scope, &capture, message_index as usize, raw)?;
+    if selected.binding != header.binding {
+        return Err(StoreError::InvalidStoredData);
+    }
+    let result = BoundCapturedSource {
+        header,
+        raw_json: selected.raw_json,
+    };
+    size(&result, max_bytes)?;
+    Ok(result)
 }

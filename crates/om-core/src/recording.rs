@@ -144,19 +144,19 @@ pub enum FinishOutcome {
     CannotFit,
     Withheld(TerminalStatus),
 }
-enum Slot {
+enum Slot<T> {
     NoSubmission,
     Rejected,
     Incomplete,
     CannotFit,
-    Draft(UnadmittedDraftBatch),
+    Draft(T),
 }
 pub struct DraftRecorder {
     scope: ScopeIdentity,
     stage: Stage,
     sources: Vec<SourceReference>,
     memories: Vec<MemoryReference>,
-    slot: Slot,
+    slot: Slot<UnadmittedDraftBatch>,
 }
 
 // Deliberately do not derive Debug for any content-bearing object, including borrowed inputs.
@@ -175,6 +175,8 @@ redacted_debug!(
 );
 
 pub mod maintenance;
+pub mod owner_maintenance;
+pub mod owner_reflector;
 
 type Result<T> = std::result::Result<T, RecordingError>;
 
@@ -271,12 +273,7 @@ impl DraftRecorder {
         let mut sources = Vec::new();
         let mut observations = Vec::new();
         for (index, id) in ids.iter().enumerate() {
-            if !valid_id(id) {
-                return Err(RecordingError::InvalidCitation { index });
-            }
-            if !seen.insert(*id) {
-                return Err(RecordingError::DuplicateCitation { index });
-            }
+            check_citation_id(&mut seen, id, index)?;
             match self.stage {
                 Stage::Observer => sources.push(
                     self.sources
@@ -305,78 +302,39 @@ impl DraftRecorder {
 
     pub fn submit(&mut self, json: &str) -> Result<SubmissionStatus> {
         self.slot = Slot::Rejected;
-        if json.len() > MAX_ENCODED_BYTES {
-            return Err(RecordingError::TooLarge);
-        }
-        let submission = match self.stage {
-            Stage::Observer => serde_json::from_str::<Submission<ObserverWire>>(json)
-                .map(|s| s.map(ObserverWire::into_parts)),
-            Stage::Reflector => serde_json::from_str::<Submission<ReflectorWire>>(json)
-                .map(|s| s.map(ReflectorWire::into_parts)),
-        }
-        .map_err(|_| RecordingError::InvalidJson)?;
-        let records = match submission {
-            Submission::Incomplete {} => {
-                self.slot = Slot::Incomplete;
-                return Ok(SubmissionStatus::Incomplete);
-            }
-            Submission::CannotFit {} => {
-                self.slot = Slot::CannotFit;
-                return Ok(SubmissionStatus::CannotFit);
-            }
-            Submission::Complete { records } => records,
-        };
-        if records.len() > MAX_DRAFTS {
-            return Err(RecordingError::TooLarge);
-        }
-        let mut text_bytes = 0usize;
-        let mut resolved = Vec::new();
-        for (index, (text, importance, classification, ids)) in records.into_iter().enumerate() {
-            text_bytes += text.len();
-            if text_bytes > MAX_TEXT_BYTES {
-                return Err(RecordingError::TooLarge);
-            }
-            if text.trim().is_empty() || ids.is_empty() {
-                return Err(RecordingError::InvalidDraft { index });
-            }
-            let proposed_classification = classification.into_classification(index)?;
-            let references = self.resolve(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
-            resolved.push(ResolvedDraft {
-                content: DraftContent {
-                    text,
-                    importance: importance.into(),
-                    proposed_classification,
-                },
-                references,
-            });
-        }
-        // Same serialized shape as the owned batch; references serialize identically
-        // to owned values. Do this before cloning repeated captured metadata.
-        bounded(&BatchView {
-            scope: &self.scope,
-            stage: self.stage,
-            drafts: &resolved,
-        })?;
-        let drafts = resolved
-            .into_iter()
-            .map(|r| match r.references {
-                ResolvedReferences::Observer { sources } => UnadmittedDraft::Observer {
-                    content: r.content,
-                    sources: sources.into_iter().cloned().collect(),
-                },
-                ResolvedReferences::Reflector { observations } => UnadmittedDraft::Reflector {
-                    content: r.content,
-                    observations: observations.into_iter().cloned().collect(),
-                },
+        let submission = prepare_submission(json, self.stage, |ids| self.resolve(ids))?;
+        let scope = &self.scope;
+        let stage = self.stage;
+        let mut slot = Slot::Rejected;
+        let result = slot.replace(submission, |resolved| {
+            // Same serialized shape as the owned batch; references serialize identically
+            // to owned values. Do this before cloning repeated captured metadata.
+            bounded(&BatchView {
+                scope,
+                stage,
+                drafts: &resolved,
+            })?;
+            let drafts = resolved
+                .into_iter()
+                .map(|r| match r.references {
+                    ResolvedReferences::Observer { sources } => UnadmittedDraft::Observer {
+                        content: r.content,
+                        sources: sources.into_iter().cloned().collect(),
+                    },
+                    ResolvedReferences::Reflector { observations } => UnadmittedDraft::Reflector {
+                        content: r.content,
+                        observations: observations.into_iter().cloned().collect(),
+                    },
+                })
+                .collect::<Vec<_>>();
+            Ok(UnadmittedDraftBatch {
+                scope: scope.clone(),
+                stage,
+                drafts,
             })
-            .collect::<Vec<_>>();
-        let count = drafts.len();
-        self.slot = Slot::Draft(UnadmittedDraftBatch {
-            scope: self.scope.clone(),
-            stage: self.stage,
-            drafts,
         });
-        Ok(SubmissionStatus::Complete { count })
+        self.slot = slot;
+        result
     }
 
     pub fn finish(self, terminal: TerminalStatus) -> FinishOutcome {
@@ -393,6 +351,86 @@ impl DraftRecorder {
     }
 }
 
+fn check_citation_id<'a>(seen: &mut HashSet<&'a str>, id: &'a str, index: usize) -> Result<()> {
+    if !valid_id(id) {
+        return Err(RecordingError::InvalidCitation { index });
+    }
+    if !seen.insert(id) {
+        return Err(RecordingError::DuplicateCitation { index });
+    }
+    Ok(())
+}
+
+// Both citation bindings use exactly the same proposal language, validation and
+// replacement state machine. Only resolution and bounded batch construction vary.
+impl<T> Slot<T> {
+    fn replace<R>(
+        &mut self,
+        submission: Submission<ValidatedDraft<R>>,
+        build: impl FnOnce(Vec<ValidatedDraft<R>>) -> Result<T>,
+    ) -> Result<SubmissionStatus> {
+        let (slot, status) = match submission {
+            Submission::Incomplete {} => (Self::Incomplete, SubmissionStatus::Incomplete),
+            Submission::CannotFit {} => (Self::CannotFit, SubmissionStatus::CannotFit),
+            Submission::Complete { records } => {
+                let count = records.len();
+                (
+                    Self::Draft(build(records)?),
+                    SubmissionStatus::Complete { count },
+                )
+            }
+        };
+        *self = slot;
+        Ok(status)
+    }
+}
+fn prepare_submission<R>(
+    json: &str,
+    stage: Stage,
+    resolve: impl Fn(&[&str]) -> Result<R>,
+) -> Result<Submission<ValidatedDraft<R>>> {
+    if json.len() > MAX_ENCODED_BYTES {
+        return Err(RecordingError::TooLarge);
+    }
+    let submission = match stage {
+        Stage::Observer => serde_json::from_str::<Submission<ObserverWire>>(json)
+            .map(|s| s.map(ObserverWire::into_parts)),
+        Stage::Reflector => serde_json::from_str::<Submission<ReflectorWire>>(json)
+            .map(|s| s.map(ReflectorWire::into_parts)),
+    }
+    .map_err(|_| RecordingError::InvalidJson)?;
+    let records = match submission {
+        Submission::Incomplete {} => return Ok(Submission::Incomplete {}),
+        Submission::CannotFit {} => return Ok(Submission::CannotFit {}),
+        Submission::Complete { records } => records,
+    };
+    if records.len() > MAX_DRAFTS {
+        return Err(RecordingError::TooLarge);
+    }
+    let mut text_bytes = 0usize;
+    let mut resolved = Vec::new();
+    for (index, (text, importance, classification, ids)) in records.into_iter().enumerate() {
+        text_bytes += text.len();
+        if text_bytes > MAX_TEXT_BYTES {
+            return Err(RecordingError::TooLarge);
+        }
+        if text.trim().is_empty() || ids.is_empty() {
+            return Err(RecordingError::InvalidDraft { index });
+        }
+        let proposed_classification = classification.into_classification(index)?;
+        let references = resolve(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
+        resolved.push(ValidatedDraft {
+            content: DraftContent {
+                text,
+                importance: importance.into(),
+                proposed_classification,
+            },
+            references,
+        });
+    }
+    Ok(Submission::Complete { records: resolved })
+}
+
 #[derive(Serialize)]
 enum ResolvedReferences<'a> {
     Observer {
@@ -403,10 +441,11 @@ enum ResolvedReferences<'a> {
     },
 }
 // Custom serialization preserves the exact owned enum/object layout without cloning.
-struct ResolvedDraft<'a> {
+struct ValidatedDraft<R> {
     content: DraftContent,
-    references: ResolvedReferences<'a>,
+    references: R,
 }
+type ResolvedDraft<'a> = ValidatedDraft<ResolvedReferences<'a>>;
 impl Serialize for ResolvedDraft<'_> {
     fn serialize<S: serde::Serializer>(
         &self,

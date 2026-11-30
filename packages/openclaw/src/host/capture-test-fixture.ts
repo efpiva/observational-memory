@@ -10,18 +10,18 @@ import type { CaptureHost, PublicCaptureSdk } from "./accepted-capture.ts";
 import type { CapturePolicySelection } from "./standalone-policy.ts";
 
 export const target = { nodeVersion: "v24.22.2", platform: "darwin", arch: "arm64" };
-export const addonPath = fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
+export const addonPath = process.env.OM_TEST_ADDON ?? fileURLToPath(new URL("../../../../.native/om-node.node", import.meta.url));
 export const actualStore = () => loadNativeBinding(addonPath).runtimeStore;
 export function gate() {
   let release!: () => void;
   const promise = new Promise<void>(resolve => { release = resolve; });
   return { promise, release };
 }
-export async function captureFixture() {
+export async function captureFixture(backfill?: { enabled: boolean; lookbackDays?: number | null }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "om-accepted-capture-")));
   const stateRoot = join(root, "state"), nativeStore = join(root, "openclaw-agent.sqlite"), legacyStore = join(root, "sessions.json");
   await mkdir(stateRoot, { mode: 0o700 }); await writeFile(nativeStore, "synthetic host path identity, not a native transcript", { mode: 0o600 });
-  const pluginConfig = { enabled: true, worker: { agentId: "om-worker", sourceAgentIds: ["main"] } };
+  const pluginConfig = { enabled: true, worker: { agentId: "om-worker", sourceAgentIds: ["main"] }, ...(backfill ? { backfill } : {}) };
   const cfg: any = { plugins: { entries: { "observational-memory": { enabled: true, config: pluginConfig } } },
     tools: { toolSearch: false }, agents: { entries: { main: {}, "om-worker": { contextInjection: "never" } } } };
   const parsed = parseOmConfig(pluginConfig); if (parsed.status !== "enabled") throw new Error("fixture config");
@@ -50,7 +50,7 @@ export async function captureFixture() {
       agent: { resolveAgentDir() {}, resolveAgentWorkspaceDir() {}, runEmbeddedAgent() {}, session: {
         resolveStorePath(_store: unknown, params: any) { if (this !== api.runtime.agent.session || params.agentId !== "main") throw new Error("receiver or agent"); return legacyStore; },
         async getSessionEntryAsync(params: unknown) { if (this !== api.runtime.agent.session) throw new Error("receiver"); lookups.push(params); return { sessionId }; },
-      } }, modelConfig: { resolveDefaultModelForAgent() {}, resolveAllowedModelRef() {} }, modelAuth: { resolveApiKeyForProvider() {} },
+      } }, modelConfig: { resolveDefaultModelForAgent(params: any) { if (this !== api.runtime.modelConfig || params.cfg !== cfg || params.agentId !== "om-worker") throw new Error("receiver or worker"); return { provider: "synthetic", model: "synthetic" }; }, resolveAllowedModelRef() {} }, modelAuth: { resolveApiKeyForProvider() {} },
     } };
   const host: CaptureHost = { profileApi: api, currentConfig: api.runtime.config.current.bind(api.runtime.config),
     resolveStateDir: api.runtime.state.resolveStateDir.bind(api.runtime.state), resolveStorePath: api.runtime.agent.session.resolveStorePath.bind(api.runtime.agent.session),

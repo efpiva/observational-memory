@@ -17,7 +17,7 @@ import { coreRecordPayload } from "./memory-record-wire.ts";
 import { DatabaseSync } from "./test-fixtures/sqlite-subprocess.ts";
 const addon=fileURLToPath(new URL("../../../.native/om-node.node",import.meta.url)),fixturePath=fileURLToPath(new URL("../../../target/debug/examples/native_admission_fixture",import.meta.url));
 const binding=loadNativeBinding(addon),store=binding.runtimeStore,raw=createRequire(import.meta.url)(addon) as {runtimeStoreCommand(r:string):Promise<string>};
-const error=(code:string)=>({wireVersion:2,status:"error",code});
+const error=(code:string)=>({wireVersion:3,status:"error",code});
 function ok<T>(r:RuntimeResult<T>):T {assert.equal(r.status,"ok",JSON.stringify(r));if(r.status!=="ok")throw Error();return r.result;}
 function nonnull<T>(r:T|null):T {assert.notEqual(r,null);return r!;}
 const sha=(v:string)=>createHash("sha256").update(v).digest("hex");
@@ -32,14 +32,14 @@ async function fixture(large=false,empty=false){
  async function request(selectionId="S1",expectedPredecessor:ProjectionHead|null=null):Promise<SaveProjection>{const state=ok(await store.readProjectionState(scoped)),bodies=[];for(const p of state.snapshot.active)bodies.push(nonnull(ok(await store.readRecordBound({...scoped,header:p.header,upperRevision:state.snapshot.cut,maxBytes:2097152}))));return{selectionId,expectedPredecessor,state,bodies,source:{readerProfile:"synthetic-complete-v1",readerStart:"transcript",selectedTerminalCursor:"  opaque\n游標\t  ",selectedTerminalEntryId:captures.at(-1)!.capture.target.terminal.entryId,selectedPrefixMessageCount:captures.length,expectedOwner:{engineId:"engine",pluginId:null},turns:captures.map((c,i)=>({advancementId:c.capture.target.advancementId,recordedRevision:c.revision,deliveredMessagesDigest:c.capture.target.deliveredMessagesDigest,entries:[{entryId:c.capture.target.terminal.entryId,effectiveParentId:null,visibleOrdinal:large?String(9007199254740989n+BigInt(i)):String(i+1),completeMessageSha256:sha(c.capture.messagesJson.slice(1,-1))}]})),selectedTurnCount:captures.length},policyBinding:"same-session-policy-v1"};}
  await advance("one",empty);return{dir,databasePath,locator,scope,scoped,captures,advance,request,clean(){rmSync(dir,{recursive:true,force:true});}};
 }
-const native=(databasePath:string,command:unknown)=>raw.runtimeStoreCommand(JSON.stringify({wireVersion:2,databasePath,command})).then(JSON.parse);
+const native=(databasePath:string,command:unknown)=>raw.runtimeStoreCommand(JSON.stringify({wireVersion:3,databasePath,command})).then(JSON.parse);
 
 test("inspection actual addon preserves lossless metadata and selected S1 without protected body hydration or writes", async () => {
  const f = await fixture(true); try {
   const request = await f.request(), saved = ok(await store.saveProjection({ ...f.scoped, request }));
   await f.advance("two");
   const before = ok(await store.readInspection(f.scoped));
-  assert.equal(binding.getBindingInfo().apiVersion, 24);
+  assert.equal(binding.getBindingInfo().apiVersion, 36);
   assert.deepEqual(before.scope, f.scope); assert.equal(Object.keys(before.scope).length, 9);
   assert.ok(BigInt(before.revision) > 9007199254740991n);
   assert.equal(before.selected?.head.selectionId, "S1"); assert.deepEqual(before.selected?.head, saved.head);
@@ -140,7 +140,7 @@ test("facade and independent native entry refuse malformed bounded metadata, sco
 
 test("aggregate encoded request bound refuses the whole input, and native JSON rejects duplicate fields and malformed Unicode",async()=>{
  const f=await fixture();try{const good=await f.request(),r=structuredClone(good) as any;r.bodies=[];r.state.snapshot.active=[];for(let i=0;i<22;i++){const record={...structuredClone(good.bodies[0].record),id:`large-${i}`,text:"\u0001".repeat(65536)},header={...structuredClone(good.bodies[0].header),id:record.id,appendOrdinal:String(i),payloadDigest:`om-record-payload-v1-sha256:${sha("om-record-payload-v1\0"+coreRecordPayload(record))}`};r.bodies.push({header,record});r.state.snapshot.active.push({...structuredClone(good.state.snapshot.active[0]),header});}let called=0;assert.deepEqual(await createRuntimeStore(()=>{called++;throw Error();}).saveProjection({...f.scoped,request:r}),error("INVALID_REQUEST"));assert.equal(called,0);assert.deepEqual(await native(join(f.dir,"absent","never.sqlite"),{operation:"save_projection",scope:f.scope,request:r}),error("TOO_LARGE"));
- const wire=JSON.stringify({wireVersion:2,databasePath:f.databasePath,command:{operation:"save_projection",scope:f.scope,request:good}});for(const duplicate of [wire.replace('"selectionId":"S1"','"selectionId":"S1","selectionId":"S1"'),wire.replace('"expectedPredecessor":null','"expectedPredecessor":null,"expectedPredecessor":null')])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(duplicate)),error("INVALID_REQUEST"));const bad=structuredClone(good) as any;bad.source.selectedTerminalCursor="\ud800";assert.deepEqual(await native(f.databasePath,{operation:"save_projection",scope:f.scope,request:bad}),error("INVALID_REQUEST"));
+ const wire=JSON.stringify({wireVersion:3,databasePath:f.databasePath,command:{operation:"save_projection",scope:f.scope,request:good}});for(const duplicate of [wire.replace('"selectionId":"S1"','"selectionId":"S1","selectionId":"S1"'),wire.replace('"expectedPredecessor":null','"expectedPredecessor":null,"expectedPredecessor":null')])assert.deepEqual(JSON.parse(await raw.runtimeStoreCommand(duplicate)),error("INVALID_REQUEST"));const bad=structuredClone(good) as any;bad.source.selectedTerminalCursor="\ud800";assert.deepEqual(await native(f.databasePath,{operation:"save_projection",scope:f.scope,request:bad}),error("INVALID_REQUEST"));
  }finally{f.clean();}
 });
 

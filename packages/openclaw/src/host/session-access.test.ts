@@ -2,17 +2,19 @@ import assert from "node:assert/strict";
 import { chmod, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { loadNativeBinding } from "@efpiva/observational-memory/bridge";
 import type { InputManifest, PolicyScope } from "@efpiva/observational-memory/policy/types";
 import type { MemoryRecord, ObserverInput, ReflectorInput, RuntimeStore } from "@efpiva/observational-memory/runtime-store";
-import { captureFixture, actualStore, gate, target } from "./capture-test-fixture.ts";
+import { addonPath, captureFixture, actualStore, gate, target } from "./capture-test-fixture.ts";
 import { createSessionAccess } from "./session-access.ts";
 import { prepareEmbedding } from "./embeddings.ts";
 import type { SessionAccess, SessionActivation } from "./session-access.ts";
 
+const memoryView = loadNativeBinding(addonPath);
 const activation = (): SessionActivation => ({ agentId: "main", sessionKey: "agent:main:main", sessionId: "old" });
 type Fixture = Awaited<ReturnType<typeof captureFixture>>;
 async function attach(f: Fixture, store: RuntimeStore = actualStore()): Promise<SessionAccess> {
-  const attached = await createSessionAccess(activation(), { host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store });
+  const attached = await createSessionAccess(activation(), { host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store, loadMemoryView: async () => memoryView });
   assert.equal(attached.status, "attached"); if (attached.status !== "attached") assert.fail();
   return attached.binding;
 }
@@ -248,14 +250,17 @@ test("empty stage policy grants only its exact inventory, never protected reads 
   } finally { await access?.dispose(); await f.clean(); }
 });
 
-test("private orientation uses only fixed record preparation and old prepared windows survive reset", async () => {
+test("private orientation uses protected exact bodies and old prepared windows survive reset", async () => {
   const f=await captureFixture();
   try {
     const c=f.consumer();await c.commitTurn(f.turn());await c.dispose();
-    const store=actualStore();let reads=0,metadata=0,tooLarge=false;
+    const store=actualStore();let reads=0,bodies=0,metadata=0,tooLarge=false;
     const access=await attach(f,{...store,
       async readCheckpoint(r){metadata++;return store.readCheckpoint(r);},
-      async readWindowMemory(r){reads++;assert.ok(metadata>0);assert.equal(r.processingStart,"0");assert.equal(r.maxRecords,64);assert.equal(r.maxTextBytes,65536);assert.equal(r.maxBytes,2097152);return tooLarge?{wireVersion:2,status:"error",code:"TOO_LARGE"}:store.readWindowMemory(r);},
+      async readActiveMemorySnapshot(r){reads++;assert.ok(metadata>0);return tooLarge?{wireVersion:3,status:"error",code:"TOO_LARGE"}:store.readActiveMemorySnapshot(r);},
+      async readRecordBound(r){bodies++;assert.ok(metadata>0);assert.equal(r.maxBytes,2097152);return store.readRecordBound(r);},
+      async readWindowMemory(){assert.fail("no bulk orientation hydration");},
+      async readSourceBound(){assert.fail("no source hydration");},
     });
     const scope=(await access.discoverScopes())[0],scoped=access.forScope(scope);
     assert.deepEqual(await scoped.readOrientation("0"),[]);
@@ -266,12 +271,14 @@ test("private orientation uses only fixed record preparation and old prepared wi
     assert.equal(orientation[0].recordKind,"observation");assert.equal(orientation[0].classification.kind,"not_configured");assert.ok(Object.isFrozen(orientation));assert.ok(Object.isFrozen(orientation[0]));
     await store.resetLocator({databasePath:access.identity.databasePath,locator:access.locator});
     assert.deepEqual(await scoped.readOrientation(input.processingStart),orientation);
+    assert.deepEqual(await scoped.readOrientation((await scoped.readCheckpoint()).start),[]);
+    assert.equal(bodies,2,"only retained-window records are hydrated");
     // The operation returns only data, never its empty-manifest PolicyBoundary.
     assert.equal("guard" in orientation,false);assert.equal("guard" in scoped,false);
     const before=reads,beforeMetadata=metadata;
     for(const bad of [0,"01","-1","9223372036854775808"])await assert.rejects(()=>scoped.readOrientation(bad as any));
     assert.equal(reads,before);assert.equal(metadata,beforeMetadata);
-    tooLarge=true;await assert.rejects(()=>scoped.readOrientation("0"),/^Error: OM_ORIENTATION_TOO_LARGE$/);assert.equal(reads,before+1);
+    tooLarge=true;await assert.rejects(()=>scoped.readOrientation("0"),/^Error: OM_MEMORY_ACCOUNTING_TOO_LARGE$/);assert.equal(reads,before+1);assert.equal(bodies,2);
     tooLarge=false;f.cfg.plugins.entries["observational-memory"].enabled=false;
     await assert.rejects(()=>scoped.readOrientation("0"));assert.equal(reads,before+1);
     await access.dispose();
@@ -281,13 +288,38 @@ test("private orientation uses only fixed record preparation and old prepared wi
 test("orientation authority invalidation during metadata admission prevents the body read",async()=>{
  const f=await captureFixture(),issued=gate(),release=gate();
  try{
-  const c=f.consumer();await c.commitTurn(f.turn());await c.dispose();let bodies=0;const store=actualStore();
-  const access=await attach(f,{...store,async readCheckpoint(r){const reply=await store.readCheckpoint(r);issued.release();await release.promise;return reply;},async readWindowMemory(r){bodies++;return store.readWindowMemory(r);}});
+  const c=f.consumer();await c.commitTurn(f.turn());await c.dispose();let snapshots=0,bodies=0;const store=actualStore();
+  const access=await attach(f,{...store,
+    async readCheckpoint(r){const reply=await store.readCheckpoint(r);issued.release();await release.promise;return reply;},
+    async readActiveMemorySnapshot(r){snapshots++;return store.readActiveMemorySnapshot(r);},
+    async readRecordBound(r){bodies++;return store.readRecordBound(r);},
+  });
   const scoped=access.forScope((await access.discoverScopes())[0]);
   const pending=scoped.readOrientation("0"),rejected=assert.rejects(pending);
   await issued.promise;f.cfg.plugins.entries["observational-memory"].enabled=false;release.release();await rejected;
-  assert.equal(bodies,0);await access.dispose();
+  assert.equal(snapshots,0);assert.equal(bodies,0);await access.dispose();
  }finally{release.release();await f.clean();}
+});
+
+test("orientation invalidation withholds an issued exact-body result and disposal joins it", async () => {
+  const f = await captureFixture(), issued = gate(), release = gate(); let access: SessionAccess | undefined;
+  try {
+    const c = f.consumer(); await c.commitTurn(f.turn()); await c.dispose();
+    const store = actualStore(); let bodies = 0;
+    access = await attach(f, { ...store, async readRecordBound(r) {
+      bodies++; const reply = await store.readRecordBound(r); issued.release(); await release.promise; return reply;
+    } });
+    const scope = (await access.discoverScopes())[0], scoped = access.forScope(scope), input = await scoped.prepareObserver(); assert.ok(input);
+    assert.equal((await store.commitObserver({ databasePath: access.identity.databasePath, scope, input,
+      batchId: "orientation", records: [observation(input)] })).status, "ok");
+    const pending = scoped.readOrientation("0"), rejected = assert.rejects(pending, /^Error: OM_SESSION_ACCESS_REFUSED$/);
+    await issued.promise; f.controller.abort();
+    let disposed = false; const disposing = access.dispose().then(() => { disposed = true; });
+    await Promise.resolve(); assert.equal(disposed, false);
+    assert.throws(() => scoped.readOrientation("0"), /^Error: OM_SESSION_ACCESS_REFUSED$/);
+    release.release(); await rejected; await disposing;
+    assert.equal(disposed, true); assert.equal(bodies, 1);
+  } finally { release.release(); await access?.dispose(); await f.clean(); }
 });
 
 test("config/storage invalidation and retirement refuse before protected body effects", async () => {
@@ -296,7 +328,11 @@ test("config/storage invalidation and retirement refuse before protected body ef
     try {
       const c = f.consumer(); await c.commitTurn(f.turn()); await c.dispose();
       let reads = 0; const store = actualStore();
-      const access = await attach(f, { ...store, async prepareObserver(r) { reads++; return store.prepareObserver(r); }, async readWindowMemory(r) { reads++; return store.readWindowMemory(r); } });
+      const access = await attach(f, { ...store,
+        async prepareObserver(r) { reads++; return store.prepareObserver(r); },
+        async readActiveMemorySnapshot(r) { reads++; return store.readActiveMemorySnapshot(r); },
+        async readRecordBound(r) { reads++; return store.readRecordBound(r); },
+      });
       const [scope] = await access.discoverScopes(), scoped = access.forScope(scope);
       if (kind === "disable") f.cfg.plugins.entries["observational-memory"].enabled = false;
       if (kind === "storage") await chmod(join(f.stateRoot, "observational-memory", "main", "source-store-binding.json"), 0o644);
@@ -381,6 +417,7 @@ test("exact read policy denies restrictive record bodies before hydration and ne
       const lookup = await scoped.readRecordHeader(record.id, null); assert.equal(lookup.status, "ok"); if (lookup.status !== "ok" || !lookup.result.header) assert.fail();
       assert.equal(lookup.result.header.admittedClassification.kind, "classified");
       await assert.rejects(() => scoped.readRecordBound(lookup.result.header!, lookup.result.upperRevision), /^Error: OM_RECALL_DENIED$/);
+      await assert.rejects(() => scoped.readOrientation(input.processingStart), /^Error: OM_RECALL_DENIED$/);
       assert.equal(bodies, 0);
       const inventory: InputManifest = [{ kind: "read", id: record.id, scope: { ...scope, nativeGeneration: scope.nativeGeneration ?? undefined }, contentDigest: lookup.result.header.payloadDigest, classification }];
       await assert.rejects(() => scoped.exposeRecall(inventory, "digest", () => assert.fail("restricted exposure")), /^Error: OM_RECALL_DENIED$/);

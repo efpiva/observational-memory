@@ -9,11 +9,14 @@ export interface FullReadReference {
   readonly state: "active" | "removed" | "archived_by_reset";
 }
 export interface MaintenanceRecorderRequest { readonly scope: PolicyScope; readonly stage: MaintenanceRecorderStage; readonly references: readonly FullReadReference[] }
-export type MaintenanceReplacement = { readonly kind: "existing"; readonly reference: FullReadReference } | { readonly kind: "addition"; readonly localKey: string };
-export type MaintenanceChange = { readonly target: FullReadReference; readonly action:
+export type MaintenanceReplacementFor<R> = { readonly kind: "existing"; readonly reference: R } | { readonly kind: "addition"; readonly localKey: string };
+export type MaintenanceChangeFor<R> = { readonly target: R; readonly action:
   | { readonly action: "restore"; readonly rationale: string }
-  | { readonly action: "remove"; readonly reason: "duplicate" | "superseded" | "low_value"; readonly rationale: string; readonly replacements: readonly MaintenanceReplacement[] } };
-export type MaintenanceAddition = DraftFields & { readonly localKey: string; readonly parents: readonly FullReadReference[] };
+  | { readonly action: "remove"; readonly reason: "duplicate" | "superseded" | "low_value"; readonly rationale: string; readonly replacements: readonly MaintenanceReplacementFor<R>[] } };
+export type MaintenanceAdditionFor<R> = DraftFields & { readonly localKey: string; readonly parents: readonly R[] };
+export type MaintenanceReplacement = MaintenanceReplacementFor<FullReadReference>;
+export type MaintenanceChange = MaintenanceChangeFor<FullReadReference>;
+export type MaintenanceAddition = MaintenanceAdditionFor<FullReadReference>;
 export type MaintenanceSubmitResult = RecorderFailure | { readonly wireVersion: 1; readonly status: "complete"; readonly additions: number; readonly changes: number } | { readonly wireVersion: 1; readonly status: "incomplete" | "cannot_fit" };
 export type MaintenanceFinishResult = RecorderFailure
   | { readonly wireVersion: 1; readonly status: "draft"; readonly scope: PolicyScope; readonly stage: MaintenanceRecorderStage; readonly additions: readonly MaintenanceAddition[]; readonly changes: readonly MaintenanceChange[] }
@@ -60,7 +63,7 @@ export function registeredInventory(captured: CapturedMaintenanceRecorder, added
   boundedString(JSON.stringify({ wireVersion: 1, scope: captured.scope, stage: captured.stage, references: next.map(r => ({ kind: "full_read", ...r })) }));
   return next;
 }
-export function validateMaintenanceReply(input: unknown, operation: "registerFullReads" | "preflight" | "submit" | "finish", captured: CapturedMaintenanceRecorder, ending?: RecorderTerminal): PreflightResult | MaintenanceSubmitResult | MaintenanceFinishResult {
+export function validateMaintenanceReply(input: unknown, operation: "registerFullReads" | "preflight" | "submit" | "finish", captured: CapturedMaintenanceRecorder | undefined, ending?: RecorderTerminal): PreflightResult | MaintenanceSubmitResult | MaintenanceFinishResult {
   const parsed: unknown = JSON.parse(boundedString(input));
   const r = plainData(parsed, ["wireVersion", "status", "code", "index", "additions", "changes", "scope", "stage", "reason"], ["code", "index", "additions", "changes", "scope", "stage", "reason"]);
   if (r.wireVersion !== 1) invalid();
@@ -96,14 +99,21 @@ export function validateMaintenanceReply(input: unknown, operation: "registerFul
     return { wireVersion: 1, status: r.status };
   }
   plainData(parsed, ["wireVersion", "status", "scope", "stage", "additions", "changes"]);
+  if (!captured) invalid();
   const returnedScope = scope(r.scope, true);
   if (!same(returnedScope, captured.scope) || r.stage !== captured.stage) invalid();
+  const context = captured;
   function reference(input: unknown): FullReadReference {
     const ref = fullRead(input, true);
-    const prior = captured.references.find(p => p.id === ref.id);
-    if (!prior || !same(prior, ref) || !same(ref.scope, captured.scope) || ref.recordKind !== (captured.stage === "observation_maintenance" ? "observation" : "reflection")) invalid();
+    const prior = context.references.find(p => p.id === ref.id);
+    if (!prior || !same(prior, ref) || !same(ref.scope, context.scope) || ref.recordKind !== (context.stage === "observation_maintenance" ? "observation" : "reflection")) invalid();
     return Object.freeze({ ...ref, scope: policyScope(ref.scope) });
   }
+  const { additions, changes } = validateMaintenanceDraft({ additions: r.additions, changes: r.changes }, reference);
+  return Object.freeze({ wireVersion: 1, status: "draft", scope: policyScope(returnedScope), stage: captured.stage, additions: Object.freeze(additions), changes: Object.freeze(changes) });
+}
+/** Shared bounded structural draft language. Only invocation-specific reference resolution varies. */
+export function validateMaintenanceDraft<R extends { readonly id: string; readonly state: FullReadReference["state"] }>(r: { additions: unknown; changes: unknown }, reference: (input: unknown) => R) {
   const keys = new Set<string>(); let bytes = 0;
   const additions = array(r.additions, 64).map(input => {
     const a = plainData(input, ["localKey", "text", "importance", "proposedClassification", "parents"]);
@@ -115,7 +125,7 @@ export function validateMaintenanceReply(input: unknown, operation: "registerFul
     return Object.freeze({ localKey, text: addedText, importance: a.importance as DraftFields["importance"], proposedClassification: classification(a.proposedClassification), parents: Object.freeze(parents) });
   });
   const targets = new Set<string>();
-  const changes = array(r.changes, 64).map((input): MaintenanceChange => {
+  const changes = array(r.changes, 64).map((input): MaintenanceChangeFor<R> => {
     const c = plainData(input, ["target", "action"]); const target = reference(c.target);
     if (targets.has(target.id)) invalid(); targets.add(target.id);
     const a = plainData(c.action, ["action", "rationale", "reason", "replacements"], ["reason", "replacements"]);
@@ -127,9 +137,9 @@ export function validateMaintenanceReply(input: unknown, operation: "registerFul
     plainData(c.action, ["action", "rationale", "reason", "replacements"]);
     if (a.action !== "remove" || target.state !== "active" || !["duplicate", "superseded", "low_value"].includes(a.reason as string)) invalid();
     const seen = new Set<string>();
-    const replacements = array(a.replacements, 128).map((input): MaintenanceReplacement => {
+    const replacements = array(a.replacements, 128).map((input): MaintenanceReplacementFor<R> => {
       const p = plainData(input, ["kind", "reference", "localKey"], ["reference", "localKey"]);
-      let replacement: MaintenanceReplacement; let key: string;
+      let replacement: MaintenanceReplacementFor<R>; let key: string;
       if (p.kind === "existing") {
         plainData(input, ["kind", "reference"]); const ref = reference(p.reference); if (ref.id === target.id) invalid();
         replacement = Object.freeze({ kind: "existing", reference: ref }); key = `existing:${ref.id}`;
@@ -143,5 +153,5 @@ export function validateMaintenanceReply(input: unknown, operation: "registerFul
     if (a.reason !== "low_value" && !replacements.length) invalid();
     return Object.freeze({ target, action: Object.freeze({ action: "remove", reason: a.reason as "duplicate" | "superseded" | "low_value", rationale, replacements: Object.freeze(replacements) }) });
   });
-  return Object.freeze({ wireVersion: 1, status: "draft", scope: policyScope(returnedScope), stage: captured.stage, additions: Object.freeze(additions), changes: Object.freeze(changes) });
+  return { additions: Object.freeze(additions), changes: Object.freeze(changes) };
 }

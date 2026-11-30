@@ -12,12 +12,14 @@ import type { SessionAccess, SessionScopeAccess } from "./host/session-access.ts
 import type { ServiceDriveContext } from "./service.ts";
 import { createStageDriver } from "./stage-driver.ts";
 import type { StageDriverDiagnostic } from "./stage-driver.ts";
+import type { StageWorkerRefusalDetail } from "./stage-publication.ts";
 import { inputHash } from "./worker-input.ts";
 import { createTelemetry } from "./telemetry.ts";
 import type { TelemetryObserver } from "./telemetry.ts";
 import { collector, decodeExport, exportedSpans } from "./telemetry-test-fixture.ts";
 import { createNativeStageWorkers } from "./workers.ts";
-import type { NativeStageParams, NativeStageResult, NativeStageTool } from "./workers.ts";
+import type { NativeStageResult } from "./workers.ts";
+import { clean, responsesTurn } from "./stage-worker-test-fixture.ts";
 
 // Real API12 capture, grants, candidates, recorder, coordinator and SQLite effects.
 // Only host/model transport and its prepared-input reports are synthetic local fixtures.
@@ -27,23 +29,9 @@ type Stage = "observer" | "reflector";
 function turn(f: Capture, key = "A", messages: unknown[] = [{ role: "user", content: `source ${key}`, timestamp: 123456789 }, { role: "assistant", content: [{ type: "text", text: `answer ${key}` }], timestamp: 123456789 }]) {
   return { ...f.turn(key), messages };
 }
-function clean(p: NativeStageParams, event: any, tools: NativeStageTool[]) {
-  const provider = "synthetic", model = "synthetic";
-  const entries = tools.map(t => ({ name: t.name, schemaHash: inputHash(JSON.stringify(t.parameters)), schemaChars: JSON.stringify(t.parameters).length }));
-  return { meta: { agentMeta: { sessionId: `effective-${p.runId}`, provider, model, agentHarnessId: "openclaw", contextTokens: 32768, compactionCount: 0, assistantTurns: 1,
-    terminalReceipt: { runId: p.runId, sessionId: `effective-${p.runId}`, turnId: `turn-${p.runId}`, requested: { provider, model }, effective: { provider, model }, rerouted: false },
-    contextBudgetStatus: { schemaVersion: 1, source: "pre-prompt-estimate", updatedAt: 1795114875463, sessionId: p.sessionId, provider, model,
-      route: "fits", shouldCompact: false, estimatedPromptTokens: 3800, contextTokenBudget: 32768, promptBudgetBeforeReserve: 24576,
-      reserveTokens: 8192, effectiveReserveTokens: 8192, remainingPromptBudgetTokens: 20776, overflowTokens: 0, toolResultReducibleChars: 0, messageCount: 0, unwindowedMessageCount: 0 } },
-    systemPromptReport: { source: "run", sessionId: p.sessionId, sessionKey: p.sessionKey, provider, model, workspaceDir: p.workspaceDir,
-      systemPrompt: { chars: event.systemPrompt.length, hash: inputHash(event.systemPrompt), projectContextChars: 0, nonProjectContextChars: event.systemPrompt.length },
-      injectedWorkspaceFiles: [], skills: { promptChars: 0, hash: inputHash(""), entries: [] }, tools: { listChars: 0, schemaChars: entries.reduce((n, t) => n + t.schemaChars, 0), entries },
-      currentTurn: { promptChars: p.prompt.length, runtimeContextChars: 0, modelOnlyPromptChars: 0 } },
-    finalPromptText: p.prompt, aborted: false, replayInvalid: true, livenessState: "working", stopReason: "stop", completion: { stopReason: "stop", finishReason: "stop" },
-  } };
-}
 async function fixture(options: {
   messages?: unknown[]; emptyReflection?: boolean; telemetry?: TelemetryObserver;
+  diagnostic?: (code: StageDriverDiagnostic, detail?: StageWorkerRefusalDetail) => void;
   beforeModel?: (stage: Stage, f: Awaited<ReturnType<typeof fixture>>) => Promise<void>;
   store?: (store: RuntimeStore) => RuntimeStore;
   returned?: (result: NativeStageResult, stage: Stage, f: Awaited<ReturnType<typeof fixture>>) => NativeStageResult;
@@ -53,7 +41,7 @@ async function fixture(options: {
   const consumer = f.consumer(); await consumer.commitTurn(turn(f, "A", options.messages));
   f.cfg.plugins.entries["observational-memory"].hooks = { allowConversationAccess: true };
   const attached = await createSessionAccess({ agentId: "main", sessionKey: "agent:main:main", sessionId: "old" }, {
-    host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store,
+    host: f.host, config: f.config, environment: target, loadSdk: async () => f.sdk, loadStore: async () => store, loadMemoryView: async () => native,
   });
   assert.equal(attached.status, "attached"); if (attached.status !== "attached") assert.fail();
   const binding = attached.binding, [scope] = await binding.discoverScopes();
@@ -65,27 +53,33 @@ async function fixture(options: {
   const requests: StageCandidateRequest[] = [], calls: Stage[] = [], prompts: string[] = [], diagnostics: StageDriverDiagnostic[] = [];
   const workers = createNativeStageWorkers({ config: f.config, signal: f.controller.signal, binding: native, environment: target,
     host: { profileApi: f.api, currentConfig: f.host.currentConfig, resolveAgentWorkspaceDir: () => "/synthetic/worker",
+      resolveDefaultModelForAgent: () => ({ provider: "synthetic", model: "synthetic" }),
       async runEmbeddedAgent(p) {
         const body = JSON.parse(p.prompt), stage: Stage = body.stage; calls.push(stage); prompts.push(p.prompt);
         const tools = workers.toolFactory(p); assert.ok(tools);
         const event = { runId: p.runId, sessionId: p.sessionId, provider: "synthetic", model: "synthetic", systemPrompt: p.extraSystemPrompt, prompt: p.prompt, historyMessages: [], imagesCount: 0, tools };
         workers.inputObserver(event, { agentId: p.agentId, sessionId: p.sessionId, sessionKey: p.sessionKey });
+        responsesTurn(p, workers, 1);
         await options.beforeModel?.(stage, result);
         const ids = stage === "observer" ? body.sourceMetadata.map((s: any) => s.sourceId) : body.observations.map((o: any) => o.id);
         await tools[1].execute("synthetic-record", { outcome: "complete", records: stage === "reflector" && options.emptyReflection ? []
           : [{ text: `Synthetic ${stage} evidence.`, importance: "high", proposedClassification: { state: "not_configured" }, [stage === "observer" ? "sourceEntryIds" : "supportingObservationIds"]: ids }] });
+        responsesTurn(p, workers, 2);
         return clean(p, event, tools);
       } } });
-  const driver = createStageDriver({ binding: { ...native, runtimeStore: store }, diagnostic: code => diagnostics.push(code), telemetry: options.telemetry, workers: {
+  const details: (StageWorkerRefusalDetail | undefined)[] = [];
+  const driver = createStageDriver({ binding: { ...native, runtimeStore: store }, diagnostic: (code, detail) => {
+    diagnostics.push(code); details.push(detail); options.diagnostic?.(code, detail);
+  }, telemetry: options.telemetry, workers: {
     async runStage(request, policy, opts) {
       requests.push(request);
       const output = await workers.runStage(request, policy, opts);
       return options.returned?.(output, request.stage, result) ?? output;
     },
   } });
-  const result = { f, store, consumer, binding, access, scope, owner, workers, driver, requests, calls, prompts, diagnostics,
+  const result = { f, store, consumer, binding, access, scope, owner, workers, driver, requests, calls, prompts, diagnostics, details,
     context(override: Partial<SessionScopeAccess> = {}): ServiceDriveContext {
-      return { dispatch, access: { ...access, ...override }, binding, signal: binding.signal, refresh() {
+      return { dispatch, access: { ...access, ...override }, binding, signal: binding.signal, check() { assert.equal(binding.signal.aborted, false); }, refresh() {
         const r = owner.refresh(dispatch.attempt); assert.equal(r.status, "ok"); if (r.status !== "ok") assert.fail(); return r.dispatch;
       } };
     },
@@ -148,12 +142,33 @@ test("accepted turn -> real workers -> independent saves -> reopened provenance 
     h.finish("yield"); assert.equal(await h.driver(h.context()), "caught_up"); h.finish("caught_up");
     await h.binding.dispose();
     const reopened = await createSessionAccess({ agentId: "main", sessionKey: "agent:main:main", sessionId: "old" }, {
-      host: h.f.host, config: h.f.config, environment: target, loadSdk: async () => h.f.sdk, loadStore: async () => native.runtimeStore,
+      host: h.f.host, config: h.f.config, environment: target, loadSdk: async () => h.f.sdk, loadStore: async () => native.runtimeStore, loadMemoryView: async () => native,
     });
     assert.equal(reopened.status, "attached"); if (reopened.status !== "attached") assert.fail();
     const [s] = await reopened.binding.discoverScopes(), scoped = reopened.binding.forScope(s);
     assert.equal(await scoped.prepareObserver(), null); assert.equal(await scoped.prepareReflector(), null);
     assert.deepEqual((await scoped.readOrientation("0")).map(o => o.id), records.map(r => r.id)); await reopened.binding.dispose();
+  } finally { await h.close(); }
+});
+
+test("extraction progresses with bounded orientation from 66 active records", async () => {
+  const h = await fixture();
+  try {
+    const scoped = { databasePath: h.binding.identity.databasePath, scope: h.scope }, input = await h.access.prepareObserver(); assert.ok(input);
+    const records: MemoryRecord[] = Array.from({ length: 64 }, (_, i) => ({ id: `seed-${i}`, text: `Whole observation ${i}`, metadata: {
+      sourceTime: { kind: "unknown" }, eventTime: { kind: "unknown" }, importance: "high",
+      proposedClassification: { kind: "not_configured" }, admittedClassification: { kind: "not_configured" }, policyRevision: "fixture", explanation: null,
+    }, derivation: { kind: "observation", sources: input.messages.map(m => m.binding.source) } }));
+    assert.equal((await h.store.commitObserver({ ...scoped, input, batchId: "seed-observer", records })).status, "ok");
+    const reflected = await h.access.prepareReflector(); assert.ok(reflected);
+    assert.equal((await h.store.commitReflector({ ...scoped, input: reflected, batchId: "seed-reflector", records: records.slice(0, 2).map((r, i) => ({
+      ...r, id: `reflection-${i}`, derivation: { kind: "reflection", observationIds: [r.id] },
+    })) })).status, "ok");
+    const orientation = await h.access.readOrientation("0"); assert.equal(orientation.length, 64);
+    await h.consumer.commitTurn(turn(h.f, "B")); h.wake();
+    assert.equal(await h.driver(h.context()), "yield", JSON.stringify(h.diagnostics));
+    assert.deepEqual(h.calls, ["observer", "reflector"]); assert.deepEqual(h.requests[0].orientation, orientation);
+    assert.deepEqual(h.diagnostics, []); assert.equal(await h.access.prepareObserver(), null);
   } finally { await h.close(); }
 });
 
@@ -247,6 +262,8 @@ test("later-stage failure preserves Observer; unchanged failure does not self-re
   try {
     assert.equal(await h.driver(h.context()), "failed"); assert.equal((await h.memory()).length, 1);
     assert.equal((await h.progress("observer")).revision, "1"); assert.equal((await h.progress("reflector")).revision, "0");
+    assert.deepEqual(h.diagnostics, ["OM_STAGE_WORKER_REFUSED"]);
+    assert.equal(h.details[0]?.stage, "reflector"); assert.equal(h.details[0]?.workerCode, "UNCLEAN_TERMINAL"); assert.equal(h.details[0]?.branch, "error_result");
     assert.deepEqual(h.finish("failed"), []); reject = false; assert.equal(h.wake().length, 1);
     assert.equal(await h.driver(h.context()), "yield"); assert.deepEqual(h.calls, ["observer", "reflector", "reflector"]);
     assert.equal((await h.memory()).length, 2);
@@ -399,7 +416,7 @@ test("unsupported and oversized complete captures or orientation overflow refuse
     const messages = kind === "unsupported" ? [{ role: "user", content: "keep all or refuse", opaque: true }]
       : kind === "count" ? Array.from({ length: 17 }, () => ({ role: "user", content: "not a fragment" }))
       : kind === "bytes" ? [{ role: "user", content: "x".repeat(2 * 1024 * 1024) }] : undefined;
-    const h = await fixture({ messages, store: s => kind === "orientation" ? { ...s, async readWindowMemory() { return { wireVersion: 2, status: "error", code: "TOO_LARGE" }; } } : s });
+    const h = await fixture({ messages, store: s => kind === "orientation" ? { ...s, async readActiveMemorySnapshot() { return { wireVersion: 3, status: "error", code: "TOO_LARGE" }; } } : s });
     try {
       assert.equal(await h.driver(h.context()), "failed", kind); assert.equal(h.calls.length, 0); assert.equal((await h.memory()).length, 0);
       assert.equal((await h.progress("observer")).revision, "0"); assert.ok(await h.access.prepareObserver());

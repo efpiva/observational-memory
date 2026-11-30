@@ -2,7 +2,7 @@ import { noteProjection } from "./projection-diagnostic.ts";
 import type { ProjectionFailureNote, ProjectionFailureSite } from "./projection-diagnostic.ts";
 import { plainData, text } from "@efpiva/observational-memory/admission-wire";
 import type { ProjectionSourceBinding } from "@efpiva/observational-memory/projection-store-wire";
-import type { CapturePage, RuntimeScope, ProjectionState } from "@efpiva/observational-memory/runtime-store";
+import type { AcceptedReceiptSource, CapturedTurn, CapturePage, RuntimeScope, ProjectionState } from "@efpiva/observational-memory/runtime-store";
 import { ProjectionJsonBudget, PROJECTION_SOURCE_PROFILE, projectionCapturedMessages, projectionVisiblePage, reconcileProjectionSource } from "./projection-source.ts";
 import type { ProjectionCorrespondence, ProjectionVisiblePage } from "./projection-source.ts";
 
@@ -31,11 +31,13 @@ const unavailable = (): never => { throw new Error("OM_PROJECTION_UNAVAILABLE");
 /** Data recipe only. The caller privately owns every effect and current-authority check. */
 export async function prepareNativeProjectionSource<M>(hooks: {
   readonly noteFailure?: ProjectionFailureNote;
-  readonly memory: M; readonly scope: Readonly<RuntimeScope>; readonly state: ProjectionState;
+  readonly memory: M; readonly scope: Readonly<RuntimeScope>; readonly state: Pick<ProjectionState, "checkpoint">;
   readonly saved?: ProjectionSourceBinding;
   readonly selectedTurnCount?: number;
   check(): Promise<void>;
-  captures(): Promise<CapturePage>;
+  /** Only the common consumer supplies this immutable metadata prefix. */
+  readonly acceptedReceipts?: AcceptedReceiptSource;
+  captures(): Promise<CapturePage | readonly CapturedTurn[]>;
   /** Own/validate synchronously after the public await, inside the source guard. */
   read<T>(cursor: string | undefined, maxMessages: number, own: (raw: unknown) => T): Promise<T>;
 }): Promise<ProjectionSourcePreparation<M>> {
@@ -85,20 +87,29 @@ export async function prepareNativeProjectionSource<M>(hooks: {
   let phase: ProjectionFailureSite = "CAPTURE_PAGE";
   try {
     if (hooks.state.checkpoint.start === hooks.state.checkpoint.current) return unavailable();
-    const captures = await hooks.captures();
+    const captured = await hooks.captures();
     await hooks.check();
-    if (captures.hasMore || !captures.targets.length || captures.afterRevision !== hooks.state.checkpoint.current
-      || captures.upperRevision !== hooks.state.checkpoint.current || captures.targets.at(-1)!.recordedRevision !== hooks.state.checkpoint.current) return unavailable();
+    let targets: readonly CapturedTurn[];
+    if (hooks.acceptedReceipts) {
+      if (!Array.isArray(captured) || !captured.length || captured.length !== hooks.acceptedReceipts.receipts.length) return unavailable();
+      targets = captured;
+    } else {
+      const captures = captured as CapturePage;
+      if (captures.hasMore || !captures.targets.length || captures.afterRevision !== hooks.state.checkpoint.current
+        || captures.upperRevision !== hooks.state.checkpoint.current || captures.targets.at(-1)!.recordedRevision !== hooks.state.checkpoint.current) return unavailable();
+      targets = captures.targets;
+    }
     // Corrupt accepted containers are unavailable storage, not proof of native incompatibility.
     const captureBudget = new ProjectionJsonBudget();
-    for (const capture of captures.targets) projectionCapturedMessages(capture, captureBudget);
-    if (hooks.selectedTurnCount !== undefined && hooks.selectedTurnCount > captures.targets.length) return unavailable();
+    for (const capture of targets) projectionCapturedMessages(capture, captureBudget);
+    if (hooks.selectedTurnCount !== undefined && hooks.selectedTurnCount > targets.length) return unavailable();
     phase = "NATIVE_FULL"; const full = await read();
     const validation = await emptyTail(full.cursor);
     const selection = saved ? saved.turns.slice(0, saved.selectedTurnCount).map(t => t.advancementId)
-      : captures.targets.slice(0, hooks.selectedTurnCount ?? captures.targets.length).map(t => t.target.advancementId);
+      : targets.slice(0, hooks.selectedTurnCount ?? targets.length).map(t => t.target.advancementId);
     phase = "RECONCILE"; const reconciled = reconcileProjectionSource({ scope: hooks.scope, processingStart: hooks.state.checkpoint.start,
-      processedThrough: hooks.state.checkpoint.current, captures: captures.targets, selectedAdvancementIds: selection,
+      processedThrough: hooks.state.checkpoint.current, captures: targets, selectedAdvancementIds: selection,
+      ...(hooks.acceptedReceipts ? { acceptedReceipts: hooks.acceptedReceipts } : {}),
       sourcePage: full as ProjectionVisiblePage, validationRequestedCursor: full.cursor, validationPage: validation });
     if (reconciled.status !== "ok") {
       if (reconciled.code === "SOURCE_MISMATCH") throw new Incompatible("source_mismatch");
@@ -112,7 +123,7 @@ export async function prepareNativeProjectionSource<M>(hooks: {
     const selectedTurnCount = selection.length;
     const selectedPrefixMessageCount = turns.slice(0, selectedTurnCount).reduce((n, t) => n + t.entries.length, 0);
     const selectedTerminalEntryId = turns[selectedTurnCount - 1].entries.at(-1)!.entryId;
-    const expectedOwner = captures.targets[0].target.owner;
+    const expectedOwner = targets[0].target.owner;
     if (saved && (!equal(turns, saved.turns) || !equal(expectedOwner, saved.expectedOwner)
       || selectedPrefixMessageCount !== saved.selectedPrefixMessageCount || selectedTerminalEntryId !== saved.selectedTerminalEntryId)) {
       throw new Incompatible("source_mismatch");

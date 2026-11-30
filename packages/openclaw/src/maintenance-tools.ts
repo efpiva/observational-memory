@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { canonical } from "./worker-input.ts";
+import { rediscoveryExcerpt } from "./maintenance-search-result.ts";
 import type { SessionScopeAccess } from "./host/session-access.ts";
 import type { MaintenanceCandidateRequest, MaintenanceCandidateResult } from "@efpiva/observational-memory/maintenance-candidate";
 import type { FullReadReference, MaintenanceRecorderInvocation } from "@efpiva/observational-memory/maintenance-recording-wire";
@@ -102,9 +103,7 @@ export function createMaintenanceTools(input: {
         const body = await access.readRecordBound(hit.header,cut); current();
         if (body.status !== "ok" || !body.result) { unavailableBodies++; continue; }
         // Bounded excerpt, never a full-read reference or silently shortened full record.
-        let snippet = "";
-        for (const point of body.result.record.text) { if (Buffer.byteLength(snippet + point) > 512) break; snippet += point; }
-        hits.push({ id: hit.header.id, kind: hit.header.kind, state, snippet, excerpt: snippet !== body.result.record.text });
+        hits.push({ id: hit.header.id, kind: hit.header.kind, state, ...rediscoveryExcerpt(body.result.record.text) });
         inventory.push(...recordReadManifest(hit.header));
       }
       return { value: { status: "ok", availability: "partial", partialReasons: [...result.partialReasons,"filtered_bounded_top_set",...(unavailableBodies ? ["body_unavailable"] : [])], cut,

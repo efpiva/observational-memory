@@ -1,5 +1,10 @@
 import { isAbsolute } from "node:path";
-import { plainData } from "@efpiva/observational-memory/admission-wire";
+import { counter, plainData } from "@efpiva/observational-memory/admission-wire";
+import { memoryOwner, ownerHeader } from "@efpiva/observational-memory/runtime-store-wire";
+import { captureMaintenanceToolDelivery } from "./maintenance-tool-delivery-binding.ts";
+import { captureMaintenanceDisclosure } from "./installed-maintenance-binding.ts";
+import { captureReflectorDisclosure } from "./installed-reflector-binding.ts";
+import { captureInstalledDisclosure } from "./installed-observer-binding.ts";
 import { captureEmbeddingBinding } from "./embedding-binding.ts";
 import { standalonePolicyFactory } from "./standalone.ts";
 import { POLICY_API_VERSION, POLICY_LIMITS } from "@efpiva/observational-memory/policy/types";
@@ -113,6 +118,59 @@ function exposureRequest(value: unknown, expected: PolicyScope): ExposureRequest
 function guardRequest(value: unknown, expected: PolicyScope): GuardRequest {
   const r = object(value);
   switch (r.action) {
+    case "installed_maintenance_tool_delivery": {
+      try {
+        const d = plainData(value, ["action", "manifest", "delivery"]), inventory = manifest(d.manifest, expected);
+        return Object.freeze({ action: "installed_maintenance_tool_delivery", manifest: inventory,
+          delivery: captureMaintenanceToolDelivery(d.delivery, inventory, expected) });
+      } catch { return invalid(); }
+    }
+    case "installed_maintenance_disclosure": {
+      try {
+        const d = plainData(value, ["action", "manifest", "disclosure"]);
+        const inventory = manifest(d.manifest, expected);
+        const disclosure = captureMaintenanceDisclosure(d.disclosure, d.manifest as InputManifest, expected);
+        return Object.freeze({ action: "installed_maintenance_disclosure", manifest: inventory, disclosure });
+      } catch { return invalid(); }
+    }
+    case "installed_reflector_disclosure": {
+      try {
+        const d = plainData(value, ["action", "manifest", "disclosure"]);
+        const inventory = manifest(d.manifest, expected);
+        const disclosure = captureReflectorDisclosure(d.disclosure, d.manifest as InputManifest, expected);
+        return Object.freeze({ action: "installed_reflector_disclosure", manifest: inventory, disclosure });
+      } catch { return invalid(); }
+    }
+    case "installed_observer_disclosure": {
+      try {
+        const d = plainData(value, ["action", "manifest", "disclosure"]);
+        const inventory = manifest(d.manifest, expected);
+        return Object.freeze({ action: "installed_observer_disclosure", manifest: inventory,
+          disclosure: captureInstalledDisclosure(d.disclosure, inventory, expected) });
+      } catch { return invalid(); }
+    }
+    case "owner_record_read": {
+      try {
+        const n = plainData(value, ["action", "manifest", "ownerRecord"]);
+        const item = plainData(n.ownerRecord, ["owner", "window", "cut", "header"]);
+        const inventory = manifest(n.manifest, expected), owner = memoryOwner(item.owner, expected);
+        const window = counter(item.window, "9223372036854775807", true), cut = counter(item.cut, "9223372036854775807");
+        const header = ownerHeader(item.header, owner);
+        if (inventory.length || BigInt(header.birthWindow) > BigInt(window) || BigInt(header.createdRevision) > BigInt(cut)) return invalid();
+        return Object.freeze({ action: "owner_record_read", manifest: inventory,
+          ownerRecord: Object.freeze({ owner, window, cut, header }) });
+      } catch { return invalid(); }
+    }
+    case "native_history_container_read": {
+      try {
+        const n = plainData(value, ["action", "manifest", "container"]);
+        const c = plainData(n.container, ["bindingDigest"]);
+        const inventory = manifest(n.manifest, expected);
+        if (inventory.length || typeof c.bindingDigest !== "string" || !/^[a-f0-9]{64}$/.test(c.bindingDigest)) return invalid();
+        return Object.freeze({ action: "native_history_container_read", manifest: inventory,
+          container: Object.freeze({ bindingDigest: c.bindingDigest }) });
+      } catch { return invalid(); }
+    }
     case "embedding_request": {
       try {
         const e = plainData(value, ["action", "manifest", "embedding"]);
@@ -202,7 +260,13 @@ export function createPolicyBoundary(
     const bound = scope(boundScope);
     const host = capabilities(trustedHost, ["resolvePolicyContext", "authorizeAccess", "attachExposure", "resolveStorage", "subscribeInvalidation"]);
     const policyFactory = capabilities(factory, ["create"]);
-    const policy = capabilities(policyFactory.create(), ["authorizeAccess", "admitClassification", "authorizeExposure", "authorizeStorage"]);
+    const policyInstance = policyFactory.create();
+    const policy = capabilities(policyInstance, ["authorizeAccess", "admitClassification", "authorizeExposure", "authorizeStorage"]);
+    const installedDisclosure = object(trustedHost).installedObserverDisclosureVersion === 1 && object(policyInstance).installedObserverDisclosureVersion === 1;
+    const reflectorDisclosure = object(trustedHost).installedReflectorDisclosureVersion === 1 && object(policyInstance).installedReflectorDisclosureVersion === 1;
+    const maintenanceDisclosure = object(trustedHost).installedMaintenanceDisclosureVersion === 1 && object(policyInstance).installedMaintenanceDisclosureVersion === 1;
+    const maintenanceDelivery = object(trustedHost).installedMaintenanceToolDeliveryVersion === 1 && object(policyInstance).installedMaintenanceToolDeliveryVersion === 1;
+    const maintenanceSearch = object(trustedHost).installedMaintenanceSearchDeliveryVersion === 1 && object(policyInstance).installedMaintenanceSearchDeliveryVersion === 1;
     let invalidated = false;
     let disposed = false;
     const unsubscribe = host.subscribeInvalidation(bound, () => { invalidated = true; });
@@ -266,6 +330,11 @@ export function createPolicyBoundary(
       guard<T>(request: GuardRequest, effect: (binding: AccessBinding) => T | Promise<T>) {
         return run(async () => {
           const captured = guardRequest(request, bound);
+          if (captured.action === "installed_maintenance_tool_delivery" && captured.delivery.tool === "search_memory" && !maintenanceSearch) return refuse("denied", "policy_denied");
+          if (captured.action === "installed_maintenance_tool_delivery" && !maintenanceDelivery) return refuse("denied", "policy_denied");
+          if (captured.action === "installed_maintenance_disclosure" && !maintenanceDisclosure) return refuse("denied", "policy_denied");
+          if (captured.action === "installed_reflector_disclosure" && !reflectorDisclosure) return refuse("denied", "policy_denied");
+          if (captured.action === "installed_observer_disclosure" && !installedDisclosure) return refuse("denied", "policy_denied");
           if (typeof effect !== "function") return invalid();
           const ctx = await fresh();
           const binding = await access(ctx, captured);

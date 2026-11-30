@@ -40,7 +40,7 @@ const error = (code: string) => ({ wireVersion: 1, status: "error", code });
 const fixed = (code: string) => (e: unknown) => e instanceof Error && e.message === code;
 
 // Synthetic invalid-reply/control fixture only. Successful drafts below come from the addon.
-const fakeInfo = "prepareMemoryView(){},createWorkCoordinator(){},runtimeStoreCommand(){},prepareStageCandidate(){},prepareSourceFields(){},inspectJson(){},getBindingInfo:()=>({apiVersion:24,memoryViewWireVersion:1,workWireVersion:1,runtimeStoreWireVersion:2,stageWireVersion:1,sourceWireVersion:1,coreVersion:'0.1.0',storeSchemaVersion:12,admissionWireVersion:1,recordingWireVersion:1,jsonWireVersion:1}),readAdmission(){}";
+const fakeInfo = "prepareInstalledMaintenanceCandidate(){},prepareInstalledReflectorCandidate(){},historicalFragmentCommand(){},prepareMemoryView(){},createWorkCoordinator(){},runtimeStoreCommand(){},prepareStageCandidate(){},prepareSourceFields(){},inspectJson(){},getBindingInfo:()=>({apiVersion:36,historicalFragmentWireVersion:1,memoryViewWireVersion:1,workWireVersion:1,runtimeStoreWireVersion:3,stageWireVersion:3,sourceWireVersion:1,coreVersion:'0.1.0',storeSchemaVersion:23,admissionWireVersion:1,recordingWireVersion:1,jsonWireVersion:1}),readAdmission(){}";
 
 test("real async recorder round-trips both stages, complete classification metadata and lossless source integers", async () => {
   assert.throws(() => new raw.NativeRecorder());
@@ -332,8 +332,8 @@ test("actual addon drafts enter policy admission with an independent complete sy
   const low: Classification = { kind: "classified", catalogId: "fixture", labelIds: ["low"], basis: "inherited", explanation: "Model claim, not authority" };
   const high: Classification = { kind: "classified", catalogId: "fixture", labelIds: ["high"], basis: "mixed", explanation: "Trusted synthetic conservative result" };
   let observed: InputManifest | undefined;
-  const host: PolicyHost = { apiVersion: 2, resolvePolicyContext: () => context, authorizeAccess: () => ({ status: "allowed" }), attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
-  const factory: PolicyFactory = { apiVersion: 2, create: () => ({ apiVersion: 2, authorizeAccess: () => ({ status: "allowed" }), authorizeExposure: () => ({ status: "denied" }), authorizeStorage: () => ({ status: "denied" }), admitClassification(_c, request) {
+  const host: PolicyHost = { apiVersion: 3, resolvePolicyContext: () => context, authorizeAccess: () => ({ status: "allowed" }), attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  const factory: PolicyFactory = { apiVersion: 3, create: () => ({ apiVersion: 3, authorizeAccess: () => ({ status: "allowed" }), authorizeExposure: () => ({ status: "denied" }), authorizeStorage: () => ({ status: "denied" }), admitClassification(_c, request) {
     observed = request.manifest;
     const hasHigh = request.manifest.some(item => item.classification.kind === "classified" && item.classification.labelIds.includes("high"));
     return { status: "allowed", value: request.proposed.kind === "not_configured" ? nc : hasHigh ? high : low };

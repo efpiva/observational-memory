@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createPolicyBoundary } from "./boundary.ts";
 import { standalonePolicyFactory } from "./standalone.ts";
+import { canonical } from "../worker-input.ts";
+import type { InstalledReflectorDisclosureRequest, InstalledObserverDisclosureRequest } from "@efpiva/observational-memory/policy/types";
 import { prepareEmbedding } from "../host/embeddings.ts";
 import { POLICY_LIMITS } from "@efpiva/observational-memory/policy/types";
 import type {
@@ -48,7 +50,7 @@ function fixture(factory: unknown = standalonePolicyFactory, overrides: Partial<
   const accesses: AccessBinding[] = [];
   const attached: ExposureBinding[] = [];
   const host: PolicyHost = {
-    apiVersion: 2,
+    apiVersion: 3,
     resolvePolicyContext: () => current,
     authorizeAccess(binding) { accesses.push(binding); return { status: "allowed" }; },
     attachExposure(binding) { attached.push(binding); return { status: "allowed", value: binding }; },
@@ -73,10 +75,10 @@ function requiredFactory(retainLower = false): PolicyFactory {
   const yes = { status: "allowed" };
   const no = { status: "denied" };
   return {
-    apiVersion: 2,
+    apiVersion: 3,
     create(): Policy {
       return {
-        apiVersion: 2,
+        apiVersion: 3,
         authorizeAccess({ request }) {
           return request.manifest.every((i) => known(i.classification)) &&
             (!("proposed" in request) || known(request.proposed)) ? yes : no;
@@ -94,11 +96,98 @@ function requiredFactory(retainLower = false): PolicyFactory {
   };
 }
 function permissivePolicy(overrides: Partial<Policy> = {}): PolicyFactory {
-  return { apiVersion: 2, create: () => ({ apiVersion: 2,
+  return { apiVersion: 3, create: () => ({ apiVersion: 3,
     authorizeAccess: () => ({ status: "allowed" }),
     admitClassification: (_c, r) => ({ status: "allowed", value: r.proposed }),
     authorizeExposure: () => ({ status: "allowed" }), authorizeStorage: () => ({ status: "allowed" }), ...overrides }) };
 }
+
+test("installed disclosure codec binds synthetic metadata without exposing a service ticket grant", async () => {
+  const { nativeGeneration: _generation, ...owner } = scope;
+  const request: InstalledObserverDisclosureRequest = { action: "installed_observer_disclosure", manifest: [item("source", nc, "source-1"), item("source", nc, "source-2")],
+    disclosure: { version: 1, promptVersion: "om-observer-v5", candidateDigest: "a".repeat(64), sourceAuthorityDigest: "b".repeat(64),
+      worker: { agentId: "om-worker", provider: "synthetic", model: "synthetic", api: "openai-responses" },
+      ownerOrientation: { purpose: "bounded_orientation", identity: { owner, window: "1", cut: "2", viewVersion: "2", snapshotDigest: "c".repeat(64) },
+        selected: [0, 1].map(n => ({ role: "owner_orientation", citable: false, id: `owner-${n}`, recordKind: "observation", classification: nc,
+          headerBinding: { integrityDigest: "d".repeat(64), payloadDigest: "om-record-payload-v1-sha256:" + "e".repeat(64), birthWindow: "1", createdRevision: "2", appendOrdinal: String(n) } })) } } };
+  // Synthetic metadata-only host seam, not a production disclosure capability.
+  const expected = canonical(request);
+  const host: PolicyHost = { apiVersion: 3, installedObserverDisclosureVersion: 1,
+    resolvePolicyContext: () => ({ scope, policyRevision: "synthetic", classificationMode: "not_configured", trustedCaller: "observational-memory" }),
+    authorizeAccess: binding => ({ status: canonical(binding.request) === expected ? "allowed" : "denied" }),
+    attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  const boundary = allowed(createPolicyBoundary(scope, host)); let effects = 0;
+  try {
+    allowed(await boundary.guard(request, () => { effects++; }));
+    for (const mutate of [
+      (r: any) => { delete r.disclosure.ownerOrientation; },
+      (r: any) => { r.disclosure.ownerOrientation.selected = []; },
+      (r: any) => { r.disclosure.ownerOrientation.selected.reverse(); },
+      (r: any) => { r.disclosure.ownerOrientation.selected[0].headerBinding.integrityDigest = "0".repeat(64); },
+      (r: any) => { r.manifest = []; }, (r: any) => { r.manifest.reverse(); },
+      (r: any) => { r.manifest[0].contentDigest = "substituted"; },
+      (r: any) => { r.disclosure.candidateDigest = "0".repeat(64); },
+      (r: any) => { r.disclosure.sourceAuthorityDigest = "0".repeat(64); },
+      (r: any) => { r.disclosure.worker.model = "other"; },
+      (r: any) => { r.disclosure.ownerOrientation.identity.owner.sessionId = "foreign"; },
+      (r: any) => { r.disclosure.ownerOrientation.selected[0].classification = { kind: "not_configured", labelIds: [] }; },
+      (r: any) => { r.disclosure.worker.api = "openai-completions"; },
+    ]) {
+      const changed = structuredClone(request); mutate(changed);
+      assert.notEqual((await boundary.guard(changed, () => { effects++; })).status, "allowed");
+    }
+    denied(await boundary.guard({ action: "model_request", manifest: request.manifest }, () => { effects++; }));
+    const empty = { ...request, disclosure: { ...request.disclosure, ownerOrientation: { ...request.disclosure.ownerOrientation, selected: [] } } };
+    const emptyBoundary = allowed(createPolicyBoundary(scope, { ...host, authorizeAccess: (binding: AccessBinding) => ({ status: canonical(binding.request) === canonical(empty) ? "allowed" : "denied" }) }));
+    try {
+      allowed(await emptyBoundary.guard(empty, () => { effects++; }));
+      denied(await emptyBoundary.guard({ action: "model_request", manifest: empty.manifest }, () => { effects++; }));
+    } finally { emptyBoundary.dispose(); }
+    const generic = permissivePolicy();
+    for (const [h, p] of [[{ ...host, installedObserverDisclosureVersion: undefined }, standalonePolicyFactory], [host, generic]] as const) {
+      const old = allowed(createPolicyBoundary(scope, h, p));
+      try { denied(await old.guard(request, () => { effects++; })); } finally { old.dispose(); }
+    }
+    assert.equal(effects, 2);
+  } finally { boundary.dispose(); }
+});
+
+test("owner Reflector disclosure is exact, stage-distinct and additive default-deny on both API-3 sides", async () => {
+  const { nativeGeneration: _generation, ...owner } = scope;
+  const request: InstalledReflectorDisclosureRequest = { action: "installed_reflector_disclosure",
+    manifest: [{ ...item("read", nc, "om-installed-reflector-inventory-v1"), contentDigest: "b".repeat(64) }],
+    disclosure: { version: 1, owner: { owner, activeWindow: "1" }, pageDigest: "a".repeat(64), inventoryDigest: "b".repeat(64), candidateDigest: "c".repeat(64),
+      promptVersion: "om-reflector-v5", worker: { agentId: "om-worker", provider: "synthetic", model: "synthetic", api: "openai-responses" } } };
+  const host: PolicyHost = { apiVersion: 3, installedReflectorDisclosureVersion: 1,
+    resolvePolicyContext: () => ({ scope, policyRevision: "synthetic", classificationMode: "not_configured", trustedCaller: "observational-memory" }),
+    authorizeAccess: binding => ({ status: canonical(binding.request) === canonical(request) ? "allowed" : "denied" }),
+    attachExposure: () => ({ status: "denied" }), resolveStorage: () => ({ status: "denied" }), subscribeInvalidation: () => () => {} };
+  let effects = 0;
+  const boundary = allowed(createPolicyBoundary(scope, host));
+  try {
+    allowed(await boundary.guard(request, () => { effects++; }));
+    for (const change of [
+      (r: any) => { r.manifest = []; }, (r: any) => { r.manifest[0].kind = "observation"; },
+      (r: any) => { r.disclosure.owner.owner.nativeGeneration = "fabricated"; }, (r: any) => { r.disclosure.owner.activeWindow = "2"; },
+      (r: any) => { r.disclosure.owner.owner.sessionId = "other"; }, (r: any) => { r.disclosure.pageDigest = "d".repeat(64); },
+      (r: any) => { r.disclosure.inventoryDigest = "d".repeat(64); }, (r: any) => { r.disclosure.candidateDigest = "d".repeat(64); },
+      (r: any) => { r.disclosure.worker.api = "openai-completions"; }, (r: any) => { r.disclosure.worker.model = "other"; },
+      (r: any) => { r.disclosure.promptVersion = "om-observer-v5"; }, (r: any) => { r.disclosure.extra = true; },
+      (r: any) => { r.disclosure.sourceAuthorityDigest = "e".repeat(64); },
+    ]) {
+      const changed = structuredClone(request); change(changed);
+      assert.notEqual((await boundary.guard(changed, () => { effects++; })).status, "allowed");
+    }
+    for (const action of ["model_request", "source_access", "installed_observer_disclosure"] as const)
+      assert.notEqual((await boundary.guard({ ...request, action } as any, () => { effects++; })).status, "allowed");
+    for (const [h, p] of [[{ ...host, installedReflectorDisclosureVersion: undefined }, standalonePolicyFactory], [host, permissivePolicy()],
+      [{ ...host, installedReflectorDisclosureVersion: undefined, installedObserverDisclosureVersion: 1 }, permissivePolicy({ installedObserverDisclosureVersion: 1 })]] as const) {
+      const old = allowed(createPolicyBoundary(scope, h, p));
+      try { denied(await old.guard(request, () => { effects++; })); } finally { old.dispose(); }
+    }
+    assert.equal(effects, 1);
+  } finally { boundary.dispose(); }
+});
 
 test("embedding binding is required, closed, correspondence-exact and owned before authority awaits", async () => {
   const valid = embeddingRequest(), entered = deferred<void>(), release = deferred<void>();
@@ -128,27 +217,27 @@ test("embedding binding is required, closed, correspondence-exact and owned befo
 
 test("construction requires compatible complete factory, policy and host capabilities", () => {
   const good = fixture();
-  for (const host of [null, {}, ...[1, 3, undefined].map((apiVersion) => ({ ...good.host, apiVersion })), ...["authorizeAccess", "resolvePolicyContext", "attachExposure", "resolveStorage", "subscribeInvalidation"].map((key) => ({ ...good.host, [key]: undefined }))]) {
+  for (const host of [null, {}, ...[1, 2, 4, undefined].map((apiVersion) => ({ ...good.host, apiVersion })), ...["authorizeAccess", "resolvePolicyContext", "attachExposure", "resolveStorage", "subscribeInvalidation"].map((key) => ({ ...good.host, [key]: undefined }))]) {
     denied(createPolicyBoundary(scope, host), "invalid", "invalid_configuration");
   }
   for (const factory of [{}, { apiVersion: 1, create() { assert.fail("v1 factory invoked"); } },
-    { apiVersion: 3, create() { assert.fail("unknown factory invoked"); } },
-    { apiVersion: 2, create: () => ({ apiVersion: 2 }) },
-    { apiVersion: 2, create() { throw new Error("protected"); } },
-    ...[1, 3, undefined].map((apiVersion) => ({ apiVersion: 2, create: () => ({ ...permissivePolicy().create(), apiVersion }) }))]) {
+    { apiVersion: 2, create() { assert.fail("stale factory invoked"); } },
+    { apiVersion: 3, create: () => ({ apiVersion: 3 }) },
+    { apiVersion: 3, create() { throw new Error("protected"); } },
+    ...[1, 2, 4, undefined].map((apiVersion) => ({ apiVersion: 3, create: () => ({ ...permissivePolicy().create(), apiVersion }) }))]) {
     denied(createPolicyBoundary(scope, good.host, factory), "invalid", "invalid_configuration");
   }
   // Version refusal precedes factory construction and host subscription/effects.
-  for (const version of [1, 3, undefined]) {
+  for (const version of [1, 2, 4, undefined]) {
     let creates = 0; let subscriptions = 0; let effects = 0;
     const host = { ...good.host, subscribeInvalidation() { subscriptions++; return () => {}; },
       authorizeAccess() { effects++; return { status: "allowed" }; } };
-    const factory = { apiVersion: 2, create() { creates++; return permissivePolicy().create(); } };
+    const factory = { apiVersion: 3, create() { creates++; return permissivePolicy().create(); } };
     denied(createPolicyBoundary(scope, { ...host, apiVersion: version }, factory), "invalid");
     assert.equal(creates, 0);
     denied(createPolicyBoundary(scope, host, { ...factory, apiVersion: version }), "invalid");
     assert.equal(creates, 0);
-    denied(createPolicyBoundary(scope, host, { apiVersion: 2, create: () => ({ ...factory.create(), apiVersion: version }) }), "invalid");
+    denied(createPolicyBoundary(scope, host, { apiVersion: 3, create: () => ({ ...factory.create(), apiVersion: version }) }), "invalid");
     assert.equal(creates, 1);
     assert.equal(subscriptions, 0); assert.equal(effects, 0);
   }

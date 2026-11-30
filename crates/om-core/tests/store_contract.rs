@@ -504,11 +504,12 @@ fn schema_one_is_refused_without_changing_bytes_identity_or_metadata() {
         ("scopes", "identity"),
         ("records", "scope"),
         ("sources", "scope"),
-        ("edges", "scope"),
     ] {
         tx.execute(&format!("UPDATE {table} SET {column}=?1"), [&legacy_key])
             .unwrap();
     }
+    tx.execute("UPDATE edges SET scope=?1,source_scope=?1", [&legacy_key])
+        .unwrap();
     tx.pragma_update(None, "user_version", 1).unwrap();
     tx.commit().unwrap();
     let metadata = |db: &Connection| {
@@ -531,7 +532,7 @@ fn schema_one_is_refused_without_changing_bytes_identity_or_metadata() {
     drop(db);
     let before_counts = row_counts(&path);
     let before_bytes = std::fs::read(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 12);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert!(matches!(
         MemoryStore::open(&path, scope()),
         Err(StoreError::UnsupportedSchema { version: 1 })

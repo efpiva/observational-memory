@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { admissionDescriptor, counter, id, plainData, text } from "@efpiva/observational-memory/admission-wire";
 import type { AdmissionDescriptor } from "@efpiva/observational-memory/admission-wire";
-import { scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import { acceptedReceiptSource, scope as runtimeScope } from "@efpiva/observational-memory/runtime-store-wire";
 import type { CapturedTurn, RuntimeScope } from "@efpiva/observational-memory/runtime-store-wire";
+import type { AcceptedReceiptSource } from "@efpiva/observational-memory/runtime-store";
 import { PLUGIN_ID } from "./capture-data.ts";
 
 /** A local interpretation of the public 2026.11.5 visible-message contract, not an SDK binding. */
@@ -35,6 +36,8 @@ export interface ReconcileProjectionSourceRequest {
   /** Caller-supplied committed Observer boundary, not established by this helper. */
   readonly processedThrough: string;
   readonly captures: readonly CapturedTurn[];
+  /** Common path only: immutable examination order, preserving real capture revisions. */
+  readonly acceptedReceipts?: AcceptedReceiptSource;
   readonly selectedAdvancementIds: readonly string[];
   readonly sourcePage: ProjectionVisiblePage;
   readonly validationRequestedCursor: string;
@@ -258,12 +261,14 @@ interface Reconciled {
   selectedCount: number;
 }
 function reconcile(value: unknown, budget: ProjectionJsonBudget): Reconciled {
-  const r = plainData(value, ["scope", "processingStart", "processedThrough", "captures", "selectedAdvancementIds", "sourcePage", "validationRequestedCursor", "validationPage"]);
+  const r = plainData(value, ["scope", "processingStart", "processedThrough", "captures", "selectedAdvancementIds", "sourcePage", "validationRequestedCursor", "validationPage", "acceptedReceipts"], ["acceptedReceipts"]);
   const scope = runtimeScope(r.scope);
   if (scope.nativeGeneration === null) refuse();
   const start = counter(r.processingStart, I64_MAX), through = counter(r.processedThrough, I64_MAX);
   if (BigInt(start) > BigInt(through)) refuse();
   const captures = array(r.captures, 64), selection = array(r.selectedAdvancementIds, 64);
+  const accepted = r.acceptedReceipts === undefined ? undefined : acceptedReceiptSource(r.acceptedReceipts, scope);
+  if (accepted && (accepted.processingStart !== start || accepted.scopeCut !== through || accepted.receipts.length !== captures.length)) refuse();
   if (captures.length === 0 || selection.length === 0 || selection.length > captures.length) refuse("NO_CAPTURE_PREFIX");
   const source = page(r.sourcePage, budget), validation = page(r.validationPage, budget);
   text(r.validationRequestedCursor, 16 * 1024);
@@ -276,9 +281,10 @@ function reconcile(value: unknown, budget: ProjectionJsonBudget): Reconciled {
     budget.representation(raw);
     const c = plainData(raw, ["recordedRevision", "target", "captureFormat", "messagesJson"]);
     const revision = counter(c.recordedRevision, I64_MAX, true);
-    if (BigInt(revision) <= BigInt(previous) || BigInt(revision) > BigInt(through)) refuse();
+    if ((!accepted && BigInt(revision) <= BigInt(previous)) || BigInt(revision) <= BigInt(start) || BigInt(revision) > BigInt(through)) refuse();
     previous = revision;
     const target = admissionDescriptor(c.target, scope as unknown as Data);
+    if (accepted && (accepted.receipts[index].capturedRevision !== revision || budget.key(accepted.receipts[index].target) !== budget.key(target))) refuse("SOURCE_MISMATCH");
     if (target.owner.engineId !== PLUGIN_ID || target.owner.pluginId !== PLUGIN_ID || advancementIds.has(target.advancementId)) refuse();
     advancementIds.add(target.advancementId);
     if (index < selection.length && id(selection[index]) !== target.advancementId) refuse("NO_CAPTURE_PREFIX");
