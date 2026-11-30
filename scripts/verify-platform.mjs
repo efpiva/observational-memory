@@ -8,6 +8,7 @@ import path from 'node:path';
 import { root, json } from './package-common.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 import { packageIdentities, criterionStatuses, validateReceipt } from './native-contract.mjs';
+import { a5FailureForSummary } from './a5-diagnostic.mjs';
 import { blockedA7Location } from './platform-diagnostics.mjs';
 async function main() {
 const target=currentNativeTarget(), out=path.join(root,'artifacts');
@@ -56,7 +57,8 @@ try {
 } catch {
   // Never emit paths, config, prompts, arbitrary errors or raw fixture results.
   if(instance) try { journey=await json(path.join(instance,'result.json')); } catch {}
-  const summary={schemaVersion:2,target,status:'blocked',packages:packageIdentities(result).map((p,i)=>({name:i===0?'@efpiva/observational-memory':'@efpiva/observational-memory-openclaw',version:/^0\.1\.0-alpha\.[0-9]+$/.test(p.version)?p.version:null,sha256:/^[a-f0-9]{64}$/.test(p.sha256)?p.sha256:null})).slice(0,2),
+  const a5Failure=a5FailureForSummary(journey);
+  const summary={schemaVersion:2,target,status:'blocked',...(a5Failure ? {a5Failure} : {}),packages:packageIdentities(result).map((p,i)=>({name:i===0?'@efpiva/observational-memory':'@efpiva/observational-memory-openclaw',version:/^0\.1\.0-alpha\.[0-9]+$/.test(p.version)?p.version:null,sha256:/^[a-f0-9]{64}$/.test(p.sha256)?p.sha256:null})).slice(0,2),
     nativeSha256:/^[a-f0-9]{64}$/.test(result.targets?.[target]?.sha256)?result.targets[target].sha256:null,
     criteria:Object.fromEntries(Object.entries(criterionStatuses).map(([k,expected])=>[k,journey?.criteria?.[k]?.status===expected?expected:'not_passed'])),
     cleanup:Object.fromEntries(['forced','childrenClosed','groupsEmpty','serverClosed'].map(k=>[k,typeof journey?.cleanup?.[k]==='boolean'?journey.cleanup[k]:null])),

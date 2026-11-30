@@ -14,6 +14,7 @@ import { archive, provenance, retired, savedSelection, carrierFormatter, compact
 import { delivered, preserved, recalled, nativeFallback } from '../tests/host/alpha/oracles.mjs';
 import { responseMessages } from '../tests/host/alpha/responses-wire.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
+import { createA5Diagnostic } from './a5-diagnostic.mjs';
 const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const args = process.argv.slice(2);
@@ -37,6 +38,7 @@ console.log(`ALPHA_INSTANCE=${root}`);
 const receiptPath = path.join(root, 'receipts.jsonl');
 const commands = [], criteria = Object.fromEntries(Array.from({ length: 8 }, (_,i) => [`A${i+1}`, { status: 'not_exercised' }]));
 const failures = [], children = new Set(), groups = new Set();
+const a5Diagnostic = createA5Diagnostic();
 const cleanup = { forced: false, childrenClosed: false, groupsEmpty: false, serverClosed: false };
 let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, a7Location = null;
 const deadline = Date.now() + 240000;
@@ -44,7 +46,10 @@ const remaining = () => { const n = deadline - Date.now(); assert.ok(n > 0, 'alp
 const env = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: path.join(root,'home'), TMPDIR: path.join(root,'tmp'), XDG_CONFIG_HOME: path.join(root,'config'), XDG_CACHE_HOME: path.join(root,'cache'), XDG_DATA_HOME: path.join(root,'data'), OPENCLAW_STATE_DIR: path.join(root,'state'), OPENCLAW_CONFIG_PATH: path.join(root,'config/openclaw.json'), npm_config_cache: path.join(root,'cache/npm'), NO_COLOR: '1', OPENCLAW_DISABLE_BONJOUR: '1', OPENCLAW_EXEC_SHELL_SNAPSHOT: '0', OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SKIP_CHANNELS: '1', OM_ALPHA_RECEIPTS: receiptPath };
 const record = (kind, fields = {}) => appendFileSync(receiptPath, JSON.stringify({ kind, at: Date.now(), ...fields }) + '\n', { mode: 0o600 });
 function rows() { const bytes = readFileSync(receiptPath); assert.ok(bytes.length <= 16 * 1048576); return bytes.toString().split('\n').slice(0,-1).filter(Boolean).map(s => JSON.parse(s)); }
-function fail(e) { if (!failures.length) failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure' }); }
+function fail(e) { if (!failures.length) {
+  const a5Failure=a5Diagnostic.failed();
+  failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', ...(a5Failure ? {a5Failure} : {}) });
+} }
 function signal(child, name) { if (!child.pid || !groups.has(child.pid)) return; try { process.kill(-child.pid, name); } catch (e) { if (e.code !== 'ESRCH') throw e; } }
 function command(cliArgs, label, timeout = 30000) {
   const child = spawn(process.execPath, [path.join(hostRoot,'openclaw.mjs'), ...cliArgs], { cwd: root, env, detached: true, stdio: ['ignore','pipe','pipe'] });
@@ -212,19 +217,30 @@ try {
     await turn(foreign,'foreign',`OM_ALPHA_FOREIGN id=${rootId}`);
     const foreignResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='foreign');assert.ok(foreignResult);assert.ok(!JSON.stringify(foreignResult.result).includes(marker));
     criteria.A4={status:'exact_recall_and_foreign_passed',evidence:'seed-evidence exact provenance and native actor-result receipts'};
+    a5Diagnostic.mark('restart');
     await stop();await start();
     await turn(key,'restart','OM_ALPHA_RESTART_CONTEXT');
+    a5Diagnostic.mark('restart_persistence');
     const restarted=await archive(installed,path.join(root,'state'),key,seed.sessionId);assert.ok(restarted.snapshot.memory.records.some(x=>x.record.id===rootId));
+    a5Diagnostic.mark('reset');
     const reset=await rpc('sessions.reset',{key,reason:'reset',expectedSessionId:seed.sessionId},'reset');assert.equal(reset.ok,true);
+    a5Diagnostic.mark('reset_recall');
     await turn(key,'reset',`OM_ALPHA_RESET id=${rootId}`);
-    const resetResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='reset');assert.ok(resetResult);const resetExact=recalled(resetResult.result,seedEvidence);
+    const resetResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='reset');assert.ok(resetResult);
+    a5Diagnostic.observeResetRecall(resetResult.result);
+    const resetExact=recalled(resetResult.result,seedEvidence);
     await writeFile(path.join(root,'reset-recall-evidence.json'),JSON.stringify({reset:resetExact,providerResult:resetResult.result},null,2),{mode:0o600});
+    a5Diagnostic.mark('reset_window');
     const resetSnapshot=await archive(installed,path.join(root,'state'),key,seed.sessionId);assert.notEqual(resetSnapshot.snapshot.checkpoint.start,'0');
+    a5Diagnostic.mark('deletion');
     const deletion=await rpc('sessions.delete',{key,expectedSessionId:seed.sessionId,deleteTranscript:true},'delete');assert.equal(deletion.ok,true);
+    a5Diagnostic.mark('retirement');
     const retirement=await retired(saved);
+    a5Diagnostic.mark('deleted_recall');
     await turn(key,'deleted',`OM_ALPHA_DELETED id=${rootId}`);
     const deleted=rows().find(r=>r.kind==='actor-result'&&r.phase==='deleted');assert.ok(deleted);assert.ok(!JSON.stringify(deleted.result).includes(marker));
     criteria.A5={status:'passed',evidence:{restart:true,resetStart:resetSnapshot.snapshot.checkpoint.start,retirement}};
+    a5Diagnostic.complete();
     // Native empty/unsupported OM range after exact deletion must not fabricate
     // OM compaction authority. Public host fallback may no-op or truly compact.
     activePhase='fallback';
