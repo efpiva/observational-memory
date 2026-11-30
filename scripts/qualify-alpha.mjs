@@ -38,7 +38,7 @@ const receiptPath = path.join(root, 'receipts.jsonl');
 const commands = [], criteria = Object.fromEntries(Array.from({ length: 8 }, (_,i) => [`A${i+1}`, { status: 'not_exercised' }]));
 const failures = [], children = new Set(), groups = new Set();
 const cleanup = { forced: false, childrenClosed: false, groupsEmpty: false, serverClosed: false };
-let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved;
+let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, a7Location = null;
 const deadline = Date.now() + 240000;
 const remaining = () => { const n = deadline - Date.now(); assert.ok(n > 0, 'alpha_deadline'); return n; };
 const env = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: path.join(root,'home'), TMPDIR: path.join(root,'tmp'), XDG_CONFIG_HOME: path.join(root,'config'), XDG_CACHE_HOME: path.join(root,'cache'), XDG_DATA_HOME: path.join(root,'data'), OPENCLAW_STATE_DIR: path.join(root,'state'), OPENCLAW_CONFIG_PATH: path.join(root,'config/openclaw.json'), npm_config_cache: path.join(root,'cache/npm'), NO_COLOR: '1', OPENCLAW_DISABLE_BONJOUR: '1', OPENCLAW_EXEC_SHELL_SNAPSHOT: '0', OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SKIP_CHANNELS: '1', OM_ALPHA_RECEIPTS: receiptPath };
@@ -243,9 +243,13 @@ try {
     assert.ok(!fallbackRequests.some(r=>r.body.model==='synthetic-http'));
     criteria.A6={status:'native_fallback_and_raw_preservation_passed',evidence:{fallback,handling,rawPreservation,httpRequests:fallbackRequests.length},limits:'Retired/no eligible OM range fallback only; unchanged unsupported/failed-stage refusal invariants reused. Checks fallback-phase engine exceptions/quarantine, not global zero warnings.'};
     delete config.plugins.slots.contextEngine; config.plugins.entries['observational-memory'].enabled=false;
+    a7Location='write_disabled_config';
     await writeFile(env.OPENCLAW_CONFIG_PATH,JSON.stringify(config,null,2),{mode:0o600});
+    a7Location='validate_disabled_config';
     await cli(['config','validate'],'validate-disabled');
+    a7Location='uninstall';
     await cli(['plugins','uninstall','observational-memory','--force'],'uninstall',60000);
+    a7Location='archive_regular_file';
     assert.ok((await stat(path.join(root,'state/observational-memory/main/om.sqlite'))).isFile());
     criteria.A7={status:'install_config_disable_remove_passed',evidence:'CLI logs, tested-config.json and preserved archive',limits:'README instructions and independent review remain parent acceptance work.'};
   }
@@ -258,7 +262,7 @@ finally {
   cleanup.childrenClosed=children.size===0;cleanup.groupsEmpty=true;
   for(const pid of groups)try{process.kill(-pid,0);cleanup.groupsEmpty=false;}catch(e){if(e.code!=='ESRCH')cleanup.groupsEmpty=false;}
   if(!cleanup.childrenClosed||!cleanup.groupsEmpty||cleanup.forced)fail(Error('owned_local_cleanup_not_proven'));
-  const result={root,tarball,hostRoot,build,prepared,criteria,failures,commands,cleanup,qualified:false,fullD1:false,realModelSemantics:'untested',functionalStatus:failures.length?'blocked':'finite_steps_passed',safetyStatus:cleanup.forced||!cleanup.groupsEmpty?'held':'no_new_safety_finding_from_executed_steps',fixtureStatus:failures.length?'requires_diagnosis':'executed',diagnostics:{policy:'Warnings retained in logs; no global zero-warning assertion.'}};
+  const result={root,tarball,hostRoot,build,prepared,criteria,failures,commands,cleanup,qualified:false,fullD1:false,realModelSemantics:'untested',functionalStatus:failures.length?'blocked':'finite_steps_passed',safetyStatus:cleanup.forced||!cleanup.groupsEmpty?'held':'no_new_safety_finding_from_executed_steps',fixtureStatus:failures.length?'requires_diagnosis':'executed',diagnostics:{policy:'Warnings retained in logs; no global zero-warning assertion.',a7Location}};
   await writeFile(path.join(root,continuing?'journey-result.json':'result.json'),JSON.stringify(result,null,2),{mode:0o600});
   console.log(JSON.stringify({root,criteria,failures,cleanup,qualified:false,fullD1:false},null,2));
   process.exitCode=failures.length?2:0;
