@@ -25,7 +25,7 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --component rust-docs
       - run: pnpm install --frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org/
       - run: cargo +1.95.0 fetch --locked
-      - run: cargo +1.95.0 test --locked -p om-core
+      - run: cargo +1.95.0 test --locked -p om-core -p om-node
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
