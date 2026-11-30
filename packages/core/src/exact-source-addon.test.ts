@@ -94,10 +94,14 @@ test("source revisions remain lossless beyond JS safe integer range", async () =
     const db = new DatabaseSync(f.databasePath);
     // Capture revision is immutable in normal use. Move this isolated fixture's
     // consistent numeric metadata together to exercise its decimal wire boundary.
+    db.exec("BEGIN; PRAGMA defer_foreign_keys=ON;");
     db.prepare("UPDATE scopes SET revision=?").run(9007199254740994n);
     db.prepare("UPDATE admission_targets SET recorded_revision=?").run(9007199254740993n);
+    db.prepare("UPDATE delivery_order SET captured_revision=?").run(9007199254740993n);
     const origin = db.prepare("SELECT origin FROM source_bindings").get()!.origin as string;
     db.prepare("UPDATE source_bindings SET origin=?").run(origin.replace('"captured_revision":1', '"captured_revision":9007199254740993'));
+    db.exec("COMMIT;");
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
     db.close();
     const lookup = ok(await f.store.readSourceHeader(f.request)); assert.ok(lookup.header);
     assert.equal(lookup.upperRevision, "9007199254740994");
