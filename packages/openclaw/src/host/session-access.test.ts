@@ -242,7 +242,7 @@ test("empty stage policy grants only its exact inventory, never protected reads 
     for (const use of ["recall","projection"] as const) for (const inventory of [[],nonempty]) {
       assert.notEqual((await stage.expose({ use,manifest: inventory,proposed: { kind: "not_configured" },contentDigest: "digest" }, () => { effects++; })).status,"allowed");
     }
-    assert.throws(() => scoped.exposeRecall([],"digest",() => { effects++; }),/OM_SESSION_ACCESS_REFUSED/);
+    await assert.rejects(() => scoped.exposeRecall([],"digest",() => { effects++; }),/OM_SESSION_ACCESS_REFUSED/);
     assert.equal(effects,1);
     f.cfg.plugins.entries["observational-memory"].enabled = false;
     assert.notEqual((await stage.guard({ action: "model_request",manifest: [] }, () => { effects++; })).status,"allowed");
