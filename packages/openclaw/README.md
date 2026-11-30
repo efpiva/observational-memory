@@ -1,16 +1,16 @@
 # Restricted standalone observational-memory alpha
 
-The alpha.2 candidate targets **OpenClaw 2026.11.5**, **Node.js 24.22.2** and
+The alpha.3 candidate targets **OpenClaw 2026.11.5**, **Node.js 24.22.2** and
 **macOS arm64, Linux x64 or Linux arm64**. Linux requires **glibc 2.35 or newer**;
 Intel Macs, Windows and musl Linux are not supported. Each target requires its own
 exact-archive acceptance evidence before publication.
-Use only fresh sessions, small text inputs and nonsensitive synthetic data.
+Use disposable sessions and nonsensitive synthetic data. To test retained history, seed the session before enabling `backfill.enabled`. Use a fresh OM database; older OM schemas do not upgrade automatically.
 This is not broad production qualification or approval for live installation. Real-model
 quality and real-provider behavior are untested. The finite loopback fixture
 uses canned HTTP responses, not a production model evaluation.
 
 The package contains the production JavaScript entry, matching native
-API24/schema12/runtime-wire2 addons for all three targets, plugin manifest and
+API 36/schema 23/runtime-wire 3 addons for all three targets, plugin manifest and
 pinned bundled runtime dependencies. There is no runtime build/download, development-addon lookup or
 JavaScript storage fallback. Enablement defaults off.
 
@@ -49,7 +49,7 @@ sandbox inheritance. Unsupported input or unverified history must retain the
 native/raw path. No private host APIs or cross-session memory authority are provided.
 
 Existing maintenance, search and telemetry code is retained, not newly qualified
-by this alpha. History backfill/fragments, complete pressure/search qualification,
+by packaging alone. Backfill is opt-in. Large-history behavior needs separate validation on the consuming host. Complete pressure/search qualification,
 extra operator surfaces, additional providers or platforms beyond the matrix above,
 and managed-host integration are outside acceptance. Explicit maintenance retry is not supported.
 Status/inspection remain admin-only: the pinned host requires a registered
@@ -63,7 +63,7 @@ The intended npm package is `@efpiva/observational-memory-openclaw`. Once the
 alpha is published, its exact package can be downloaded with:
 
 ```sh
-npm install --ignore-scripts @efpiva/observational-memory-openclaw@0.1.0-alpha.2
+npm install --ignore-scripts @efpiva/observational-memory-openclaw@0.1.0-alpha.3
 ```
 
 This npm command does not register or enable the OpenClaw plugin, and publication
@@ -201,7 +201,7 @@ With those artifacts available, use exact Node.js 24.22.2:
 ```sh
 node scripts/pack-alpha.mjs --output /ABSOLUTE/artifacts
 node scripts/qualify-alpha.mjs --host-root /ABSOLUTE/openclaw \
-  --tarball /ABSOLUTE/artifacts/efpiva-observational-memory-openclaw-0.1.0-alpha.2.tgz
+  --tarball /ABSOLUTE/artifacts/efpiva-observational-memory-openclaw-0.1.0-alpha.3.tgz
 ```
 
 A successful package build alone is not alpha acceptance. Read the criterion-level

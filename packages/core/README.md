@@ -2,7 +2,7 @@
 
 Host-neutral TypeScript bridge and packaged Rust Node-API runtime for Observational Memory.
 
-Restricted alpha: Node.js 24.22.2. The alpha.2 package targets macOS arm64, Linux x64 and Linux arm64, with glibc 2.35 or newer on Linux. No stable API or Pi adapter is promised. Consult the project release evidence before treating a target as tested.
+Restricted alpha: Node.js 24.22.2. The alpha.3 candidate targets macOS arm64, Linux x64 and Linux arm64, with glibc 2.35 or newer on Linux. No stable API or Pi adapter is promised. Consult the project release evidence before treating a target as tested.
 
 ```js
 import { loadPackagedNativeBinding } from '@efpiva/observational-memory';
