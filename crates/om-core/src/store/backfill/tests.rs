@@ -201,12 +201,17 @@ fn unrelated_concurrent_capture_reopen_duplicate_and_new_generation_keep_the_fir
     // without adding a retry or altering the production rollback-journal profile.
     db(&d).execute_batch("PRAGMA journal_mode=WAL").unwrap();
     let p = path(&d);
+    // Establish both WAL connections before racing reads against neighbor writes,
+    // so synthetic WAL recovery is setup rather than part of the concurrency test.
+    let mut l = locator();
+    l.session_id = "neighbor".into();
+    let mut other = MemoryStore::acquire(&p, &l, None).unwrap();
+    assert_eq!(
+        a.read_backfill_boundary(&expected).unwrap(),
+        Some(first.clone())
+    );
     std::thread::scope(|threads| {
-        let p = p.clone();
         threads.spawn(move || {
-            let mut l = locator();
-            l.session_id = "neighbor".into();
-            let mut other = MemoryStore::acquire(&p, &l, None).unwrap();
             for id in ["other-1", "other-2"] {
                 save(&mut other, id, &setup());
             }
