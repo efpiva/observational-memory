@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { targets, validateBuilds, validateReceipts, packageIdentities, criterionStatuses } from './native-contract.mjs';
-import { createA5Diagnostic, a5FailureForSummary } from './a5-diagnostic.mjs';
+import { createA5Diagnostic, a5FailureForSummary, resetRecallObservations } from './a5-diagnostic.mjs';
+import { mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { recalled } from '../tests/host/alpha/oracles.mjs';
 const source={sourceSha256:'a'.repeat(64),commit:'b'.repeat(40)};
 const builds=()=>targets.map((target,i)=>({schemaVersion:2,target,...source,sha256:String(i+1).repeat(64),info:{apiVersion:36,storeSchemaVersion:23,runtimeStoreWireVersion:3,stageWireVersion:3,historicalFragmentWireVersion:1},privatePathScan:'passed',unicodeOperation:'passed'}));
@@ -83,6 +86,86 @@ test('published A5 diagnostics omit unknown fields and never inspect or serializ
     assert.equal(a5FailureForSummary(journey),undefined);
   }
   assert.equal(JSON.stringify(a5FailureForSummary(blockedJourney({...expected,raw:poison}))),JSON.stringify(expected));
+});
+test('reset recall observations are bounded, local and indeterminate for missing/corrupt evidence',async()=>{
+  const root=await mkdtemp(path.join(tmpdir(),'om-a5-diagnostic-')), file=path.join(root,'receipts.jsonl');
+  const unknown={resultPresence:'indeterminate',flatRefusal:'indeterminate'};
+  try {
+    assert.deepEqual(resetRecallObservations(file),unknown);
+    await writeFile(file,'');
+    assert.deepEqual(resetRecallObservations(file),{resultPresence:'absent',flatRefusal:'indeterminate'});
+    const row={kind:'actor-result',phase:'reset',result:{status:'error',tool:'om_recall',error:'om_recall_refused'}};
+    await writeFile(file,JSON.stringify(row)+'\n');
+    assert.deepEqual(resetRecallObservations(file),{resultPresence:'present',flatRefusal:'yes'});
+    for(const text of ['{PRIVATE}\n','{}\n',JSON.stringify({...row,phase:null})+'\n',JSON.stringify(row),JSON.stringify(row)+'\n{',JSON.stringify(row)+'\n'+JSON.stringify(row)+'\n',JSON.stringify({...row,result:null})+'\n']) {
+      await writeFile(file,text); assert.deepEqual(resetRecallObservations(file),unknown);
+    }
+    for(const result of [{status:'error',tool:'om_recall',error:{message:'om_recall_refused'}},{details:row.result}]) {
+      await writeFile(file,JSON.stringify({...row,result})+'\n');
+      assert.deepEqual(resetRecallObservations(file),{resultPresence:'present',flatRefusal:'indeterminate'});
+    }
+    await writeFile(file,Buffer.from([0xff,0x0a])); assert.deepEqual(resetRecallObservations(file),unknown);
+    await truncate(file,16*1048576+1); assert.deepEqual(resetRecallObservations(file),unknown);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+test('reset recall additions sanitize closed values, preserve first failure and stay reset-only',()=>{
+  const diagnostic=createA5Diagnostic();
+  diagnostic.mark('reset_recall'); diagnostic.resetRecallBoundary('background_settlement');
+  const first=diagnostic.failed();
+  diagnostic.resetRecallBoundary('post_oracle_write');
+  diagnostic.observeResetRecall({status:'error',tool:'om_recall',error:'om_recall_refused'});
+  assert.deepEqual(first,{substep:'reset_recall',outcome:'failed',boundary:'background_settlement'});
+  const observations={resultPresence:'present',flatRefusal:'yes'};
+  assert.deepEqual(a5FailureForSummary(blockedJourney({...first,observations})),{...first,observations});
+  const poison={get resultPresence(){throw Error('PRIVATE');},get flatRefusal(){throw Error('PRIVATE');},toJSON(){throw Error('PRIVATE');}};
+  for(const observations of [poison,{resultPresence:'PRIVATE',flatRefusal:'PRIVATE'},{resultPresence:'absent',flatRefusal:'no'},{resultPresence:'indeterminate',flatRefusal:'yes'}]) {
+    assert.deepEqual(a5FailureForSummary(blockedJourney({...first,observations,boundary:'PRIVATE',oraclePassed:true})),{substep:'reset_recall',outcome:'failed'});
+  }
+  diagnostic.mark('reset_window'); diagnostic.resetRecallBoundary('post_oracle_write');
+  assert.deepEqual(diagnostic.failed(),{substep:'reset_window',outcome:'failed'});
+  assert.deepEqual(a5FailureForSummary(blockedJourney({substep:'retirement',outcome:'failed',boundary:'exact_oracle',observations})),{substep:'retirement',outcome:'failed'});
+});
+test('actual reset turn, finalization and public summary distinguish terminal, settlement, oracle and write failures',async()=>{
+  const qualification=await readFile(new URL('./qualify-alpha.mjs',import.meta.url),'utf8');
+  const verification=await readFile(new URL('./verify-platform.mjs',import.meta.url),'utf8');
+  const section=(text,start,end)=>{const a=text.indexOf(start),b=text.indexOf(end,a);assert.ok(a>=0&&b>a);return text.slice(a,b);};
+  const turn=section(qualification,'async function turn(', '\ntry {');
+  const fail=section(qualification,'function fail(e)', '\nfunction signal(');
+  const reset=section(qualification,"    a5Diagnostic.mark('reset_recall');", "    const resetSnapshot=");
+  const finalize=qualification.split('\n').find(line=>line.includes('resetRecallObservations(receiptPath)'));
+  assert.ok(finalize,'actual journey must finalize the independent receipt observation');
+  const summary=section(verification,'  const a5Failure=a5FailureForSummary(journey);','  console.error(JSON.stringify(summary));');
+  const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+  const record={id:'root',text:'expected',derivation:{kind:'reflection',observationIds:[]}};
+  const seedEvidence={snapshot:{memory:{records:[{record}]}},provenance:{root:{id:'root'},sources:[]}};
+  const page={status:'ok',complete:true,traversalExhausted:true,rootId:'root',nodes:[{id:'root',kind:'record',status:'ok',record,parents:[],sources:[]}]};
+  for(const scenario of ['submission','terminal','settlement','input','result','refused','oracle','write','passed','cleanup']) {
+    const root=await mkdtemp(path.join(tmpdir(),'om-a5-wiring-')),receiptPath=path.join(root,'receipts.jsonl');
+    try {
+      const actor=['settlement','refused','cleanup'].includes(scenario)?{status:'error',tool:'om_recall',error:'om_recall_refused'}:structuredClone(page);
+      if(scenario==='oracle') actor.nodes[0].record.text='different provenance';
+      const rows=()=>[...(scenario==='input'?[]:[{kind:'llm_input',event:{runId:'run',sessionId:'session'},context:{agentId:'main'}}]),...(scenario==='result'?[]:[{kind:'actor-result',phase:'reset',result:actor}])];
+      await writeFile(receiptPath,rows().map(r=>JSON.stringify(r)+'\n').join(''));
+      const calls=[];
+      const rpc=async(method,params,label,timeout)=>{calls.push({method,label,timeout});if(scenario==='submission')throw Error('PRIVATE submission');return method==='agent'?{runId:'run'}:{status:scenario==='terminal'?'error':'ok'};};
+      const idle=async()=>{calls.push({method:'idle'});if(['settlement','cleanup'].includes(scenario))throw Error('PRIVATE settlement');};
+      const evidenceWrite=async()=>{calls.push({method:'write'});if(scenario==='write')throw Error('PRIVATE write');};
+      const run=new AsyncFunction('assert','rpc','idle','rows','randomUUID','a5Diagnostic','recalled','writeFile','path','root','receiptPath','seedEvidence','resetRecallObservations',
+        `let activePhase; const failures=[]; const key='key',rootId='root'; const cleanup={childrenClosed:true,groupsEmpty:${scenario!=='cleanup'},serverClosed:true};\n${fail}\n${turn}\ntry {\n${reset}\n} catch(e) {fail(e);} finally {\n${finalize}\n}\nreturn {criteria:{A5:{status:'not_exercised'}},failures};`);
+      const journey=await run(assert,rpc,idle,rows,()=> 'nonce',createA5Diagnostic(),recalled,evidenceWrite,path,root,receiptPath,seedEvidence,resetRecallObservations);
+      let emitted;
+      await new AsyncFunction('a5FailureForSummary','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,root);
+      const boundary={submission:'actor_submission',terminal:'actor_terminal',settlement:'background_settlement',input:'input_receipt_lookup',result:'actor_result_lookup',refused:'exact_oracle',oracle:'exact_oracle',write:'post_oracle_write',cleanup:'background_settlement'}[scenario];
+      const observations=scenario==='cleanup'?{resultPresence:'indeterminate',flatRefusal:'indeterminate'}:scenario==='result'?{resultPresence:'absent',flatRefusal:'indeterminate'}:{resultPresence:'present',flatRefusal:['settlement','refused'].includes(scenario)?'yes':'no'};
+      const expected=boundary?{substep:'reset_recall',outcome:scenario==='refused'?'om_recall_refused':'failed',boundary,observations,...(scenario==='write'?{oraclePassed:true}:{})}:undefined;
+      assert.deepEqual(emitted.a5Failure,expected,scenario);
+      assert.equal(emitted.criteria.A5,'not_passed');
+      assert.ok(!JSON.stringify(emitted).includes('PRIVATE'));
+      assert.deepEqual(calls.filter(c=>c.method==='agent.wait'),scenario==='submission'?[]:[{method:'agent.wait',label:'wait-reset',timeout:35000}]);
+      assert.equal(calls.filter(c=>c.method==='agent').length,1);
+      assert.equal(calls.filter(c=>c.method==='write').length,['write','passed'].includes(scenario)?1:0);
+    } finally { await rm(root,{recursive:true,force:true}); }
+  }
 });
 test('native inventory refuses API 34 without exact evidence routes',()=>{
   const prior=builds();prior.forEach(b=>{b.info.apiVersion=34;});
