@@ -40,7 +40,7 @@ const commands = [], criteria = Object.fromEntries(Array.from({ length: 8 }, (_,
 const failures = [], children = new Set(), groups = new Set();
 const a5Diagnostic = createA5Diagnostic();
 const cleanup = { forced: false, childrenClosed: false, groupsEmpty: false, serverClosed: false };
-let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, a7Location = null;
+let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, a6Location = null, a7Location = null;
 const deadline = Date.now() + 240000;
 const remaining = () => { const n = deadline - Date.now(); assert.ok(n > 0, 'alpha_deadline'); return n; };
 const env = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: path.join(root,'home'), TMPDIR: path.join(root,'tmp'), XDG_CONFIG_HOME: path.join(root,'config'), XDG_CACHE_HOME: path.join(root,'cache'), XDG_DATA_HOME: path.join(root,'data'), OPENCLAW_STATE_DIR: path.join(root,'state'), OPENCLAW_CONFIG_PATH: path.join(root,'config/openclaw.json'), npm_config_cache: path.join(root,'cache/npm'), NO_COLOR: '1', OPENCLAW_DISABLE_BONJOUR: '1', OPENCLAW_EXEC_SHELL_SNAPSHOT: '0', OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SKIP_CHANNELS: '1', OM_ALPHA_RECEIPTS: receiptPath };
@@ -48,7 +48,7 @@ const record = (kind, fields = {}) => appendFileSync(receiptPath, JSON.stringify
 function rows() { const bytes = readFileSync(receiptPath); assert.ok(bytes.length <= 16 * 1048576); return bytes.toString().split('\n').slice(0,-1).filter(Boolean).map(s => JSON.parse(s)); }
 function fail(e) { if (!failures.length) {
   const a5Failure=a5Diagnostic.failed();
-  failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', ...(a5Failure ? {a5Failure} : {}) });
+  failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', ...(a5Failure ? {a5Failure} : {}), ...(criteria.A5.status==='passed' && criteria.A6.status==='not_exercised' && a6Location ? {a6Location} : {}) });
 } }
 function signal(child, name) { if (!child.pid || !groups.has(child.pid)) return; try { process.kill(-child.pid, name); } catch (e) { if (e.code !== 'ESRCH') throw e; } }
 function command(cliArgs, label, timeout = 30000) {
@@ -252,18 +252,38 @@ try {
     // OM compaction authority. Public host fallback may no-op or truly compact.
     activePhase='fallback';
     const fallbackGateway=gateway, fallbackLogStart=fallbackGateway.output().length;
+    // Last-entered location only, snapshotted by fail(), not a failed-operation claim.
+    // Clear between operations so adjacent synchronous setup cannot inherit a label.
+    a6Location='pre_audit_rpc';
     const fallbackBefore=await rpc('omAlpha.audit',{sessionKey:key},'fallback-before');
+    a6Location=null;
+    a6Location='compact_rpc';
     const fallback=await rpc('sessions.compact',{key},'fallback');
+    a6Location=null;
+    a6Location='post_audit_rpc';
     const fallbackAfter=await rpc('omAlpha.audit',{sessionKey:key},'fallback-after');
+    a6Location=null;
     const fallbackRequests=provider.requests.filter(r=>r.phase==='fallback');
     // Settle this gateway before assessing its bounded fallback-through-shutdown
     // log window. Preserve evidence even when native handling was unsuccessful.
+    a6Location='gateway_stop';
     await stop();
+    a6Location=null;
     const fallbackLog=fallbackGateway.output().slice(fallbackLogStart);
-    await writeFile(path.join(root,'fallback-evidence.json'),JSON.stringify({fallback,fallbackBefore,fallbackAfter,httpRequests:fallbackRequests.length,phaseLog:fallbackLog},null,2),{mode:0o600});
+    const fallbackEvidencePath=path.join(root,'fallback-evidence.json');
+    const fallbackEvidence=JSON.stringify({fallback,fallbackBefore,fallbackAfter,httpRequests:fallbackRequests.length,phaseLog:fallbackLog},null,2);
+    a6Location='write_fallback_evidence';
+    await writeFile(fallbackEvidencePath,fallbackEvidence,{mode:0o600});
+    a6Location=null;
+    a6Location='native_fallback_oracle';
     const handling=nativeFallback(fallback,fallbackLog);
+    a6Location=null;
+    a6Location='raw_history_preservation_oracle';
     const rawPreservation=preserved(fallbackBefore,fallbackAfter);
+    a6Location=null;
+    a6Location='no_om_provider_assertion';
     assert.ok(!fallbackRequests.some(r=>r.body.model==='synthetic-http'));
+    a6Location=null;
     criteria.A6={status:'native_fallback_and_raw_preservation_passed',evidence:{fallback,handling,rawPreservation,httpRequests:fallbackRequests.length},limits:'Retired/no eligible OM range fallback only; unchanged unsupported/failed-stage refusal invariants reused. Checks fallback-phase engine exceptions/quarantine, not global zero warnings.'};
     delete config.plugins.slots.contextEngine; config.plugins.entries['observational-memory'].enabled=false;
     a7Location='write_disabled_config';

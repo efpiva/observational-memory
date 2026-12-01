@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { targets, validateBuilds, validateReceipts, packageIdentities, criterionStatuses } from './native-contract.mjs';
 import { createA5Diagnostic, a5FailureForSummary, resetRecallObservations } from './a5-diagnostic.mjs';
-import { blockedA7Location } from './platform-diagnostics.mjs';
+import { blockedA6Location, blockedA7Location } from './platform-diagnostics.mjs';
 import { mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -152,14 +152,15 @@ test('actual reset turn, finalization and public summary distinguish terminal, s
       const idle=async()=>{calls.push({method:'idle'});if(['settlement','cleanup'].includes(scenario))throw Error('PRIVATE settlement');};
       const evidenceWrite=async()=>{calls.push({method:'write'});if(scenario==='write')throw Error('PRIVATE write');};
       const run=new AsyncFunction('assert','rpc','idle','rows','randomUUID','a5Diagnostic','recalled','writeFile','path','root','receiptPath','seedEvidence','resetRecallObservations',
-        `let activePhase; const failures=[]; const key='key',rootId='root'; const cleanup={childrenClosed:true,groupsEmpty:${scenario!=='cleanup'},serverClosed:true};\n${fail}\n${turn}\ntry {\n${reset}\n} catch(e) {fail(e);} finally {\n${finalize}\n}\nreturn {criteria:{A5:{status:'not_exercised'}},failures};`);
+        `let activePhase, a6Location=null; const failures=[]; const criteria={A5:{status:'not_exercised'},A6:{status:'not_exercised'}}; const key='key',rootId='root'; const cleanup={childrenClosed:true,groupsEmpty:${scenario!=='cleanup'},serverClosed:true};\n${fail}\n${turn}\ntry {\n${reset}\n} catch(e) {fail(e);} finally {\n${finalize}\n}\nreturn {criteria:{A5:{status:'not_exercised'}},failures};`);
       const journey=await run(assert,rpc,idle,rows,()=> 'nonce',createA5Diagnostic(),recalled,evidenceWrite,path,root,receiptPath,seedEvidence,resetRecallObservations);
       let emitted;
-      await new AsyncFunction('a5FailureForSummary','blockedA7Location','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA7Location,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,root);
+      await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,root);
       const boundary={submission:'actor_submission',terminal:'actor_terminal',settlement:'background_settlement',input:'input_receipt_lookup',result:'actor_result_lookup',refused:'exact_oracle',oracle:'exact_oracle',write:'post_oracle_write',cleanup:'background_settlement'}[scenario];
       const observations=scenario==='cleanup'?{resultPresence:'indeterminate',flatRefusal:'indeterminate'}:scenario==='result'?{resultPresence:'absent',flatRefusal:'indeterminate'}:{resultPresence:'present',flatRefusal:['settlement','refused'].includes(scenario)?'yes':'no'};
       const expected=boundary?{substep:'reset_recall',outcome:scenario==='refused'?'om_recall_refused':'failed',boundary,observations,...(scenario==='write'?{oraclePassed:true}:{})}:undefined;
       assert.deepEqual(emitted.a5Failure,expected,scenario);
+      assert.equal(emitted.a6Location,undefined,'reset recall is before A6');
       assert.equal(emitted.a7Location,null,'reset recall is before A7');
       assert.equal(emitted.criteria.A5,'not_passed');
       assert.ok(!JSON.stringify(emitted).includes('PRIVATE'));
@@ -168,6 +169,73 @@ test('actual reset turn, finalization and public summary distinguish terminal, s
       assert.equal(calls.filter(c=>c.method==='write').length,['write','passed'].includes(scenario)?1:0);
     } finally { await rm(root,{recursive:true,force:true}); }
   }
+});
+test('A6 publication accepts only first-failure fixed locations after A5 and before A6 confirmation',()=>{
+  const journey=location=>({criteria:{A5:{status:criterionStatuses.A5},A6:{status:'not_exercised'}},failures:[{a6Location:location}]});
+  const locations=['pre_audit_rpc','compact_rpc','post_audit_rpc','gateway_stop','write_fallback_evidence','native_fallback_oracle','raw_history_preservation_oracle','no_om_provider_assertion'];
+  for(const location of locations) assert.equal(blockedA6Location(journey(location)),location);
+  const poison={toString(){throw Error('PRIVATE');},toJSON(){throw Error('PRIVATE');}};
+  for(const location of [undefined,null,'PRIVATE','compact_rpc PRIVATE',poison,{},['compact_rpc']]) assert.equal(blockedA6Location(journey(location)),null);
+  for(const value of [undefined,{},
+    {...journey('compact_rpc'),criteria:{A5:{status:'not_exercised'},A6:{status:'not_exercised'}}},
+    {...journey('compact_rpc'),criteria:{A5:{status:'passed'},A6:{status:criterionStatuses.A6}}},
+    {...journey('compact_rpc'),criteria:{A5:{status:'passed'}}},
+    {...journey('compact_rpc'),failures:[{}, {a6Location:'compact_rpc'}],diagnostics:{a6Location:'compact_rpc'}},
+    {...journey('compact_rpc'),failures:[Object.create({a6Location:'compact_rpc'})]},
+    {...journey('compact_rpc'),failures:[{get a6Location(){throw Error('PRIVATE');}}]},
+    {get criteria(){throw Error('PRIVATE');}},
+    {...journey('compact_rpc'),get failures(){throw Error('PRIVATE');}},
+  ]) assert.equal(blockedA6Location(value),null);
+  const safe=journey('compact_rpc');
+  Object.assign(safe.failures[0],{message:poison,command:poison,receipt:poison,timestamp:poison,statePath:poison,toJSON:poison.toJSON});
+  assert.equal(JSON.stringify({a6Location:blockedA6Location(safe)}),'{"a6Location":"compact_rpc"}');
+});
+test('actual A6 fragment snapshots first entry, clears setup gaps and wires only blocked public diagnostics',async()=>{
+  const qualification=await readFile(new URL('./qualify-alpha.mjs',import.meta.url),'utf8');
+  const verification=await readFile(new URL('./verify-platform.mjs',import.meta.url),'utf8');
+  const section=(text,start,end)=>{const a=text.indexOf(start),b=text.indexOf(end,a);assert.ok(a>=0&&b>a);return text.slice(a,b);};
+  const fail=section(qualification,'function fail(e)','\nfunction signal(');
+  const fragment=section(qualification,"    activePhase='fallback';",'\n  }\n} catch(e)');
+  const summary=section(verification,'  const a5Failure=a5FailureForSummary(journey);','  console.error(JSON.stringify(summary));');
+  const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+  // Fixed failures exercise the actual statements, including setup between marked operations.
+  for(const scenario of ['pre_audit_rpc','compact_rpc','post_audit_rpc','gateway_stop','write_fallback_evidence','native_fallback_oracle','raw_history_preservation_oracle','no_om_provider_assertion','before','between','evidence_setup','earlier','after','a7_write','passed']) {
+    const calls=[];
+    const enter=location=>{calls.push(location);if(scenario===location||scenario==='earlier'&&location==='compact_rpc')throw Error('PRIVATE');};
+    let outputs=0;
+    const gateway={output(){outputs++;if(scenario==='before'||scenario==='evidence_setup'&&outputs===2)throw Error('PRIVATE');return '';}};
+    const provider={get requests(){if(scenario==='between')throw Error('PRIVATE');return [{phase:'fallback',body:{model:scenario==='no_om_provider_assertion'?'synthetic-http':'native'}}];}};
+    const rpc=async(method,params,label)=>{enter({'fallback-before':'pre_audit_rpc',fallback:'compact_rpc','fallback-after':'post_audit_rpc'}[label]);return {};};
+    const config={get plugins(){if(scenario==='after')throw Error('PRIVATE');return {slots:{},entries:{'observational-memory':{enabled:true}}};}};
+    const write=async file=>{if(file.endsWith('fallback-evidence.json'))enter('write_fallback_evidence');else if(scenario==='a7_write')throw Error('PRIVATE');};
+    const run=new AsyncFunction('assert','rpc','gateway','provider','stop','writeFile','path','nativeFallback','preserved','config','cli','stat','a5Diagnostic','scenario',`
+      let activePhase,a6Location=null,a7Location=null;
+      const failures=[],criteria={A5:{status:'passed'},A6:{status:'not_exercised'},A7:{status:'not_exercised'}};
+      const root='/PRIVATE',key='PRIVATE',env={OPENCLAW_CONFIG_PATH:'/PRIVATE/config'};
+      ${fail}
+      if(scenario==='earlier')fail(Error('PRIVATE earlier'));
+      try {${fragment}} catch(e) {fail(e);}
+      a6Location='gateway_stop'; // Later state must not relabel the first failure.
+      fail(Error('PRIVATE later'));
+      return {criteria,failures,diagnostics:{a7Location}};
+    `);
+    const journey=await run(assert,rpc,gateway,provider,async()=>enter('gateway_stop'),write,path,()=>{enter('native_fallback_oracle');return {};},()=>{enter('raw_history_preservation_oracle');return {};},config,async()=>{},async()=>({isFile:()=>true}),createA5Diagnostic(),scenario);
+    let emitted;
+    await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,'/PRIVATE');
+    const expected=['before','between','evidence_setup','earlier','after','a7_write','passed'].includes(scenario)?null:scenario;
+    assert.equal(emitted.a6Location,expected??undefined,scenario);
+    assert.equal(journey.failures.length,1,scenario);
+    assert.equal(journey.failures[0].a6Location,expected??undefined,scenario);
+    assert.equal(emitted.a5Failure,undefined);
+    assert.equal(emitted.a7Location,scenario==='a7_write'?'write_disabled_config':null,'A7 reporting is unchanged, with no A7 marker on A6 failures or adjacent setup');
+    assert.equal(journey.diagnostics.a7Location,scenario==='passed'?'archive_regular_file':scenario==='a7_write'?'write_disabled_config':null,scenario);
+    assert.equal(emitted.criteria.A5,criterionStatuses.A5);
+    assert.equal(emitted.criteria.A6,['passed','after','a7_write'].includes(scenario)?criterionStatuses.A6:'not_passed');
+    assert.ok(!JSON.stringify(emitted).includes('PRIVATE'),scenario);
+    assert.deepEqual(calls.slice(0,3),scenario==='before'?[]:scenario==='pre_audit_rpc'?['pre_audit_rpc']:scenario==='compact_rpc'||scenario==='earlier'?['pre_audit_rpc','compact_rpc']:['pre_audit_rpc','compact_rpc','post_audit_rpc']);
+  }
+  const passedOutput=section(verification,"  await writeFile(path.join(out,`acceptance-${target}.json`)",'\n} catch {');
+  assert.ok(!passedOutput.includes('a6Location'),'successful receipts and summaries are unchanged');
 });
 test('native inventory refuses API 34 without exact evidence routes',()=>{
   const prior=builds();prior.forEach(b=>{b.info.apiVersion=34;});
