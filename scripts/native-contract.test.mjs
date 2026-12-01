@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { recalled } from '../tests/host/alpha/oracles.mjs';
+import { captureFailureTiming, failureTimingForSummary } from './fixture-timing.mjs';
 const source={sourceSha256:'a'.repeat(64),commit:'b'.repeat(40)};
 const builds=()=>targets.map((target,i)=>({schemaVersion:2,target,...source,sha256:String(i+1).repeat(64),info:{apiVersion:36,storeSchemaVersion:23,runtimeStoreWireVersion:3,stageWireVersion:3,historicalFragmentWireVersion:1},privatePathScan:'passed',unicodeOperation:'passed'}));
 const result=()=>({...source,targets:validateBuilds(builds(),source),packages:[{name:'core',version:'0.1.0-alpha.2',sha256:'d'.repeat(64)},{name:'adapter',version:'0.1.0-alpha.2',sha256:'e'.repeat(64)}]});
@@ -151,17 +152,18 @@ test('actual reset turn, finalization and public summary distinguish terminal, s
       const rpc=async(method,params,label,timeout)=>{calls.push({method,label,timeout});if(scenario==='submission')throw Error('PRIVATE submission');return method==='agent'?{runId:'run'}:{status:scenario==='terminal'?'error':'ok'};};
       const idle=async()=>{calls.push({method:'idle'});if(['settlement','cleanup'].includes(scenario))throw Error('PRIVATE settlement');};
       const evidenceWrite=async()=>{calls.push({method:'write'});if(scenario==='write')throw Error('PRIVATE write');};
-      const run=new AsyncFunction('assert','rpc','idle','rows','randomUUID','a5Diagnostic','recalled','writeFile','path','root','receiptPath','seedEvidence','resetRecallObservations',
-        `let activePhase, a6Location=null; const failures=[]; const criteria={A5:{status:'not_exercised'},A6:{status:'not_exercised'}}; const key='key',rootId='root'; const cleanup={childrenClosed:true,groupsEmpty:${scenario!=='cleanup'},serverClosed:true};\n${fail}\n${turn}\ntry {\n${reset}\n} catch(e) {fail(e);} finally {\n${finalize}\n}\nreturn {criteria:{A5:{status:'not_exercised'}},failures};`);
-      const journey=await run(assert,rpc,idle,rows,()=> 'nonce',createA5Diagnostic(),recalled,evidenceWrite,path,root,receiptPath,seedEvidence,resetRecallObservations);
+      const run=new AsyncFunction('assert','rpc','idle','rows','randomUUID','a5Diagnostic','recalled','writeFile','path','root','receiptPath','seedEvidence','resetRecallObservations','captureFailureTiming',
+        `let activePhase,gatewayTimerFired,a6Location=null; const deadline=200; const failures=[]; const criteria={A5:{status:'not_exercised'},A6:{status:'not_exercised'}}; const key='key',rootId='root'; const cleanup={childrenClosed:true,groupsEmpty:${scenario!=='cleanup'},serverClosed:true};\n${fail}\n${turn}\ntry {\n${reset}\n} catch(e) {fail(e);} finally {\n${finalize}\n}\nreturn {criteria,failures};`);
+      const journey=await run(assert,rpc,idle,rows,()=> 'nonce',createA5Diagnostic(),recalled,evidenceWrite,path,root,receiptPath,seedEvidence,resetRecallObservations,(d,f)=>captureFailureTiming(d,f,100));
       let emitted;
-      await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,root);
+      await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','failureTimingForSummary','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,failureTimingForSummary,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,root);
       const boundary={submission:'actor_submission',terminal:'actor_terminal',settlement:'background_settlement',input:'input_receipt_lookup',result:'actor_result_lookup',refused:'exact_oracle',oracle:'exact_oracle',write:'post_oracle_write',cleanup:'background_settlement'}[scenario];
       const observations=scenario==='cleanup'?{resultPresence:'indeterminate',flatRefusal:'indeterminate'}:scenario==='result'?{resultPresence:'absent',flatRefusal:'indeterminate'}:{resultPresence:'present',flatRefusal:['settlement','refused'].includes(scenario)?'yes':'no'};
       const expected=boundary?{substep:'reset_recall',outcome:scenario==='refused'?'om_recall_refused':'failed',boundary,observations,...(scenario==='write'?{oraclePassed:true}:{})}:undefined;
       assert.deepEqual(emitted.a5Failure,expected,scenario);
       assert.equal(emitted.a6Location,undefined,'reset recall is before A6');
       assert.equal(emitted.a7Location,null,'reset recall is before A7');
+      assert.deepEqual(emitted.failureTiming,scenario==='passed'?undefined:{deadline:'before',gatewayTimer:'unknown'},scenario);
       assert.equal(emitted.criteria.A5,'not_passed');
       assert.ok(!JSON.stringify(emitted).includes('PRIVATE'));
       assert.deepEqual(calls.filter(c=>c.method==='agent.wait'),scenario==='submission'?[]:[{method:'agent.wait',label:'wait-reset',timeout:35000}]);
@@ -208,20 +210,21 @@ test('actual A6 fragment snapshots first entry, clears setup gaps and wires only
     const rpc=async(method,params,label)=>{enter({'fallback-before':'pre_audit_rpc',fallback:'compact_rpc','fallback-after':'post_audit_rpc'}[label]);return {};};
     const config={get plugins(){if(scenario==='after')throw Error('PRIVATE');return {slots:{},entries:{'observational-memory':{enabled:true}}};}};
     const write=async file=>{if(file.endsWith('fallback-evidence.json'))enter('write_fallback_evidence');else if(scenario==='a7_write')throw Error('PRIVATE');};
-    const run=new AsyncFunction('assert','rpc','gateway','provider','stop','writeFile','path','nativeFallback','preserved','config','cli','stat','a5Diagnostic','scenario',`
-      let activePhase,a6Location=null,a7Location=null;
+    const run=new AsyncFunction('assert','rpc','gateway','provider','stop','writeFile','path','nativeFallback','preserved','config','cli','stat','a5Diagnostic','scenario','captureFailureTiming',`
+      const deadline=200; let activePhase,gatewayTimerFired,a6Location=null,a7Location=null;
       const failures=[],criteria={A5:{status:'passed'},A6:{status:'not_exercised'},A7:{status:'not_exercised'}};
       const root='/PRIVATE',key='PRIVATE',env={OPENCLAW_CONFIG_PATH:'/PRIVATE/config'};
       ${fail}
       if(scenario==='earlier')fail(Error('PRIVATE earlier'));
       try {${fragment}} catch(e) {fail(e);}
-      a6Location='gateway_stop'; // Later state must not relabel the first failure.
+      a6Location='gateway_stop'; gatewayTimerFired=true; // Later state must not relabel the first failure.
       fail(Error('PRIVATE later'));
       return {criteria,failures,diagnostics:{a7Location}};
     `);
-    const journey=await run(assert,rpc,gateway,provider,async()=>enter('gateway_stop'),write,path,()=>{enter('native_fallback_oracle');return {};},()=>{enter('raw_history_preservation_oracle');return {};},config,async()=>{},async()=>({isFile:()=>true}),createA5Diagnostic(),scenario);
+    const journey=await run(assert,rpc,gateway,provider,async()=>enter('gateway_stop'),write,path,()=>{enter('native_fallback_oracle');return {};},()=>{enter('raw_history_preservation_oracle');return {};},config,async()=>{},async()=>({isFile:()=>true}),createA5Diagnostic(),scenario,(d,f)=>captureFailureTiming(d,f,100));
     let emitted;
-    await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,'/PRIVATE');
+    await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','failureTimingForSummary','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,failureTimingForSummary,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,'/PRIVATE');
+    assert.deepEqual(emitted.failureTiming,{deadline:'before',gatewayTimer:scenario==='passed'?'fired':'unknown'},scenario);
     const expected=['before','between','evidence_setup','earlier','after','a7_write','passed'].includes(scenario)?null:scenario;
     assert.equal(emitted.a6Location,expected??undefined,scenario);
     assert.equal(journey.failures.length,1,scenario);
@@ -236,6 +239,56 @@ test('actual A6 fragment snapshots first entry, clears setup gaps and wires only
   }
   const passedOutput=section(verification,"  await writeFile(path.join(out,`acceptance-${target}.json`)",'\n} catch {');
   assert.ok(!passedOutput.includes('a6Location'),'successful receipts and summaries are unchanged');
+});
+test('common timing snapshots the actual first failure, never later cleanup or deadline passage',async()=>{
+  const qualification=await readFile(new URL('./qualify-alpha.mjs',import.meta.url),'utf8');
+  const fail=qualification.slice(qualification.indexOf('function fail(e)'),qualification.indexOf('\nfunction signal('));
+  const run=new Function('captureFailureTiming','a5Diagnostic','deadline','clock',`
+    const failures=[],criteria={A5:{status:'not_exercised'},A6:{status:'not_exercised'}}; let activePhase='deleted',a6Location=null,gatewayTimerFired=clock.fired;
+    ${fail}
+    fail(Error('PRIVATE substantive failure'));
+    clock.now=1000; gatewayTimerFired=true;
+    fail(Error('PRIVATE later shutdown'));
+    return {criteria:{A5:{status:'not_exercised'}},failures};`);
+  for(const [now,deadline,fired,expected] of [
+    [10,100,undefined,{deadline:'before',gatewayTimer:'unknown'}],
+    [100,100,true,{deadline:'after',gatewayTimer:'fired'}],
+    [101,100,undefined,{deadline:'after',gatewayTimer:'unknown'}],
+    [NaN,100,undefined,{deadline:'unknown',gatewayTimer:'unknown'}],
+  ]) {
+    const clock={now,fired};
+    const journey=run((d,f)=>captureFailureTiming(d,f,clock.now),{failed:()=>undefined},deadline,clock);
+    assert.equal(journey.failures.length,1);
+    assert.deepEqual(failureTimingForSummary(journey),expected);
+    assert.equal(journey.failures[0].message,'PRIVATE substantive failure');
+    assert.equal(a5FailureForSummary(journey),undefined,'timing covers failures outside an active A5 substep');
+  }
+});
+test('only the existing gateway timer callback directly marks gateway timer fired',async()=>{
+  const source=await readFile(new URL('./qualify-alpha.mjs',import.meta.url),'utf8');
+  const timer=source.split('\n').find(line=>line.includes('const timer = setTimeout')&&line.includes('timedOut = true'));
+  assert.ok(timer);
+  for(const cliArgs of [['gateway','run'],['gateway','call','agent.wait']]) {
+    let fire,stops=0;
+    const read=new Function('setTimeout','stop','remaining','timeout','cliArgs',`
+      let timedOut=false,gatewayTimerFired;
+      ${timer}
+      return ()=>({timedOut,gatewayTimerFired});`)((callback,ms)=>{fire=callback;assert.equal(ms,20);},()=>stops++,()=>20,30,cliArgs);
+    assert.deepEqual(captureFailureTiming(100,read().gatewayTimerFired,101),{deadline:'after',gatewayTimer:'unknown'});
+    fire();
+    assert.equal(read().timedOut,true); assert.equal(stops,1);
+    assert.deepEqual(captureFailureTiming(100,read().gatewayTimerFired,101),{deadline:'after',gatewayTimer:cliArgs[1]==='run'?'fired':'unknown'});
+  }
+});
+test('common timing publication is first-failure-only and excludes arbitrary data and getters',()=>{
+  const timing={deadline:'before',gatewayTimer:'unknown'};
+  const first={failureTiming:{...timing,raw:'PRIVATE',toJSON(){throw Error('PRIVATE');}}};
+  assert.deepEqual(failureTimingForSummary({failures:[first]}),timing);
+  assert.equal(failureTimingForSummary({failures:[{},first]}),undefined);
+  assert.equal(failureTimingForSummary({get failures(){throw Error('PRIVATE');}}),undefined);
+  const poison={get deadline(){throw Error('PRIVATE');},gatewayTimer:'PRIVATE'};
+  assert.deepEqual(failureTimingForSummary({failures:[{failureTiming:poison}]}),{deadline:'unknown',gatewayTimer:'unknown'});
+  assert.deepEqual(captureFailureTiming(undefined,true,10),{deadline:'unknown',gatewayTimer:'fired'});
 });
 test('native inventory refuses API 34 without exact evidence routes',()=>{
   const prior=builds();prior.forEach(b=>{b.info.apiVersion=34;});
