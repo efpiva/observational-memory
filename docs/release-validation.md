@@ -6,6 +6,12 @@ The alpha.2 release targets macOS arm64, Linux x64 and Linux arm64 on Node.js 24
 
 The alpha.1 record below remains unchanged historical evidence. It does not establish alpha.2 test results, successful npm publication, Linux host compatibility or real-model quality.
 
+### Fixture failure timing
+
+Blocked platform summaries include `failureTiming` when the journey retained a first-failure snapshot. `deadline` is `before`, `after` (including equality), or `unknown` relative to the unchanged shared 240-second fixture deadline. `gatewayTimer` is `fired` only if a gateway command's existing timeout callback was observed before that snapshot; otherwise it is `unknown`. A later shutdown or deadline crossing cannot update the first failure. These fields contain no timestamps, paths, errors or fixture content and apply outside A5 as well.
+
+Whole verification-step duration includes preparation and is not proof of journey deadline exhaustion. Public-main run `46541595505` at `68861b7` retained no preparation/journey boundary, first-failure timing or gateway timer signal in its hosted log, annotations or artifact inventory. Its `deleted_recall/failed` receipt therefore does not establish deadline exhaustion or disclosure. The new timing fields discriminate future evidence; they do not diagnose or replace that original failed receipt, change acceptance, or authorize a retry.
+
 ## Alpha.1 recorded validation
 
 These results apply to the first two-package alpha on OpenClaw 2026.11.5, Node.js 24.22.2 and macOS arm64. The native journey used fresh sessions, small nonsensitive text and canned loopback model responses. It did not use a real model or an existing user profile.

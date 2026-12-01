@@ -15,6 +15,7 @@ import { delivered, preserved, recalled, nativeFallback } from '../tests/host/al
 import { responseMessages } from '../tests/host/alpha/responses-wire.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 import { createA5Diagnostic, resetRecallObservations } from './a5-diagnostic.mjs';
+import { captureFailureTiming } from './fixture-timing.mjs';
 const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const args = process.argv.slice(2);
@@ -40,15 +41,16 @@ const commands = [], criteria = Object.fromEntries(Array.from({ length: 8 }, (_,
 const failures = [], children = new Set(), groups = new Set();
 const a5Diagnostic = createA5Diagnostic();
 const cleanup = { forced: false, childrenClosed: false, groupsEmpty: false, serverClosed: false };
-let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved;
+let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, gatewayTimerFired;
 const deadline = Date.now() + 240000;
 const remaining = () => { const n = deadline - Date.now(); assert.ok(n > 0, 'alpha_deadline'); return n; };
 const env = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: path.join(root,'home'), TMPDIR: path.join(root,'tmp'), XDG_CONFIG_HOME: path.join(root,'config'), XDG_CACHE_HOME: path.join(root,'cache'), XDG_DATA_HOME: path.join(root,'data'), OPENCLAW_STATE_DIR: path.join(root,'state'), OPENCLAW_CONFIG_PATH: path.join(root,'config/openclaw.json'), npm_config_cache: path.join(root,'cache/npm'), NO_COLOR: '1', OPENCLAW_DISABLE_BONJOUR: '1', OPENCLAW_EXEC_SHELL_SNAPSHOT: '0', OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SKIP_CHANNELS: '1', OM_ALPHA_RECEIPTS: receiptPath };
 const record = (kind, fields = {}) => appendFileSync(receiptPath, JSON.stringify({ kind, at: Date.now(), ...fields }) + '\n', { mode: 0o600 });
 function rows() { const bytes = readFileSync(receiptPath); assert.ok(bytes.length <= 16 * 1048576); return bytes.toString().split('\n').slice(0,-1).filter(Boolean).map(s => JSON.parse(s)); }
 function fail(e) { if (!failures.length) {
+  const failureTiming=captureFailureTiming(deadline,gatewayTimerFired);
   const a5Failure=a5Diagnostic.failed();
-  failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', ...(a5Failure ? {a5Failure} : {}) });
+  failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', failureTiming, ...(a5Failure ? {a5Failure} : {}) });
 } }
 function signal(child, name) { if (!child.pid || !groups.has(child.pid)) return; try { process.kill(-child.pid, name); } catch (e) { if (e.code !== 'ESRCH') throw e; } }
 function command(cliArgs, label, timeout = 30000) {
@@ -58,7 +60,7 @@ function command(cliArgs, label, timeout = 30000) {
   const stop = () => { if (!closed) { signal(child,'SIGTERM'); force ??= setTimeout(() => { if (!closed) { cleanup.forced = true; signal(child,'SIGKILL'); } }, 5000); } };
   const consume = chunk => { output += chunk.toString(); if (Buffer.byteLength(output) > 1048576) { fail(Error(`output_bound:${label}`)); stop(); } };
   child.stdout.on('data',consume); child.stderr.on('data',consume);
-  const timer = setTimeout(() => { timedOut = true; stop(); }, Math.min(timeout,remaining()));
+  const timer = setTimeout(() => { timedOut = true; if(cliArgs[0]==='gateway' && cliArgs[1]==='run') gatewayTimerFired=true; stop(); }, Math.min(timeout,remaining()));
   const handle = { child, stop, closed: false, output: () => output };
   handle.result = new Promise(resolve => {
     child.once('error', e => { spawnError = e.code; });
