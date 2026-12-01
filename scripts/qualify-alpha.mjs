@@ -14,7 +14,7 @@ import { archive, provenance, retired, savedSelection, carrierFormatter, compact
 import { delivered, preserved, recalled, nativeFallback } from '../tests/host/alpha/oracles.mjs';
 import { responseMessages } from '../tests/host/alpha/responses-wire.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
-import { createA5Diagnostic } from './a5-diagnostic.mjs';
+import { createA5Diagnostic, resetRecallObservations } from './a5-diagnostic.mjs';
 const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const args = process.argv.slice(2);
@@ -105,11 +105,15 @@ async function idle(key) {
 }
 async function turn(key,phase,message) {
   activePhase=phase;
+  a5Diagnostic.resetRecallBoundary('actor_submission');
   const admitted=await rpc('agent',{sessionKey:key,message,idempotencyKey:randomUUID(),deliver:false},`turn-${phase}`);
   assert.equal(typeof admitted.runId,'string');
+  a5Diagnostic.resetRecallBoundary('actor_terminal');
   const settled=await rpc('agent.wait',{runId:admitted.runId,timeoutMs:30000},`wait-${phase}`,35000);
   assert.equal(settled.status,'ok');
+  a5Diagnostic.resetRecallBoundary('background_settlement');
   await idle(key);
+  a5Diagnostic.resetRecallBoundary('input_receipt_lookup');
   const input=rows().filter(r=>r.kind==='llm_input'&&r.event.runId===admitted.runId&&r.context.agentId==='main').at(-1); assert.ok(input);
   return { admitted, settled, sessionId:input.event.sessionId };
 }
@@ -226,9 +230,12 @@ try {
     const reset=await rpc('sessions.reset',{key,reason:'reset',expectedSessionId:seed.sessionId},'reset');assert.equal(reset.ok,true);
     a5Diagnostic.mark('reset_recall');
     await turn(key,'reset',`OM_ALPHA_RESET id=${rootId}`);
+    a5Diagnostic.resetRecallBoundary('actor_result_lookup');
     const resetResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='reset');assert.ok(resetResult);
     a5Diagnostic.observeResetRecall(resetResult.result);
+    a5Diagnostic.resetRecallBoundary('exact_oracle');
     const resetExact=recalled(resetResult.result,seedEvidence);
+    a5Diagnostic.resetRecallBoundary('post_oracle_write');
     await writeFile(path.join(root,'reset-recall-evidence.json'),JSON.stringify({reset:resetExact,providerResult:resetResult.result},null,2),{mode:0o600});
     a5Diagnostic.mark('reset_window');
     const resetSnapshot=await archive(installed,path.join(root,'state'),key,seed.sessionId);assert.notEqual(resetSnapshot.snapshot.checkpoint.start,'0');
@@ -278,6 +285,7 @@ finally {
   cleanup.childrenClosed=children.size===0;cleanup.groupsEmpty=true;
   for(const pid of groups)try{process.kill(-pid,0);cleanup.groupsEmpty=false;}catch(e){if(e.code!=='ESRCH')cleanup.groupsEmpty=false;}
   if(!cleanup.childrenClosed||!cleanup.groupsEmpty||cleanup.forced)fail(Error('owned_local_cleanup_not_proven'));
+  if(failures[0]?.a5Failure?.substep==='reset_recall') failures[0].a5Failure.observations=cleanup.childrenClosed&&cleanup.groupsEmpty&&cleanup.serverClosed ? resetRecallObservations(receiptPath) : {resultPresence:'indeterminate',flatRefusal:'indeterminate'};
   const result={root,tarball,hostRoot,build,prepared,criteria,failures,commands,cleanup,qualified:false,fullD1:false,realModelSemantics:'untested',functionalStatus:failures.length?'blocked':'finite_steps_passed',safetyStatus:cleanup.forced||!cleanup.groupsEmpty?'held':'no_new_safety_finding_from_executed_steps',fixtureStatus:failures.length?'requires_diagnosis':'executed',diagnostics:{policy:'Warnings retained in logs; no global zero-warning assertion.',a7Location}};
   await writeFile(path.join(root,continuing?'journey-result.json':'result.json'),JSON.stringify(result,null,2),{mode:0o600});
   console.log(JSON.stringify({root,criteria,failures,cleanup,qualified:false,fullD1:false},null,2));
