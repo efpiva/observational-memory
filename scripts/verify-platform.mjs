@@ -10,7 +10,7 @@ import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 import { packageIdentities, criterionStatuses, validateReceipt } from './native-contract.mjs';
 import { a5FailureForSummary } from './a5-diagnostic.mjs';
 import { blockedA6Location, blockedA7Location } from './platform-diagnostics.mjs';
-import { failureTimingForSummary } from './fixture-timing.mjs';
+import { failureTimingForSummary, resetSettlementTimingForSummary } from './fixture-timing.mjs';
 async function main() {
 const target=currentNativeTarget(), out=path.join(root,'artifacts');
 const result=await json(path.join(out,'pack-result.json'));
@@ -61,7 +61,8 @@ try {
   const a5Failure=a5FailureForSummary(journey);
   const a6Location=blockedA6Location(journey);
   const failureTiming=failureTimingForSummary(journey);
-  const summary={schemaVersion:2,target,status:'blocked',...(failureTiming ? {failureTiming} : {}),...(a5Failure ? {a5Failure} : {}),packages:packageIdentities(result).map((p,i)=>({name:i===0?'@efpiva/observational-memory':'@efpiva/observational-memory-openclaw',version:/^0\.1\.0-alpha\.[0-9]+$/.test(p.version)?p.version:null,sha256:/^[a-f0-9]{64}$/.test(p.sha256)?p.sha256:null})).slice(0,2),
+  const resetSettlementTiming=resetSettlementTimingForSummary(journey);
+  const summary={schemaVersion:2,target,status:'blocked',...(resetSettlementTiming ? {resetSettlementTiming} : {}),...(failureTiming ? {failureTiming} : {}),...(a5Failure ? {a5Failure} : {}),packages:packageIdentities(result).map((p,i)=>({name:i===0?'@efpiva/observational-memory':'@efpiva/observational-memory-openclaw',version:/^0\.1\.0-alpha\.[0-9]+$/.test(p.version)?p.version:null,sha256:/^[a-f0-9]{64}$/.test(p.sha256)?p.sha256:null})).slice(0,2),
     nativeSha256:/^[a-f0-9]{64}$/.test(result.targets?.[target]?.sha256)?result.targets[target].sha256:null,
     criteria:Object.fromEntries(Object.entries(criterionStatuses).map(([k,expected])=>[k,journey?.criteria?.[k]?.status===expected?expected:'not_passed'])),
     cleanup:Object.fromEntries(['forced','childrenClosed','groupsEmpty','serverClosed'].map(k=>[k,typeof journey?.cleanup?.[k]==='boolean'?journey.cleanup[k]:null])),

@@ -15,7 +15,7 @@ import { delivered, preserved, recalled, nativeFallback } from '../tests/host/al
 import { responseMessages } from '../tests/host/alpha/responses-wire.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 import { createA5Diagnostic, resetRecallObservations } from './a5-diagnostic.mjs';
-import { captureFailureTiming } from './fixture-timing.mjs';
+import { captureFailureTiming, createResetSettlementTiming } from './fixture-timing.mjs';
 const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const args = process.argv.slice(2);
@@ -42,6 +42,7 @@ const failures = [], children = new Set(), groups = new Set();
 const a5Diagnostic = createA5Diagnostic();
 const cleanup = { forced: false, childrenClosed: false, groupsEmpty: false, serverClosed: false };
 let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, gatewayTimerFired, a6Location = null, a7Location = null;
+const resetSettlementTiming = createResetSettlementTiming();
 const deadline = Date.now() + 240000;
 const remaining = () => { const n = deadline - Date.now(); assert.ok(n > 0, 'alpha_deadline'); return n; };
 const env = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: path.join(root,'home'), TMPDIR: path.join(root,'tmp'), XDG_CONFIG_HOME: path.join(root,'config'), XDG_CACHE_HOME: path.join(root,'cache'), XDG_DATA_HOME: path.join(root,'data'), OPENCLAW_STATE_DIR: path.join(root,'state'), OPENCLAW_CONFIG_PATH: path.join(root,'config/openclaw.json'), npm_config_cache: path.join(root,'cache/npm'), NO_COLOR: '1', OPENCLAW_DISABLE_BONJOUR: '1', OPENCLAW_EXEC_SHELL_SNAPSHOT: '0', OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SKIP_CHANNELS: '1', OM_ALPHA_RECEIPTS: receiptPath };
@@ -50,7 +51,8 @@ function rows() { const bytes = readFileSync(receiptPath); assert.ok(bytes.lengt
 function fail(e) { if (!failures.length) {
   const failureTiming=captureFailureTiming(deadline,gatewayTimerFired);
   const a5Failure=a5Diagnostic.failed();
-  failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', failureTiming, ...(a5Failure ? {a5Failure} : {}), ...(criteria.A5.status==='passed' && criteria.A6.status==='not_exercised' && a6Location ? {a6Location} : {}) });
+  const settlementTiming=resetSettlementTiming.failed(a5Failure);
+  failures.push({ ...(settlementTiming ? {resetSettlementTiming:settlementTiming} : {}), phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', failureTiming, ...(a5Failure ? {a5Failure} : {}), ...(criteria.A5.status==='passed' && criteria.A6.status==='not_exercised' && a6Location ? {a6Location} : {}) });
 } }
 function signal(child, name) { if (!child.pid || !groups.has(child.pid)) return; try { process.kill(-child.pid, name); } catch (e) { if (e.code !== 'ESRCH') throw e; } }
 function command(cliArgs, label, timeout = 30000) {
@@ -97,7 +99,9 @@ async function stop() { if (!gateway) return; gateway.stop(); const result=await
 async function idle(key) {
   // Bounded public status observations, never SQLite polling concurrent with writes.
   for(let n=0;n<12;n++) {
+    if(activePhase==='reset') resetSettlementTiming.statusStarted();
     const s=await rpc('observational-memory.status',{sessionKey:key},`status-${activePhase}-${n}`);
+    if(activePhase==='reset') resetSettlementTiming.statusCompleted();
     const c=s.local.service.work;
     if(c.availability==='last_observed' && c.liveCount===0 && c.pendingCount===0) return s;
     assert.notEqual(s.local.service.state,'held','service_held');
@@ -113,6 +117,7 @@ async function turn(key,phase,message) {
   a5Diagnostic.resetRecallBoundary('actor_terminal');
   const settled=await rpc('agent.wait',{runId:admitted.runId,timeoutMs:30000},`wait-${phase}`,35000);
   assert.equal(settled.status,'ok');
+  if(phase==='reset') resetSettlementTiming.mark('resetTerminalElapsed');
   a5Diagnostic.resetRecallBoundary('background_settlement');
   await idle(key);
   a5Diagnostic.resetRecallBoundary('input_receipt_lookup');
@@ -158,6 +163,7 @@ try {
     assert.equal(prepared.nativeHash,expectedNativeHash);
     assert.equal(sha(await readFile((await installedCore(installed)).packagedNativePath())),expectedNativeHash);
   }
+  resetSettlementTiming.mark('preparationElapsed');
   criteria.A1={status:'package_install_config_passed',evidence:'prepared.json',remaining:'actual production worker registration is connected-journey evidence'};
   if(args[4]!=='--prepare-only') {
     // Instrumentation is separate from the installed production package.
@@ -223,6 +229,7 @@ try {
     await turn(foreign,'foreign',`OM_ALPHA_FOREIGN id=${rootId}`);
     const foreignResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='foreign');assert.ok(foreignResult);assert.ok(!JSON.stringify(foreignResult.result).includes(marker));
     criteria.A4={status:'exact_recall_and_foreign_passed',evidence:'seed-evidence exact provenance and native actor-result receipts'};
+    resetSettlementTiming.mark('a4Elapsed');
     a5Diagnostic.mark('restart');
     await stop();await start();
     await turn(key,'restart','OM_ALPHA_RESTART_CONTEXT');

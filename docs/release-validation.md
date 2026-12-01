@@ -12,6 +12,10 @@ Blocked platform summaries include `failureTiming` when the journey retained a f
 
 Whole verification-step duration includes preparation and is not proof of journey deadline exhaustion. Public-main run `46541595505` at `68861b7` retained no preparation/journey boundary, first-failure timing or gateway timer signal in its hosted log, annotations or artifact inventory. Its `deleted_recall/failed` receipt therefore does not establish deadline exhaustion or disclosure. The new timing fields discriminate future evidence; they do not diagnose or replace that original failed receipt, change acceptance, or authorize a retry.
 
+For a first failure specifically at `reset_recall/background_settlement`, blocked summaries also include `resetSettlementTiming`. Its preparation-done, A4-done and reset terminal-OK observations are monotonic elapsed ranges from the existing shared budget origin: `<60`, `60–119`, `120–179`, `180–209`, `210–239`, or `240+` seconds. Unreached or unavailable boundaries are `unknown`, not zero. `statusStarted` and `statusCompleted` count only the existing reset background-status calls, bounded at 12; until any call starts both are `unknown`. A started call with no returned result has zero completions. All fields are latched at the matching first failure, never updated by cleanup. No extra reads, calls, waits or timers are added. Successful receipts and A5/A6/A7 acceptance remain unchanged.
+
+These observations separate pre-A5 budget use, successful reset terminal completion and status-call progress. They do not establish hosted timing distributions, prove background settlement, or diagnose an earlier run retroactively. A local journey that stops at A3 with safe raw fallback provides no hosted reset timing evidence.
+
 ## Alpha.1 recorded validation
 
 These results apply to the first two-package alpha on OpenClaw 2026.11.5, Node.js 24.22.2 and macOS arm64. The native journey used fresh sessions, small nonsensitive text and canned loopback model responses. It did not use a real model or an existing user profile.
