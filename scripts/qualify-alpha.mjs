@@ -96,7 +96,14 @@ function json(output) {
   for (let a = 0; a < lines.length; a++) if (lines[a].trimStart().startsWith('{')) for (let b = lines.length; b > a; b--) try { return JSON.parse(lines.slice(a,b).join('\n')); } catch {}
   throw Error('cli_json_unavailable');
 }
-async function cli(params,label,timeout,observation) { const result = await command(params,label,timeout,observation).result; assert.equal(result.code,0,`${label}:${result.output.slice(-2000)}`); assert.ok(!result.signal && !result.timedOut); return result; }
+async function cli(params,label,timeout,observation) {
+  const settled = resetSettlementTiming.callStarted(params,activePhase==='reset');
+  try {
+    const result = await command(params,label,timeout,observation).result;
+    assert.equal(result.code,0,`${label}:${result.output.slice(-2000)}`); assert.ok(!result.signal && !result.timedOut);
+    settled('completed'); return result;
+  } catch(e) { settled('failed'); throw e; }
+}
 async function rpc(method,params,label=method,timeout=30000) { const r = await cli(['gateway','call',method,'--params',JSON.stringify(params),'--json','--timeout',String(timeout)],label,timeout+3000); return json(r.output); }
 function waitReceipt(predicate,label,timeout=45000) {
   return new Promise((resolve,reject) => {
@@ -116,7 +123,7 @@ async function idle(key) {
   for(let n=0;n<12;n++) {
     if(activePhase==='reset') resetSettlementTiming.statusStarted();
     const s=await rpc('observational-memory.status',{sessionKey:key},`status-${activePhase}-${n}`);
-    if(activePhase==='reset') resetSettlementTiming.statusCompleted();
+    if(activePhase==='reset') resetSettlementTiming.statusCompleted(s);
     const c=s.local.service.work;
     if(c.availability==='last_observed' && c.liveCount===0 && c.pendingCount===0) return s;
     assert.notEqual(s.local.service.state,'held','service_held');

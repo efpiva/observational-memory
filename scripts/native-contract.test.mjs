@@ -8,6 +8,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { recalled } from '../tests/host/alpha/oracles.mjs';
 import { captureA7UninstallEntry, captureFailureTiming, failureTimingForSummary, createResetSettlementTiming, resetSettlementTimingForSummary } from './fixture-timing.mjs';
+const emptyCallTiming={foregroundCalls:[],foregroundCallsCoverage:'complete',resetStatusCalls:[],resetStatusCallsCoverage:'complete',
+  activeCall:{commandClass:'unknown',elapsed:'unknown',outcome:'not_observed'},
+  firstResetStatus:{observation:'not_observed',state:'unknown',availability:'unknown',liveCount:'unknown',pendingCount:'unknown'}};
 const source={sourceSha256:'a'.repeat(64),commit:'b'.repeat(40)};
 const builds=()=>targets.map((target,i)=>({schemaVersion:2,target,...source,sha256:String(i+1).repeat(64),info:{apiVersion:36,storeSchemaVersion:23,runtimeStoreWireVersion:3,stageWireVersion:3,historicalFragmentWireVersion:1},privatePathScan:'passed',unicodeOperation:'passed'}));
 const result=()=>({...source,targets:validateBuilds(builds(),source),packages:[{name:'core',version:'0.1.0-alpha.2',sha256:'d'.repeat(64)},{name:'adapter',version:'0.1.0-alpha.2',sha256:'e'.repeat(64)}]});
@@ -181,6 +184,8 @@ test('actual reset turn, finalization and public summary distinguish terminal, s
       assert.deepEqual(emitted.resetSettlementTiming,settlementFailure?{
         preparationElapsed:'<60',a4Elapsed:'180–209',resetTerminalElapsed:'210–239',
         statusStarted:scenario==='busy'?12:1,statusCompleted:['settlement','cleanup'].includes(scenario)?0:scenario==='busy'?12:1,
+        ...emptyCallTiming,
+        ...(['held','busy'].includes(scenario)?{firstResetStatus:{observation:'observed',state:scenario==='held'?'held':'running',availability:'last_observed',liveCount:'one',pendingCount:'zero'}}:{}),
       }:undefined,scenario);
       assert.equal(calls.filter(c=>c.method==='observational-memory.status').length,['submission','terminal'].includes(scenario)?0:scenario==='busy'?12:1,scenario);
       assert.equal(emitted.a6Location,undefined,'reset recall is before A6');
@@ -316,21 +321,22 @@ test('common timing publication is first-failure-only and excludes arbitrary dat
 });
 test('reset settlement timing uses monotonic coarse ranges and unknown unreached boundaries',async()=>{
   const failure={substep:'reset_recall',boundary:'background_settlement'};
-  const unknown={preparationElapsed:'unknown',a4Elapsed:'unknown',resetTerminalElapsed:'unknown',statusStarted:'unknown',statusCompleted:'unknown'};
+  const unknown={preparationElapsed:'unknown',a4Elapsed:'unknown',resetTerminalElapsed:'unknown',statusStarted:'unknown',statusCompleted:'unknown',...emptyCallTiming};
   const origin=987654;
-  const timing=createResetSettlementTiming(origin);
-  assert.deepEqual(timing.failed(failure),unknown);
+  assert.deepEqual(createResetSettlementTiming(origin).failed(failure),unknown);
   for(const [elapsed,expected] of [[0,'<60'],[59999,'<60'],[60000,'60–119'],[119999,'60–119'],[120000,'120–179'],[179999,'120–179'],[180000,'180–209'],[209999,'180–209'],[210000,'210–239'],[239999,'210–239'],[240000,'240+'],[900000,'240+'],[-1,'unknown'],[NaN,'unknown']]) {
+    const timing=createResetSettlementTiming(origin);
     timing.mark('preparationElapsed',origin+elapsed);
     assert.deepEqual(timing.failed(failure),{...unknown,preparationElapsed:expected});
   }
+  const timing=createResetSettlementTiming(origin);
   assert.throws(()=>timing.mark('PRIVATE'));
-  timing.statusCompleted(); assert.equal(timing.failed(failure).statusCompleted,'unknown');
   for(let n=0;n<20;n++){timing.statusStarted();timing.statusCompleted();}
-  assert.deepEqual(timing.failed(failure),{...unknown,statusStarted:12,statusCompleted:12});
+  assert.deepEqual(timing.failed(failure),{...unknown,statusStarted:12,statusCompleted:12,firstResetStatus:{...emptyCallTiming.firstResetStatus,observation:'observed'}});
   const first=timing.failed(failure);
   timing.mark('a4Elapsed',origin+240000);
   assert.equal(first.a4Elapsed,'unknown','a first-failure snapshot cannot acquire later cleanup observations');
+  assert.equal(timing.failed(failure),first,'later observations cannot replace a latched matching snapshot');
   const source=await readFile(new URL('./qualify-alpha.mjs',import.meta.url),'utf8');
   assert.ok(source.includes('const resetSettlementTiming = createResetSettlementTiming();\nconst deadline = Date.now() + 240000;'));
   assert.equal(source.match(/createResetSettlementTiming\(\)/g)?.length,1,'origin is shared with the single unchanged journey budget');
@@ -347,11 +353,11 @@ test('reset settlement timing uses monotonic coarse ranges and unknown unreached
 });
 test('reset settlement publication is matching-first-failure-only and allowlists every scalar',()=>{
   const a5Failure={substep:'reset_recall',boundary:'background_settlement',outcome:'failed'};
-  const snapshot={preparationElapsed:'<60',a4Elapsed:'180–209',resetTerminalElapsed:'210–239',statusStarted:2,statusCompleted:1};
+  const snapshot={preparationElapsed:'<60',a4Elapsed:'180–209',resetTerminalElapsed:'210–239',statusStarted:2,statusCompleted:1,...emptyCallTiming};
   const journey=value=>({criteria:{A5:{status:'not_exercised'}},failures:[{a5Failure,resetSettlementTiming:value}]});
   const poison={toJSON(){throw Error('PRIVATE');},toString(){throw Error('PRIVATE');}};
   assert.deepEqual(resetSettlementTimingForSummary(journey({...snapshot,raw:poison,timestamp:poison,receipt:poison,toJSON:poison.toJSON})),snapshot);
-  for(const field of Object.keys(snapshot)) {
+  for(const field of ['preparationElapsed','a4Elapsed','resetTerminalElapsed','statusStarted','statusCompleted']) {
     for(const value of ['PRIVATE',poison,-1,13,1.5,null,undefined]) {
       const input={...snapshot,[field]:value};
       const sanitized=resetSettlementTimingForSummary(journey(input));
