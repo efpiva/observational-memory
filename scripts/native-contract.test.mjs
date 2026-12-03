@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { targets, validateBuilds, validateReceipts, packageIdentities, criterionStatuses } from './native-contract.mjs';
 import { createA5Diagnostic, a5FailureForSummary, resetRecallObservations } from './a5-diagnostic.mjs';
-import { blockedA6Location, blockedA7Location } from './platform-diagnostics.mjs';
+import { a7UninstallForSummary, blockedA6Location, blockedA7Location } from './platform-diagnostics.mjs';
 import { mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { recalled } from '../tests/host/alpha/oracles.mjs';
-import { captureFailureTiming, failureTimingForSummary, createResetSettlementTiming, resetSettlementTimingForSummary } from './fixture-timing.mjs';
+import { captureA7UninstallEntry, captureFailureTiming, failureTimingForSummary, createResetSettlementTiming, resetSettlementTimingForSummary } from './fixture-timing.mjs';
 const source={sourceSha256:'a'.repeat(64),commit:'b'.repeat(40)};
 const builds=()=>targets.map((target,i)=>({schemaVersion:2,target,...source,sha256:String(i+1).repeat(64),info:{apiVersion:36,storeSchemaVersion:23,runtimeStoreWireVersion:3,stageWireVersion:3,historicalFragmentWireVersion:1},privatePathScan:'passed',unicodeOperation:'passed'}));
 const result=()=>({...source,targets:validateBuilds(builds(),source),packages:[{name:'core',version:'0.1.0-alpha.2',sha256:'d'.repeat(64)},{name:'adapter',version:'0.1.0-alpha.2',sha256:'e'.repeat(64)}]});
@@ -170,10 +170,12 @@ test('actual reset turn, finalization and public summary distinguish terminal, s
         `let activePhase,gatewayTimerFired,a6Location=null; const deadline=200; const failures=[]; const criteria={A5:{status:'not_exercised'},A6:{status:'not_exercised'}}; const key='key',rootId='root'; const cleanup={childrenClosed:true,groupsEmpty:${scenario!=='cleanup'},serverClosed:true};\n${fail}\n${idleSource}\n${turn}\ntry {\n${reset}\n} catch(e) {fail(e);} finally {\nresetSettlementTiming.mark('resetTerminalElapsed'); resetSettlementTiming.statusCompleted();\n${finalize}\n}\nreturn {criteria,failures};`);
       const journey=await run(assert,rpc,callback=>{callback();},rows,()=> 'nonce',createA5Diagnostic(),recalled,evidenceWrite,path,root,receiptPath,seedEvidence,resetRecallObservations,(d,f)=>captureFailureTiming(d,f,100),resetSettlementTiming);
       let emitted;
-      await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','failureTimingForSummary','resetSettlementTimingForSummary','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,failureTimingForSummary,resetSettlementTimingForSummary,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,root);
+      await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','failureTimingForSummary','resetSettlementTimingForSummary','a7UninstallForSummary','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,failureTimingForSummary,resetSettlementTimingForSummary,a7UninstallForSummary,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,root);
       const boundary={submission:'actor_submission',terminal:'actor_terminal',settlement:'background_settlement',held:'background_settlement',busy:'background_settlement',input:'input_receipt_lookup',result:'actor_result_lookup',refused:'exact_oracle',oracle:'exact_oracle',write:'post_oracle_write',cleanup:'background_settlement'}[scenario];
       const observations=scenario==='cleanup'?{resultPresence:'indeterminate',flatRefusal:'indeterminate'}:scenario==='result'?{resultPresence:'absent',flatRefusal:'indeterminate'}:{resultPresence:'present',flatRefusal:['settlement','refused'].includes(scenario)?'yes':'no'};
       const expected=boundary?{substep:'reset_recall',outcome:scenario==='refused'?'om_recall_refused':'failed',boundary,observations,...(scenario==='write'?{oraclePassed:true}:{})}:undefined;
+      if(scenario==='refused') expected.predicate='status_ok';
+      if(scenario==='oracle') expected.predicate='record_exact';
       assert.deepEqual(emitted.a5Failure,expected,scenario);
       const settlementFailure=['settlement','held','busy','cleanup'].includes(scenario);
       assert.deepEqual(emitted.resetSettlementTiming,settlementFailure?{
@@ -230,8 +232,8 @@ test('actual A6 fragment snapshots first entry, clears setup gaps and wires only
     const rpc=async(method,params,label)=>{enter({'fallback-before':'pre_audit_rpc',fallback:'compact_rpc','fallback-after':'post_audit_rpc'}[label]);return {};};
     const config={get plugins(){if(scenario==='after')throw Error('PRIVATE');return {slots:{},entries:{'observational-memory':{enabled:true}}};}};
     const write=async file=>{if(file.endsWith('fallback-evidence.json'))enter('write_fallback_evidence');else if(scenario==='a7_write')throw Error('PRIVATE');};
-    const run=new AsyncFunction('assert','rpc','gateway','provider','stop','writeFile','path','nativeFallback','preserved','config','cli','stat','a5Diagnostic','scenario','captureFailureTiming','resetSettlementTiming',`
-      const deadline=200; let activePhase,gatewayTimerFired,a6Location=null,a7Location=null;
+    const run=new AsyncFunction('assert','rpc','gateway','provider','stop','writeFile','path','nativeFallback','preserved','config','cli','stat','a5Diagnostic','scenario','captureFailureTiming','resetSettlementTiming','captureA7UninstallEntry',`
+      const deadline=200; let activePhase,gatewayTimerFired,a6Location=null,a7Location=null,a7Uninstall;
       const failures=[],criteria={A5:{status:'passed'},A6:{status:'not_exercised'},A7:{status:'not_exercised'}};
       const root='/PRIVATE',key='PRIVATE',env={OPENCLAW_CONFIG_PATH:'/PRIVATE/config'};
       ${fail}
@@ -241,9 +243,9 @@ test('actual A6 fragment snapshots first entry, clears setup gaps and wires only
       fail(Error('PRIVATE later'));
       return {criteria,failures,diagnostics:{a7Location}};
     `);
-    const journey=await run(assert,rpc,gateway,provider,async()=>enter('gateway_stop'),write,path,()=>{enter('native_fallback_oracle');return {};},()=>{enter('raw_history_preservation_oracle');return {};},config,async()=>{},async()=>({isFile:()=>true}),createA5Diagnostic(),scenario,(d,f)=>captureFailureTiming(d,f,100),createResetSettlementTiming(0));
+    const journey=await run(assert,rpc,gateway,provider,async()=>enter('gateway_stop'),write,path,()=>{enter('native_fallback_oracle');return {};},()=>{enter('raw_history_preservation_oracle');return {};},config,async()=>{},async()=>({isFile:()=>true}),createA5Diagnostic(),scenario,(d,f)=>captureFailureTiming(d,f,100),createResetSettlementTiming(0),captureA7UninstallEntry);
     let emitted;
-    await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','failureTimingForSummary','resetSettlementTimingForSummary','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,failureTimingForSummary,resetSettlementTimingForSummary,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,'/PRIVATE');
+    await new AsyncFunction('a5FailureForSummary','blockedA6Location','blockedA7Location','failureTimingForSummary','resetSettlementTimingForSummary','a7UninstallForSummary','journey','target','result','packageIdentities','criterionStatuses','writeFile','path','out',summary)(a5FailureForSummary,blockedA6Location,blockedA7Location,failureTimingForSummary,resetSettlementTimingForSummary,a7UninstallForSummary,journey,targets[0],result(),packageIdentities,criterionStatuses,async(_file,text)=>{emitted=JSON.parse(text);},path,'/PRIVATE');
     assert.deepEqual(emitted.failureTiming,{deadline:'before',gatewayTimer:scenario==='passed'?'fired':'unknown'},scenario);
     const expected=['before','between','evidence_setup','earlier','after','a7_write','passed'].includes(scenario)?null:scenario;
     assert.equal(emitted.a6Location,expected??undefined,scenario);
@@ -292,10 +294,10 @@ test('only the existing gateway timer callback directly marks gateway timer fire
   assert.ok(timer);
   for(const cliArgs of [['gateway','run'],['gateway','call','agent.wait']]) {
     let fire,stops=0;
-    const read=new Function('setTimeout','stop','remaining','timeout','cliArgs',`
-      let timedOut=false,gatewayTimerFired;
+    const read=new Function('setTimeout','stop','commandDeadline','Date','cliArgs',`
+      let timedOut=false,gatewayTimerFired,observation;
       ${timer}
-      return ()=>({timedOut,gatewayTimerFired});`)((callback,ms)=>{fire=callback;assert.equal(ms,20);},()=>stops++,()=>20,30,cliArgs);
+      return ()=>({timedOut,gatewayTimerFired});`)((callback,ms)=>{fire=callback;assert.equal(ms,20);},()=>stops++,100,{now:()=>80},cliArgs);
     assert.deepEqual(captureFailureTiming(100,read().gatewayTimerFired,101),{deadline:'after',gatewayTimer:'unknown'});
     fire();
     assert.equal(read().timedOut,true); assert.equal(stops,1);

@@ -1,5 +1,6 @@
 // Diagnostic metadata only. Never copy errors, fixture values or arbitrary fields.
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { sanitizeRecallPredicate } from '../tests/host/alpha/oracles.mjs';
 const boundaries=new Set(['actor_submission','actor_terminal','background_settlement','input_receipt_lookup','actor_result_lookup','exact_oracle','post_oracle_write']);
 const substeps=new Set(['restart','restart_persistence','reset','reset_recall','reset_window','deletion','retirement','deleted_recall']);
 const outcomes=new Set(['failed','om_recall_refused']);
@@ -14,6 +15,8 @@ function sanitized(value) {
   if(substep==='reset_recall') {
     const boundary=data(value,'boundary');
     if(boundaries.has(boundary)) result.boundary=boundary;
+    const predicate=sanitizeRecallPredicate(data(value,'predicate'));
+    if(boundary==='exact_oracle' && predicate!==undefined) result.predicate=predicate;
     const observations=data(value,'observations'),resultPresence=data(observations,'resultPresence'),flatRefusal=data(observations,'flatRefusal');
     if(resultPresence==='present' && ['yes','no','indeterminate'].includes(flatRefusal)
       || ['absent','indeterminate'].includes(resultPresence) && flatRefusal==='indeterminate') result.observations={resultPresence,flatRefusal};
@@ -24,22 +27,26 @@ function sanitized(value) {
   return result;
 }
 export function createA5Diagnostic() {
-  let substep,outcome,boundary;
+  let substep,outcome,boundary,predicate;
   return {
     mark(next) {
       if(!substeps.has(next)) throw Error('unknown_a5_diagnostic_substep');
-      substep=next; outcome='failed'; boundary=undefined;
+      substep=next; outcome='failed'; boundary=undefined; predicate=undefined;
     },
     resetRecallBoundary(next) {
       if(!boundaries.has(next)) throw Error('unknown_reset_recall_boundary');
-      if(substep==='reset_recall') boundary=next;
+      if(substep==='reset_recall') { boundary=next; predicate=undefined; }
+    },
+    resetRecallPredicate(label) {
+      if(substep==='reset_recall' && boundary==='exact_oracle' && predicate===undefined)
+        predicate=sanitizeRecallPredicate(label);
     },
     observeResetRecall(result) {
       // Do not infer this outcome from exception messages or serialized content.
       if(substep==='reset_recall' && data(result,'status')==='error' && data(result,'tool')==='om_recall' && data(result,'error')==='om_recall_refused') outcome='om_recall_refused';
     },
-    failed() { return sanitized({substep,outcome,boundary}); },
-    complete() { substep=undefined; outcome=undefined; boundary=undefined; },
+    failed() { return sanitized({substep,outcome,boundary,predicate}); },
+    complete() { substep=undefined; outcome=undefined; boundary=undefined; predicate=undefined; },
   };
 }
 /** Inspect only already-written local receipts after owned writers have stopped.

@@ -26,6 +26,27 @@ export function blockedA6Location(journey) {
   }
 }
 
+// Only matching first-failure observations, never final command rows or cleanup.
+export function a7UninstallForSummary(journey) {
+  const criteria=data(journey,'criteria');
+  if(data(data(criteria,'A6'),'status')!==criterionStatuses.A6 || data(data(criteria,'A7'),'status')!=='not_exercised') return undefined;
+  const failures=data(journey,'failures');
+  if(!Array.isArray(failures)) return undefined;
+  const first=data(failures,'0');
+  if(data(first,'a7Location')!=='uninstall') return undefined;
+  const snapshot=data(first,'a7Uninstall');
+  if(snapshot===null || typeof snapshot!=='object') return undefined;
+  const categories={
+    entryDeadline:['before','after'], entryElapsed:['<60','60–119','120–179','180–209','210–239','240+'],
+    spawnAdmission:['attempted','refused_by_deadline_before_spawn'], spawnReturn:['returned'], osSpawn:['confirmed'],
+    processError:['observed'], commandTimer:['fired'], close:['observed'], closeOutcome:['zero','nonzero','signal'],
+  };
+  return Object.fromEntries(Object.entries(categories).map(([key,allowed])=>{
+    const value=data(snapshot,key);
+    return [key,allowed.includes(value)?value:'unknown'];
+  }));
+}
+
 export function blockedA7Location(journey) {
   if (journey?.criteria?.A6?.status !== criterionStatuses.A6 || journey?.criteria?.A7?.status !== 'not_exercised') return null;
   switch (journey?.diagnostics?.a7Location) {

@@ -12,6 +12,15 @@ function elapsedRange(origin, now) {
   if (!Number.isFinite(seconds) || seconds < 0) return 'unknown';
   return elapsedRanges[[60, 120, 180, 210, 240].filter(bound => seconds >= bound).length];
 }
+/** Uninstall entry uses the existing wall-clock deadline, not another budget. */
+export function captureA7UninstallEntry(deadline, now = Date.now()) {
+  return {
+    entryDeadline: captureFailureTiming(deadline, undefined, now).deadline,
+    entryElapsed: elapsedRange(deadline - 240000, now),
+    spawnAdmission: 'unknown', spawnReturn: 'unknown', osSpawn: 'unknown',
+    processError: 'unknown', commandTimer: 'unknown', close: 'unknown', closeOutcome: 'unknown',
+  };
+}
 function matchingResetSettlement(failure) {
   return data(failure, 'substep') === 'reset_recall' && data(failure, 'boundary') === 'background_settlement';
 }

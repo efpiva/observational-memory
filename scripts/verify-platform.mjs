@@ -9,7 +9,7 @@ import { root, json } from './package-common.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 import { packageIdentities, criterionStatuses, validateReceipt } from './native-contract.mjs';
 import { a5FailureForSummary } from './a5-diagnostic.mjs';
-import { blockedA6Location, blockedA7Location } from './platform-diagnostics.mjs';
+import { a7UninstallForSummary, blockedA6Location, blockedA7Location } from './platform-diagnostics.mjs';
 import { failureTimingForSummary, resetSettlementTimingForSummary } from './fixture-timing.mjs';
 async function main() {
 const target=currentNativeTarget(), out=path.join(root,'artifacts');
@@ -60,6 +60,7 @@ try {
   if(instance) try { journey=await json(path.join(instance,'result.json')); } catch {}
   const a5Failure=a5FailureForSummary(journey);
   const a6Location=blockedA6Location(journey);
+  const a7Uninstall=a7UninstallForSummary(journey);
   const failureTiming=failureTimingForSummary(journey);
   const resetSettlementTiming=resetSettlementTimingForSummary(journey);
   const summary={schemaVersion:2,target,status:'blocked',...(resetSettlementTiming ? {resetSettlementTiming} : {}),...(failureTiming ? {failureTiming} : {}),...(a5Failure ? {a5Failure} : {}),packages:packageIdentities(result).map((p,i)=>({name:i===0?'@efpiva/observational-memory':'@efpiva/observational-memory-openclaw',version:/^0\.1\.0-alpha\.[0-9]+$/.test(p.version)?p.version:null,sha256:/^[a-f0-9]{64}$/.test(p.sha256)?p.sha256:null})).slice(0,2),
@@ -67,6 +68,7 @@ try {
     criteria:Object.fromEntries(Object.entries(criterionStatuses).map(([k,expected])=>[k,journey?.criteria?.[k]?.status===expected?expected:'not_passed'])),
     cleanup:Object.fromEntries(['forced','childrenClosed','groupsEmpty','serverClosed'].map(k=>[k,typeof journey?.cleanup?.[k]==='boolean'?journey.cleanup[k]:null])),
     ...(a6Location ? {a6Location} : {}),
+    ...(a7Uninstall ? {a7Uninstall} : {}),
     a7Location:blockedA7Location(journey)};
   await writeFile(path.join(out,`verification-${target}.json`),JSON.stringify(summary,null,2)+'\n');
   console.error(JSON.stringify(summary)); process.exitCode=1;

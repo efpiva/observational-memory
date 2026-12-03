@@ -15,7 +15,7 @@ import { delivered, preserved, recalled, nativeFallback } from '../tests/host/al
 import { responseMessages } from '../tests/host/alpha/responses-wire.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 import { createA5Diagnostic, resetRecallObservations } from './a5-diagnostic.mjs';
-import { captureFailureTiming, createResetSettlementTiming } from './fixture-timing.mjs';
+import { captureA7UninstallEntry, captureFailureTiming, createResetSettlementTiming } from './fixture-timing.mjs';
 const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const args = process.argv.slice(2);
@@ -41,7 +41,7 @@ const commands = [], criteria = Object.fromEntries(Array.from({ length: 8 }, (_,
 const failures = [], children = new Set(), groups = new Set();
 const a5Diagnostic = createA5Diagnostic();
 const cleanup = { forced: false, childrenClosed: false, groupsEmpty: false, serverClosed: false };
-let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, gatewayTimerFired, a6Location = null, a7Location = null;
+let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, gatewayTimerFired, a6Location = null, a7Location = null, a7Uninstall;
 const resetSettlementTiming = createResetSettlementTiming();
 const deadline = Date.now() + 240000;
 const remaining = () => { const n = deadline - Date.now(); assert.ok(n > 0, 'alpha_deadline'); return n; };
@@ -52,21 +52,36 @@ function fail(e) { if (!failures.length) {
   const failureTiming=captureFailureTiming(deadline,gatewayTimerFired);
   const a5Failure=a5Diagnostic.failed();
   const settlementTiming=resetSettlementTiming.failed(a5Failure);
-  failures.push({ ...(settlementTiming ? {resetSettlementTiming:settlementTiming} : {}), phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', failureTiming, ...(a5Failure ? {a5Failure} : {}), ...(criteria.A5.status==='passed' && criteria.A6.status==='not_exercised' && a6Location ? {a6Location} : {}) });
+  const uninstallFailure=criteria.A6.status==='native_fallback_and_raw_preservation_passed' && criteria.A7.status==='not_exercised' && a7Location==='uninstall' && a7Uninstall
+    ? {a7Location, a7Uninstall:Object.freeze({...a7Uninstall})} : {};
+  failures.push({ ...uninstallFailure, ...(settlementTiming ? {resetSettlementTiming:settlementTiming} : {}), phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', failureTiming, ...(a5Failure ? {a5Failure} : {}), ...(criteria.A5.status==='passed' && criteria.A6.status==='not_exercised' && a6Location ? {a6Location} : {}) });
 } }
 function signal(child, name) { if (!child.pid || !groups.has(child.pid)) return; try { process.kill(-child.pid, name); } catch (e) { if (e.code !== 'ESRCH') throw e; } }
-function command(cliArgs, label, timeout = 30000) {
+function command(cliArgs, label, timeout = 30000, observation) {
+  const now = Date.now(), budget = deadline - now;
+  if (observation && budget <= 0) observation.spawnAdmission = 'refused_by_deadline_before_spawn';
+  assert.ok(budget > 0, 'alpha_deadline');
+  const commandDeadline = Math.min(deadline, now + timeout);
+  if (observation) observation.spawnAdmission = 'attempted';
   const child = spawn(process.execPath, [path.join(hostRoot,'openclaw.mjs'), ...cliArgs], { cwd: root, env, detached: true, stdio: ['ignore','pipe','pipe'] });
+  if (observation) {
+    observation.spawnReturn = 'returned'; // A returned ChildProcess is not OS spawn confirmation.
+    child.once('spawn', () => { observation.osSpawn = 'confirmed'; });
+  }
   children.add(child); if (child.pid) groups.add(child.pid);
   let output = '', timedOut = false, force, closed = false, spawnError;
   const stop = () => { if (!closed) { signal(child,'SIGTERM'); force ??= setTimeout(() => { if (!closed) { cleanup.forced = true; signal(child,'SIGKILL'); } }, 5000); } };
   const consume = chunk => { output += chunk.toString(); if (Buffer.byteLength(output) > 1048576) { fail(Error(`output_bound:${label}`)); stop(); } };
   child.stdout.on('data',consume); child.stderr.on('data',consume);
-  const timer = setTimeout(() => { timedOut = true; if(cliArgs[0]==='gateway' && cliArgs[1]==='run') gatewayTimerFired=true; stop(); }, Math.min(timeout,remaining()));
+  const timer = setTimeout(() => { timedOut = true; if(observation) observation.commandTimer='fired'; if(cliArgs[0]==='gateway' && cliArgs[1]==='run') gatewayTimerFired=true; stop(); }, Math.max(0,commandDeadline-Date.now()));
   const handle = { child, stop, closed: false, output: () => output };
   handle.result = new Promise(resolve => {
-    child.once('error', e => { spawnError = e.code; });
+    child.once('error', e => { spawnError = e.code; if(observation) observation.processError='observed'; });
     child.once('close', (code, sig) => {
+      if(observation) {
+        observation.close='observed';
+        observation.closeOutcome=typeof sig==='string' && sig ? 'signal' : sig===null && Number.isInteger(code) ? (code===0 ? 'zero' : 'nonzero') : 'unknown';
+      }
       closed = true; handle.closed = true; children.delete(child); clearTimeout(timer); clearTimeout(force);
       if (child.pid) try { process.kill(-child.pid,0); } catch (e) { if (e.code === 'ESRCH') groups.delete(child.pid); }
       const outputPath = path.join(root,`${String(commands.length).padStart(2,'0')}-${label}.log`);
@@ -81,7 +96,7 @@ function json(output) {
   for (let a = 0; a < lines.length; a++) if (lines[a].trimStart().startsWith('{')) for (let b = lines.length; b > a; b--) try { return JSON.parse(lines.slice(a,b).join('\n')); } catch {}
   throw Error('cli_json_unavailable');
 }
-async function cli(params,label,timeout) { const result = await command(params,label,timeout).result; assert.equal(result.code,0,`${label}:${result.output.slice(-2000)}`); assert.ok(!result.signal && !result.timedOut); return result; }
+async function cli(params,label,timeout,observation) { const result = await command(params,label,timeout,observation).result; assert.equal(result.code,0,`${label}:${result.output.slice(-2000)}`); assert.ok(!result.signal && !result.timedOut); return result; }
 async function rpc(method,params,label=method,timeout=30000) { const r = await cli(['gateway','call',method,'--params',JSON.stringify(params),'--json','--timeout',String(timeout)],label,timeout+3000); return json(r.output); }
 function waitReceipt(predicate,label,timeout=45000) {
   return new Promise((resolve,reject) => {
@@ -243,7 +258,7 @@ try {
     const resetResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='reset');assert.ok(resetResult);
     a5Diagnostic.observeResetRecall(resetResult.result);
     a5Diagnostic.resetRecallBoundary('exact_oracle');
-    const resetExact=recalled(resetResult.result,seedEvidence);
+    const resetExact=recalled(resetResult.result,seedEvidence,a5Diagnostic.resetRecallPredicate);
     a5Diagnostic.resetRecallBoundary('post_oracle_write');
     await writeFile(path.join(root,'reset-recall-evidence.json'),JSON.stringify({reset:resetExact,providerResult:resetResult.result},null,2),{mode:0o600});
     a5Diagnostic.mark('reset_window');
@@ -300,7 +315,8 @@ try {
     a7Location='validate_disabled_config';
     await cli(['config','validate'],'validate-disabled');
     a7Location='uninstall';
-    await cli(['plugins','uninstall','observational-memory','--force'],'uninstall',60000);
+    a7Uninstall=captureA7UninstallEntry(deadline);
+    await cli(['plugins','uninstall','observational-memory','--force'],'uninstall',60000,a7Uninstall);
     a7Location='archive_regular_file';
     assert.ok((await stat(path.join(root,'state/observational-memory/main/om.sqlite'))).isFile());
     criteria.A7={status:'install_config_disable_remove_passed',evidence:'CLI logs, tested-config.json and preserved archive',limits:'README instructions and independent review remain parent acceptance work.'};
