@@ -15,7 +15,7 @@ import { delivered, preserved, recalled, nativeFallback } from '../tests/host/al
 import { responseMessages } from '../tests/host/alpha/responses-wire.mjs';
 import { currentNativeTarget } from '../packages/core/src/native-platform.ts';
 import { createA5Diagnostic, resetRecallObservations } from './a5-diagnostic.mjs';
-import { captureFailureTiming } from './fixture-timing.mjs';
+import { captureA7UninstallEntry, captureFailureTiming, createResetSettlementTiming } from './fixture-timing.mjs';
 const nativeTarget = currentNativeTarget();
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const args = process.argv.slice(2);
@@ -41,7 +41,8 @@ const commands = [], criteria = Object.fromEntries(Array.from({ length: 8 }, (_,
 const failures = [], children = new Set(), groups = new Set();
 const a5Diagnostic = createA5Diagnostic();
 const cleanup = { forced: false, childrenClosed: false, groupsEmpty: false, serverClosed: false };
-let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, gatewayTimerFired;
+let provider, gateway, activePhase = 'startup', installed, prepared, seed, rootId, saved, gatewayTimerFired, a6Location = null, a7Location = null, a7Uninstall;
+const resetSettlementTiming = createResetSettlementTiming();
 const deadline = Date.now() + 240000;
 const remaining = () => { const n = deadline - Date.now(); assert.ok(n > 0, 'alpha_deadline'); return n; };
 const env = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: path.join(root,'home'), TMPDIR: path.join(root,'tmp'), XDG_CONFIG_HOME: path.join(root,'config'), XDG_CACHE_HOME: path.join(root,'cache'), XDG_DATA_HOME: path.join(root,'data'), OPENCLAW_STATE_DIR: path.join(root,'state'), OPENCLAW_CONFIG_PATH: path.join(root,'config/openclaw.json'), npm_config_cache: path.join(root,'cache/npm'), NO_COLOR: '1', OPENCLAW_DISABLE_BONJOUR: '1', OPENCLAW_EXEC_SHELL_SNAPSHOT: '0', OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SKIP_CHANNELS: '1', OM_ALPHA_RECEIPTS: receiptPath };
@@ -50,21 +51,37 @@ function rows() { const bytes = readFileSync(receiptPath); assert.ok(bytes.lengt
 function fail(e) { if (!failures.length) {
   const failureTiming=captureFailureTiming(deadline,gatewayTimerFired);
   const a5Failure=a5Diagnostic.failed();
-  failures.push({ phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', failureTiming, ...(a5Failure ? {a5Failure} : {}) });
+  const settlementTiming=resetSettlementTiming.failed(a5Failure);
+  const uninstallFailure=criteria.A6.status==='native_fallback_and_raw_preservation_passed' && criteria.A7.status==='not_exercised' && a7Location==='uninstall' && a7Uninstall
+    ? {a7Location, a7Uninstall:Object.freeze({...a7Uninstall})} : {};
+  failures.push({ ...uninstallFailure, ...(settlementTiming ? {resetSettlementTiming:settlementTiming} : {}), phase: activePhase, message: String(e.message).slice(0,2048), category: 'unclassified_substantive_or_fixture_failure', failureTiming, ...(a5Failure ? {a5Failure} : {}), ...(criteria.A5.status==='passed' && criteria.A6.status==='not_exercised' && a6Location ? {a6Location} : {}) });
 } }
 function signal(child, name) { if (!child.pid || !groups.has(child.pid)) return; try { process.kill(-child.pid, name); } catch (e) { if (e.code !== 'ESRCH') throw e; } }
-function command(cliArgs, label, timeout = 30000) {
+function command(cliArgs, label, timeout = 30000, observation) {
+  const now = Date.now(), budget = deadline - now;
+  if (observation && budget <= 0) observation.spawnAdmission = 'refused_by_deadline_before_spawn';
+  assert.ok(budget > 0, 'alpha_deadline');
+  const commandDeadline = Math.min(deadline, now + timeout);
+  if (observation) observation.spawnAdmission = 'attempted';
   const child = spawn(process.execPath, [path.join(hostRoot,'openclaw.mjs'), ...cliArgs], { cwd: root, env, detached: true, stdio: ['ignore','pipe','pipe'] });
+  if (observation) {
+    observation.spawnReturn = 'returned'; // A returned ChildProcess is not OS spawn confirmation.
+    child.once('spawn', () => { observation.osSpawn = 'confirmed'; });
+  }
   children.add(child); if (child.pid) groups.add(child.pid);
   let output = '', timedOut = false, force, closed = false, spawnError;
   const stop = () => { if (!closed) { signal(child,'SIGTERM'); force ??= setTimeout(() => { if (!closed) { cleanup.forced = true; signal(child,'SIGKILL'); } }, 5000); } };
   const consume = chunk => { output += chunk.toString(); if (Buffer.byteLength(output) > 1048576) { fail(Error(`output_bound:${label}`)); stop(); } };
   child.stdout.on('data',consume); child.stderr.on('data',consume);
-  const timer = setTimeout(() => { timedOut = true; if(cliArgs[0]==='gateway' && cliArgs[1]==='run') gatewayTimerFired=true; stop(); }, Math.min(timeout,remaining()));
+  const timer = setTimeout(() => { timedOut = true; if(observation) observation.commandTimer='fired'; if(cliArgs[0]==='gateway' && cliArgs[1]==='run') gatewayTimerFired=true; stop(); }, Math.max(0,commandDeadline-Date.now()));
   const handle = { child, stop, closed: false, output: () => output };
   handle.result = new Promise(resolve => {
-    child.once('error', e => { spawnError = e.code; });
+    child.once('error', e => { spawnError = e.code; if(observation) observation.processError='observed'; });
     child.once('close', (code, sig) => {
+      if(observation) {
+        observation.close='observed';
+        observation.closeOutcome=typeof sig==='string' && sig ? 'signal' : sig===null && Number.isInteger(code) ? (code===0 ? 'zero' : 'nonzero') : 'unknown';
+      }
       closed = true; handle.closed = true; children.delete(child); clearTimeout(timer); clearTimeout(force);
       if (child.pid) try { process.kill(-child.pid,0); } catch (e) { if (e.code === 'ESRCH') groups.delete(child.pid); }
       const outputPath = path.join(root,`${String(commands.length).padStart(2,'0')}-${label}.log`);
@@ -79,7 +96,14 @@ function json(output) {
   for (let a = 0; a < lines.length; a++) if (lines[a].trimStart().startsWith('{')) for (let b = lines.length; b > a; b--) try { return JSON.parse(lines.slice(a,b).join('\n')); } catch {}
   throw Error('cli_json_unavailable');
 }
-async function cli(params,label,timeout) { const result = await command(params,label,timeout).result; assert.equal(result.code,0,`${label}:${result.output.slice(-2000)}`); assert.ok(!result.signal && !result.timedOut); return result; }
+async function cli(params,label,timeout,observation) {
+  const settled = resetSettlementTiming.callStarted(params,activePhase==='reset');
+  try {
+    const result = await command(params,label,timeout,observation).result;
+    assert.equal(result.code,0,`${label}:${result.output.slice(-2000)}`); assert.ok(!result.signal && !result.timedOut);
+    settled('completed'); return result;
+  } catch(e) { settled('failed'); throw e; }
+}
 async function rpc(method,params,label=method,timeout=30000) { const r = await cli(['gateway','call',method,'--params',JSON.stringify(params),'--json','--timeout',String(timeout)],label,timeout+3000); return json(r.output); }
 function waitReceipt(predicate,label,timeout=45000) {
   return new Promise((resolve,reject) => {
@@ -97,7 +121,9 @@ async function stop() { if (!gateway) return; gateway.stop(); const result=await
 async function idle(key) {
   // Bounded public status observations, never SQLite polling concurrent with writes.
   for(let n=0;n<12;n++) {
+    if(activePhase==='reset') resetSettlementTiming.statusStarted();
     const s=await rpc('observational-memory.status',{sessionKey:key},`status-${activePhase}-${n}`);
+    if(activePhase==='reset') resetSettlementTiming.statusCompleted(s);
     const c=s.local.service.work;
     if(c.availability==='last_observed' && c.liveCount===0 && c.pendingCount===0) return s;
     assert.notEqual(s.local.service.state,'held','service_held');
@@ -113,6 +139,7 @@ async function turn(key,phase,message) {
   a5Diagnostic.resetRecallBoundary('actor_terminal');
   const settled=await rpc('agent.wait',{runId:admitted.runId,timeoutMs:30000},`wait-${phase}`,35000);
   assert.equal(settled.status,'ok');
+  if(phase==='reset') resetSettlementTiming.mark('resetTerminalElapsed');
   a5Diagnostic.resetRecallBoundary('background_settlement');
   await idle(key);
   a5Diagnostic.resetRecallBoundary('input_receipt_lookup');
@@ -158,6 +185,7 @@ try {
     assert.equal(prepared.nativeHash,expectedNativeHash);
     assert.equal(sha(await readFile((await installedCore(installed)).packagedNativePath())),expectedNativeHash);
   }
+  resetSettlementTiming.mark('preparationElapsed');
   criteria.A1={status:'package_install_config_passed',evidence:'prepared.json',remaining:'actual production worker registration is connected-journey evidence'};
   if(args[4]!=='--prepare-only') {
     // Instrumentation is separate from the installed production package.
@@ -223,6 +251,7 @@ try {
     await turn(foreign,'foreign',`OM_ALPHA_FOREIGN id=${rootId}`);
     const foreignResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='foreign');assert.ok(foreignResult);assert.ok(!JSON.stringify(foreignResult.result).includes(marker));
     criteria.A4={status:'exact_recall_and_foreign_passed',evidence:'seed-evidence exact provenance and native actor-result receipts'};
+    resetSettlementTiming.mark('a4Elapsed');
     a5Diagnostic.mark('restart');
     await stop();await start();
     await turn(key,'restart','OM_ALPHA_RESTART_CONTEXT');
@@ -236,7 +265,7 @@ try {
     const resetResult=rows().find(r=>r.kind==='actor-result'&&r.phase==='reset');assert.ok(resetResult);
     a5Diagnostic.observeResetRecall(resetResult.result);
     a5Diagnostic.resetRecallBoundary('exact_oracle');
-    const resetExact=recalled(resetResult.result,seedEvidence);
+    const resetExact=recalled(resetResult.result,seedEvidence,a5Diagnostic.resetRecallPredicate);
     a5Diagnostic.resetRecallBoundary('post_oracle_write');
     await writeFile(path.join(root,'reset-recall-evidence.json'),JSON.stringify({reset:resetExact,providerResult:resetResult.result},null,2),{mode:0o600});
     a5Diagnostic.mark('reset_window');
@@ -254,23 +283,48 @@ try {
     // OM compaction authority. Public host fallback may no-op or truly compact.
     activePhase='fallback';
     const fallbackGateway=gateway, fallbackLogStart=fallbackGateway.output().length;
+    // Last-entered location only, snapshotted by fail(), not a failed-operation claim.
+    // Clear between operations so adjacent synchronous setup cannot inherit a label.
+    a6Location='pre_audit_rpc';
     const fallbackBefore=await rpc('omAlpha.audit',{sessionKey:key},'fallback-before');
+    a6Location=null;
+    a6Location='compact_rpc';
     const fallback=await rpc('sessions.compact',{key},'fallback');
+    a6Location=null;
+    a6Location='post_audit_rpc';
     const fallbackAfter=await rpc('omAlpha.audit',{sessionKey:key},'fallback-after');
+    a6Location=null;
     const fallbackRequests=provider.requests.filter(r=>r.phase==='fallback');
     // Settle this gateway before assessing its bounded fallback-through-shutdown
     // log window. Preserve evidence even when native handling was unsuccessful.
+    a6Location='gateway_stop';
     await stop();
+    a6Location=null;
     const fallbackLog=fallbackGateway.output().slice(fallbackLogStart);
-    await writeFile(path.join(root,'fallback-evidence.json'),JSON.stringify({fallback,fallbackBefore,fallbackAfter,httpRequests:fallbackRequests.length,phaseLog:fallbackLog},null,2),{mode:0o600});
+    const fallbackEvidencePath=path.join(root,'fallback-evidence.json');
+    const fallbackEvidence=JSON.stringify({fallback,fallbackBefore,fallbackAfter,httpRequests:fallbackRequests.length,phaseLog:fallbackLog},null,2);
+    a6Location='write_fallback_evidence';
+    await writeFile(fallbackEvidencePath,fallbackEvidence,{mode:0o600});
+    a6Location=null;
+    a6Location='native_fallback_oracle';
     const handling=nativeFallback(fallback,fallbackLog);
+    a6Location=null;
+    a6Location='raw_history_preservation_oracle';
     const rawPreservation=preserved(fallbackBefore,fallbackAfter);
+    a6Location=null;
+    a6Location='no_om_provider_assertion';
     assert.ok(!fallbackRequests.some(r=>r.body.model==='synthetic-http'));
+    a6Location=null;
     criteria.A6={status:'native_fallback_and_raw_preservation_passed',evidence:{fallback,handling,rawPreservation,httpRequests:fallbackRequests.length},limits:'Retired/no eligible OM range fallback only; unchanged unsupported/failed-stage refusal invariants reused. Checks fallback-phase engine exceptions/quarantine, not global zero warnings.'};
     delete config.plugins.slots.contextEngine; config.plugins.entries['observational-memory'].enabled=false;
+    a7Location='write_disabled_config';
     await writeFile(env.OPENCLAW_CONFIG_PATH,JSON.stringify(config,null,2),{mode:0o600});
+    a7Location='validate_disabled_config';
     await cli(['config','validate'],'validate-disabled');
-    await cli(['plugins','uninstall','observational-memory','--force'],'uninstall',60000);
+    a7Location='uninstall';
+    a7Uninstall=captureA7UninstallEntry(deadline);
+    await cli(['plugins','uninstall','observational-memory','--force'],'uninstall',60000,a7Uninstall);
+    a7Location='archive_regular_file';
     assert.ok((await stat(path.join(root,'state/observational-memory/main/om.sqlite'))).isFile());
     criteria.A7={status:'install_config_disable_remove_passed',evidence:'CLI logs, tested-config.json and preserved archive',limits:'README instructions and independent review remain parent acceptance work.'};
   }
@@ -284,7 +338,7 @@ finally {
   for(const pid of groups)try{process.kill(-pid,0);cleanup.groupsEmpty=false;}catch(e){if(e.code!=='ESRCH')cleanup.groupsEmpty=false;}
   if(!cleanup.childrenClosed||!cleanup.groupsEmpty||cleanup.forced)fail(Error('owned_local_cleanup_not_proven'));
   if(failures[0]?.a5Failure?.substep==='reset_recall') failures[0].a5Failure.observations=cleanup.childrenClosed&&cleanup.groupsEmpty&&cleanup.serverClosed ? resetRecallObservations(receiptPath) : {resultPresence:'indeterminate',flatRefusal:'indeterminate'};
-  const result={root,tarball,hostRoot,build,prepared,criteria,failures,commands,cleanup,qualified:false,fullD1:false,realModelSemantics:'untested',functionalStatus:failures.length?'blocked':'finite_steps_passed',safetyStatus:cleanup.forced||!cleanup.groupsEmpty?'held':'no_new_safety_finding_from_executed_steps',fixtureStatus:failures.length?'requires_diagnosis':'executed',diagnostics:{policy:'Warnings retained in logs; no global zero-warning assertion.'}};
+  const result={root,tarball,hostRoot,build,prepared,criteria,failures,commands,cleanup,qualified:false,fullD1:false,realModelSemantics:'untested',functionalStatus:failures.length?'blocked':'finite_steps_passed',safetyStatus:cleanup.forced||!cleanup.groupsEmpty?'held':'no_new_safety_finding_from_executed_steps',fixtureStatus:failures.length?'requires_diagnosis':'executed',diagnostics:{policy:'Warnings retained in logs; no global zero-warning assertion.',a7Location}};
   await writeFile(path.join(root,continuing?'journey-result.json':'result.json'),JSON.stringify(result,null,2),{mode:0o600});
   console.log(JSON.stringify({root,criteria,failures,cleanup,qualified:false,fullD1:false},null,2));
   process.exitCode=failures.length?2:0;

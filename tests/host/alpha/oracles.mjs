@@ -41,32 +41,52 @@ export function savedCarrier(text, selected, projectionCarrier) {
   assert.equal(text.slice(start, end + suffix.length), carrier, 'exact_saved_carrier');
   return carrier;
 }
+// Fixture-only diagnostic vocabulary. Never derive labels from assertion data.
+export const RECALL_PREDICATES = Object.freeze([
+  'omission_marker_absent', 'status_ok', 'complete_true', 'traversal_exhausted_true',
+  'cursor_absent', 'root_id_exact', 'evidence_record_present', 'graph_inventory_exact',
+  'node_status_ok', 'record_exact', 'record_parents_exact', 'record_sources_exact',
+  'source_present', 'source_representation_exact', 'source_binding_exact',
+  'source_origin_exact', 'source_raw_json_exact',
+]);
+export const sanitizeRecallPredicate = label => RECALL_PREDICATES.includes(label) ? label : undefined;
+// Operands are evaluated before entry, so access/serialization failures are not
+// mistaken for this assertion's failure. Preserve the original thrown object.
+function recallAssert(onPredicateFailure, label, operation, ...operands) {
+  try { operation(...operands); }
+  catch (error) {
+    if (error instanceof assert.AssertionError) {
+      try { onPredicateFailure?.(label); } catch {}
+    }
+    throw error;
+  }
+}
 /** Exact complete recall graph, not marker presence or parseability. */
-export function recalled(result, evidence) {
-  assert.ok(!JSON.stringify(result).includes('more characters truncated; rerun with narrower args if needed'), 'native_omission_marker_absent');
-  assert.equal(result.status, 'ok'); assert.equal(result.complete, true); assert.equal(result.traversalExhausted, true);
-  assert.equal(result.cursor, undefined); assert.equal(result.rootId, evidence.provenance.root.id);
+export function recalled(result, evidence, onPredicateFailure) {
+  recallAssert(onPredicateFailure, 'omission_marker_absent', assert.ok, !JSON.stringify(result).includes('more characters truncated; rerun with narrower args if needed'), 'native_omission_marker_absent');
+  recallAssert(onPredicateFailure, 'status_ok', assert.equal, result.status, 'ok'); recallAssert(onPredicateFailure, 'complete_true', assert.equal, result.complete, true); recallAssert(onPredicateFailure, 'traversal_exhausted_true', assert.equal, result.traversalExhausted, true);
+  recallAssert(onPredicateFailure, 'cursor_absent', assert.equal, result.cursor, undefined); recallAssert(onPredicateFailure, 'root_id_exact', assert.equal, result.rootId, evidence.provenance.root.id);
   const records = new Map(evidence.snapshot.memory.records.map(r => [r.record.id, r.record]));
   const expectedRecords = new Map(), pending = [evidence.provenance.root.id];
   const expectedSources = new Map(evidence.provenance.sources.map(s => [s.source.entryId, s]));
   while (pending.length) {
     const id = pending.shift(); if (expectedRecords.has(id)) continue;
-    const record = records.get(id); assert.ok(record); expectedRecords.set(id, record);
+    const record = records.get(id); recallAssert(onPredicateFailure, 'evidence_record_present', assert.ok, record); expectedRecords.set(id, record);
     const d = record.derivation;
     if (d.kind !== 'observation') pending.push(...(d.observationIds ?? d.reflectionIds));
   }
-  assert.deepEqual(result.nodes.map(n => `${n.kind}:${n.id}`).sort(),
+  recallAssert(onPredicateFailure, 'graph_inventory_exact', assert.deepEqual, result.nodes.map(n => `${n.kind}:${n.id}`).sort(),
     [...expectedRecords.keys()].map(id => `record:${id}`).concat([...expectedSources.keys()].map(id => `source:${id}`)).sort());
   for (const node of result.nodes) {
-    assert.equal(node.status, 'ok');
+    recallAssert(onPredicateFailure, 'node_status_ok', assert.equal, node.status, 'ok');
     if (node.kind === 'record') {
-      const record = expectedRecords.get(node.id); assert.deepEqual(node.record, record);
-      assert.deepEqual(node.parents, record.derivation.kind === 'observation' ? [] : record.derivation.observationIds ?? record.derivation.reflectionIds);
-      assert.deepEqual(node.sources, record.derivation.kind === 'observation' ? record.derivation.sources.map(s => s.entryId) : []);
+      const record = expectedRecords.get(node.id); recallAssert(onPredicateFailure, 'record_exact', assert.deepEqual, node.record, record);
+      recallAssert(onPredicateFailure, 'record_parents_exact', assert.deepEqual, node.parents, record.derivation.kind === 'observation' ? [] : record.derivation.observationIds ?? record.derivation.reflectionIds);
+      recallAssert(onPredicateFailure, 'record_sources_exact', assert.deepEqual, node.sources, record.derivation.kind === 'observation' ? record.derivation.sources.map(s => s.entryId) : []);
     } else {
-      const source = expectedSources.get(node.id); assert.ok(source);
-      assert.equal(node.representation, 'accepted_delivery'); assert.deepEqual(node.binding.source, source.source);
-      assert.deepEqual(node.binding.origin, source.origin); assert.equal(node.rawJson, source.rawJson);
+      const source = expectedSources.get(node.id); recallAssert(onPredicateFailure, 'source_present', assert.ok, source);
+      recallAssert(onPredicateFailure, 'source_representation_exact', assert.equal, node.representation, 'accepted_delivery'); recallAssert(onPredicateFailure, 'source_binding_exact', assert.deepEqual, node.binding.source, source.source);
+      recallAssert(onPredicateFailure, 'source_origin_exact', assert.deepEqual, node.binding.origin, source.origin); recallAssert(onPredicateFailure, 'source_raw_json_exact', assert.equal, node.rawJson, source.rawJson);
     }
   }
   return { complete: true, exactRecords: expectedRecords.size, exactSources: expectedSources.size, rawJsonExact: true };
